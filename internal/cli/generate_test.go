@@ -101,6 +101,222 @@ func staleGeneratedCommand() {}
 	runGoCommandForCLITest(t, outputDir, "build", "./cmd/regenapp-pp-cli")
 }
 
+func TestGenerateCmdSetupWizardFlagEmitsEligibleScriptOnlyWhenRequested(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	specBody := []byte(`name: wizardflag
+description: Wizard flag API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: api_key
+  key_url: https://example.com/keys
+  env_vars: [WIZARDFLAG_API_KEY]
+config:
+  format: toml
+  path: ~/.config/wizardflag-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`)
+	require.NoError(t, os.WriteFile(specPath, specBody, 0o644))
+
+	defaultOutput := filepath.Join(dir, "default")
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", specPath,
+		"--output", defaultOutput,
+		"--validate=false",
+	})
+	require.NoError(t, cmd.Execute())
+	assert.NoFileExists(t, filepath.Join(defaultOutput, "scripts", "setup-wizardflag.sh"))
+
+	wizardOutput := filepath.Join(dir, "wizard")
+	cmd = newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", specPath,
+		"--output", wizardOutput,
+		"--setup-wizard",
+		"--validate=false",
+	})
+	require.NoError(t, cmd.Execute())
+	scriptPath := filepath.Join(wizardOutput, "scripts", "setup-wizardflag.sh")
+	assert.FileExists(t, scriptPath)
+	info, err := os.Stat(scriptPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+
+	readme, err := os.ReadFile(filepath.Join(wizardOutput, "README.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(readme), "bash scripts/setup-wizardflag.sh")
+}
+
+func TestGenerateCmdSetupWizardRejectsUnsupportedModes(t *testing.T) {
+	t.Parallel()
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{"--plan", "missing-plan.md", "--setup-wizard"})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--setup-wizard cannot be used with --plan")
+
+	dir := t.TempDir()
+	devicePath := filepath.Join(dir, "device.yaml")
+	require.NoError(t, os.WriteFile(devicePath, []byte(`version: 1
+name: wizard-device
+display_name: Wizard Device
+protocol: ble
+ble:
+  services:
+    - uuid: "ff00"
+      characteristics:
+        - uuid: "ff01"
+          properties: [read]
+capabilities:
+  telemetry:
+    - name: battery
+      source_characteristic_uuid: "ff01"
+session:
+  mode: one-shot
+`), 0o644))
+
+	cmd = newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", devicePath,
+		"--output", filepath.Join(dir, "device-out"),
+		"--setup-wizard",
+		"--validate=false",
+	})
+	err = cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--setup-wizard is only supported for API spec generation in v1")
+}
+
+func TestGenerateCmdForceRegenWithoutSetupWizardDropsGeneratedWizard(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "wizardregen")
+	require.NoError(t, os.WriteFile(specPath, []byte(`name: wizardregen
+description: Wizard regen API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: api_key
+  key_url: https://example.com/keys
+  env_vars: [WIZARDREGEN_API_KEY]
+config:
+  format: toml
+  path: ~/.config/wizardregen-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", specPath,
+		"--output", outputDir,
+		"--setup-wizard",
+		"--validate=false",
+		"--force",
+	})
+	require.NoError(t, cmd.Execute())
+	assert.FileExists(t, filepath.Join(outputDir, "scripts", "setup-wizardregen.sh"))
+
+	require.NoError(t, os.WriteFile(specPath, []byte(`name: wizardregennew
+description: Wizard regen API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: api_key
+  key_url: https://example.com/keys
+  env_vars: [WIZARDREGEN_API_KEY]
+config:
+  format: toml
+  path: ~/.config/wizardregennew-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+
+	cmd = newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", specPath,
+		"--output", outputDir,
+		"--validate=false",
+		"--force",
+	})
+	require.NoError(t, cmd.Execute())
+	assert.NoFileExists(t, filepath.Join(outputDir, "scripts", "setup-wizardregen.sh"))
+	assert.NoFileExists(t, filepath.Join(outputDir, "scripts", "setup-wizardregennew.sh"))
+}
+
+func TestGenerateCmdSetupWizardCredentialPathStoresUsableToken(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "wizardauth")
+	require.NoError(t, os.WriteFile(specPath, []byte(`name: wizardauth
+description: Wizard auth API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: api_key
+  header: Authorization
+  format: Bearer {token}
+  key_url: https://example.com/keys
+  env_vars: [WIZARDAUTH_API_KEY]
+config:
+  format: toml
+  path: ~/.config/wizardauth-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", specPath,
+		"--output", outputDir,
+		"--setup-wizard",
+		"--validate=false",
+	})
+	require.NoError(t, cmd.Execute())
+	assert.FileExists(t, filepath.Join(outputDir, "scripts", "setup-wizardauth.sh"))
+
+	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
+	home := filepath.Join(dir, "home")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	runGeneratedCLIForCLITest(t, outputDir, home, "auth", "set-token", "test-token")
+	out := runGeneratedCLIForCLITest(t, outputDir, home, "auth", "status", "--json")
+	assert.Contains(t, out, `"authenticated": true`)
+}
+
 func TestGenerateCmdForcePreservesLegacyRootVersionLayout(t *testing.T) {
 	t.Parallel()
 
@@ -3911,6 +4127,21 @@ func runGoCommandForCLITest(t *testing.T, dir string, args ...string) {
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
+}
+
+func runGeneratedCLIForCLITest(t *testing.T, dir, home string, args ...string) string {
+	t.Helper()
+	goArgs := append([]string{"run", "./cmd/wizardauth-pp-cli"}, args...)
+	cmd := exec.Command("go", goArgs...)
+	cmd.Dir = dir
+	goCache := filepath.Join(os.TempDir(), "cli-printing-press-test-go-cache")
+	goModCache := filepath.Join(os.TempDir(), "cli-printing-press-test-gomod-cache")
+	require.NoError(t, os.MkdirAll(goCache, 0o755))
+	require.NoError(t, os.MkdirAll(goModCache, 0o755))
+	cmd.Env = append(os.Environ(), "HOME="+home, "GOCACHE="+goCache, "GOMODCACHE="+goModCache)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	return string(out)
 }
 
 // TestGenerateCmdRefusesPlaceholderBaseURL pins the contract that the

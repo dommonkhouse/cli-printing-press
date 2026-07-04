@@ -325,6 +325,14 @@ Phase 5     Live Smoke (optional)     (2-5 min)    Read-only API smoke + data-fl
 
 Three entry paths. Got an OpenAPI spec? Use `--spec`. Got a URL to a website with no docs? The browser-sniff gate launches a browser, captures traffic, and generates the spec. Got a HAR file from DevTools? Pass `--har`. The press handles all three.
 
+For APIs that still require manual dashboard setup, add `--setup-wizard` to emit a guided companion script at `scripts/setup-<api>.sh`:
+
+```bash
+cli-printing-press generate --spec ./openapi.yaml --setup-wizard
+```
+
+The wizard is for local human setup: opening provider URLs, collecting credentials, and routing tokens through the generated auth commands where supported. It is not intended for automated CI execution.
+
 Published CLIs live in the Printing Press Library. The repo no longer carries a source catalog; new and updated CLIs should be published through the public-library workflow so the listing, skills mirror, and release metadata stay in one place.
 
 Discovery provenance. When the press sniffs a website, it archives everything - pages visited, endpoints discovered, response samples, rate limiting events, and `traffic-analysis.json` with protocol/auth/protection signals and discovery warnings - into a `discovery/` manuscript alongside the research and proofs. Full audit trail.

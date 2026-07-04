@@ -1,0 +1,3 @@
+printing-press-golden/README.md
+printing-press-golden/SKILL.md
+printing-press-golden/scripts/setup-printing-press-golden.sh

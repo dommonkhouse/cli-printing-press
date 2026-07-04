@@ -209,6 +209,16 @@ These commands are declared by the spec author and require separate hand-written
 
 ## Auth Setup
 {{- $canonicalEnvVar := .Auth.CanonicalEnvVar}}
+{{- with .SetupWizard}}
+
+For manual provider setup, run:
+
+```bash
+bash {{.Path}}
+```
+
+The wizard opens provider setup URLs and collects local configuration. It complements the generated auth commands below; use `{{$.Name}}-pp-cli doctor` after setup.
+{{- end}}
 {{- if and .Narrative .Narrative.AuthNarrative}}
 
 {{.Narrative.AuthNarrative}}

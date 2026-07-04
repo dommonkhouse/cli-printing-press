@@ -201,6 +201,18 @@ Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_
 
 {{end}}{{.Narrative.AuthNarrative}}
 {{- end}}
+{{- with .SetupWizard}}
+
+### Setup wizard
+
+For manual provider setup, run the generated wizard:
+
+```bash
+bash {{.Path}}
+```
+
+The wizard opens provider setup URLs, collects local credentials, and routes persistent tokens through `{{$.Name}}-pp-cli auth set-token` when supported. It does not replace `{{$.Name}}-pp-cli auth setup`, `auth login`, or `doctor`.
+{{- end}}
 
 ## Quick Start
 {{- if and .Narrative .Narrative.QuickStart}}

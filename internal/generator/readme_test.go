@@ -114,6 +114,55 @@ func TestGeneratedREADMEHasNoHallucinatedCookbook(t *testing.T) {
 		"README should not reference an unimplemented export command")
 }
 
+func TestGeneratedREADMESetupWizardSectionIsConditional(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("readmewizard")
+	apiSpec.Auth.KeyURL = "https://example.com/keys"
+
+	outputDir := filepath.Join(t.TempDir(), "readmewizard-pp-cli")
+	gen := New(apiSpec, outputDir)
+	require.NoError(t, gen.Generate())
+	readme, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(readme), "### Setup wizard")
+	assert.NoFileExists(t, filepath.Join(outputDir, "scripts", "setup-readmewizard.sh"))
+
+	outputDir = filepath.Join(t.TempDir(), "readmewizard-pp-cli")
+	gen = New(apiSpec, outputDir)
+	gen.EmitSetupWizard = true
+	require.NoError(t, gen.Generate())
+	readme, err = os.ReadFile(filepath.Join(outputDir, "README.md"))
+	require.NoError(t, err)
+	content := string(readme)
+	assert.Contains(t, content, "### Setup wizard")
+	assert.Contains(t, content, "bash scripts/setup-readmewizard.sh")
+	assert.Contains(t, content, "does not replace `readmewizard-pp-cli auth setup`, `auth login`, or `doctor`")
+}
+
+func TestGeneratedREADMESetupWizardSectionRendersWithNarrativeQuickStart(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("readmewizardqs")
+	apiSpec.Auth.KeyURL = "https://example.com/keys"
+	outputDir := filepath.Join(t.TempDir(), "readmewizardqs-pp-cli")
+	gen := New(apiSpec, outputDir)
+	gen.EmitSetupWizard = true
+	gen.Narrative = &ReadmeNarrative{
+		QuickStart: []QuickStartStep{
+			{Command: "readmewizardqs-pp-cli items list --json", Comment: "List items"},
+		},
+	}
+	require.NoError(t, gen.Generate())
+
+	readme, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
+	require.NoError(t, err)
+	content := string(readme)
+	assert.Contains(t, content, "### Setup wizard")
+	assert.Contains(t, content, "bash scripts/setup-readmewizardqs.sh")
+	assert.Contains(t, content, "readmewizardqs-pp-cli items list --json")
+}
+
 func TestReadOnlyNoAuthReadmeSuppressesCrudAuthBoilerplate(t *testing.T) {
 	t.Parallel()
 

@@ -137,6 +137,7 @@ type Generator struct {
 	NovelFeatures   []NovelFeature          // Transcendence features for README/SKILL
 	Narrative       *ReadmeNarrative        // LLM-authored prose for README/SKILL; optional
 	AsyncJobs       map[string]AsyncJobInfo // Detected async-job endpoints, keyed by "<resource>/<endpoint>"
+	EmitSetupWizard bool                    // Emit scripts/setup-<api>.sh for manual provider setup when requested.
 
 	// ModulePath overrides the Go module import path emitted by templates that
 	// reference internal packages (`{{modulePath}}/internal/client`, etc.).
@@ -299,6 +300,7 @@ func New(s *spec.APISpec, outputDir string) *Generator {
 		"authEnvPlaceholder":                  authEnvPlaceholder,
 		"authEnvPlaceholderByName":            authEnvPlaceholderByName,
 		"authEnvHintComment":                  authEnvHintComment,
+		"bashLiteral":                         bashSingleQuotedLiteral,
 		"effectiveTier":                       effectiveTier,
 		"effectiveSubTier":                    effectiveSubTier,
 		"add":                                 func(a, b int) int { return a + b },
@@ -936,6 +938,7 @@ type readmeTemplateData struct {
 	// spec's declared type.
 	HasAuthCommand    bool
 	HasAutoRefresh    bool
+	SetupWizard       *setupWizardData
 	FreshnessCommands []string
 	TrafficAnalysis   *trafficAnalysisTemplateData
 	// PromotedResourceNames maps a resource name to true when the generator
@@ -997,6 +1000,7 @@ func (g *Generator) readmeData() *readmeTemplateData {
 		HasAuth:               hasAuth(g.Spec.Auth),
 		HasAuthCommand:        g.shouldEmitAuth(),
 		HasAutoRefresh:        g.hasAutoRefresh(),
+		SetupWizard:           g.setupWizardForDocs(),
 		FreshnessCommands:     g.freshnessCommandPaths(),
 		TrafficAnalysis:       g.trafficAnalysisData(),
 		PromotedResourceNames: g.PromotedResourceNames,
@@ -2697,10 +2701,45 @@ func (g *Generator) Generate() error {
 	if err := g.renderAuthFiles(); err != nil {
 		return err
 	}
+	if err := g.renderSetupWizard(); err != nil {
+		return err
+	}
 	if err := g.renderMCPEntrypoint(); err != nil {
 		return err
 	}
 	return g.renderVisionAndRootFiles(g.PromotedCommands, g.PromotedResourceNames)
+}
+
+func (g *Generator) setupWizardForDocs() *setupWizardData {
+	if !g.EmitSetupWizard {
+		return nil
+	}
+	data, ok := g.setupWizardData()
+	if !ok {
+		return nil
+	}
+	return data
+}
+
+func (g *Generator) renderSetupWizard() error {
+	if !g.EmitSetupWizard {
+		return nil
+	}
+	data, ok := g.setupWizardDataForRender()
+	if !ok {
+		fmt.Fprintf(os.Stderr, "warning: --setup-wizard requested, but %s has no eligible auth setup work; skipping setup wizard\n", g.Spec.Name)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Join(g.OutputDir, filepath.Dir(data.Path)), 0o755); err != nil {
+		return fmt.Errorf("creating setup wizard directory: %w", err)
+	}
+	if err := g.renderTemplate("setup_wizard.sh.tmpl", data.Path, data); err != nil {
+		return fmt.Errorf("rendering setup wizard: %w", err)
+	}
+	if err := os.Chmod(filepath.Join(g.OutputDir, data.Path), 0o755); err != nil {
+		return fmt.Errorf("marking setup wizard executable: %w", err)
+	}
+	return nil
 }
 
 func (g *Generator) renameActiveFrameworkResourceCollisions() bool {

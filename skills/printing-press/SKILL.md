@@ -2865,6 +2865,13 @@ cli-printing-press generate \
   --force --lenient --validate
 ```
 
+Optional manual setup companion: add `--setup-wizard` when the generated CLI
+will require a human to visit a provider dashboard for API keys, OAuth client
+registration, or refresh-token configuration. The flag emits
+`scripts/setup-<api>.sh` when the spec has eligible auth metadata. It does not
+replace Phase 0.5, Phase 1.6, `auth setup`, generated login commands, or live
+dogfood; it only wraps the dashboard-clicking part in a guided script.
+
 Browser-browser-sniff-enriched (original spec + browser-sniff-discovered spec):
 
 ```bash

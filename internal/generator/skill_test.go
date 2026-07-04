@@ -161,6 +161,30 @@ func TestSkillFallsBackWhenNarrativeAbsent(t *testing.T) {
 		"Command Reference always renders from the spec")
 }
 
+func TestGeneratedSkillSetupWizardSectionIsConditional(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("skillwizard")
+	apiSpec.Auth.KeyURL = "https://example.com/keys"
+
+	outputDir := filepath.Join(t.TempDir(), "skillwizard-pp-cli")
+	gen := New(apiSpec, outputDir)
+	require.NoError(t, gen.Generate())
+	skill, err := os.ReadFile(filepath.Join(outputDir, "SKILL.md"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(skill), "bash scripts/setup-skillwizard.sh")
+
+	outputDir = filepath.Join(t.TempDir(), "skillwizard-pp-cli")
+	gen = New(apiSpec, outputDir)
+	gen.EmitSetupWizard = true
+	require.NoError(t, gen.Generate())
+	skill, err = os.ReadFile(filepath.Join(outputDir, "SKILL.md"))
+	require.NoError(t, err)
+	content := string(skill)
+	assert.Contains(t, content, "bash scripts/setup-skillwizard.sh")
+	assert.Contains(t, content, "It complements the generated auth commands below")
+}
+
 func TestReadOnlyNoAuthSkillSuppressesInapplicableBoilerplate(t *testing.T) {
 	t.Parallel()
 
