@@ -33,3 +33,31 @@ Device Sniff uses separate deterministic fixtures because device specs are proto
 If `verify` fails, inspect `.gotmp/golden/actual/<case-name>/` and the generated `.diff` files. Decide whether the change is a regression or an intentional behavior change. If it is a regression, fix code. If it is intentional, run `scripts/golden.sh update`, review fixture diffs, and mention the golden update in the final summary.
 
 Golden verification does not replace `go test ./...`, `go vet ./...`, `golangci-lint run ./...`, or `go build -o ./cli-printing-press ./cmd/cli-printing-press`. It is an additional check for behavior-sensitive changes and runs in CI as a separate `Golden` workflow, not as part of `go test ./...`.
+
+## Generated `go.mod` fixtures are environment-sensitive
+
+`internal/generator/templates/go.mod.tmpl` emits both the `go` directive (line 3) and the
+`toolchain` directive (line 5) from `{{goDirectiveVersion}}` / `{{goToolchainVersion}}`. Both
+resolve from `runtime.Version()` in `internal/generator/go_version.go` — that is, from the Go
+toolchain **executing the generator**, not from this repository's `go.mod`. CI installs that
+toolchain via `actions/setup-go` with `go-version-file: go.mod`, so bumping the repo's `go`
+directive changes every generated `go.mod` fixture.
+
+That much is deterministic. The trap is what happens next: after generation, `go mod tidy` runs
+against the generated CLI. Where that build **succeeds**, tidy rewrites the file — it drops the
+`toolchain` directive as redundant with an equal `go` directive, and it materialises transitive
+`// indirect` requires. Where the build **fails**, tidy never rewrites and the raw template
+output survives, `toolchain` line included.
+
+The committed fixtures were captured in an environment where the generated CLI build fails —
+see `testdata/golden/expected/generate-golden-api/dogfood.json`, which records
+`"verdict": "WARN"` and `"could not build CLI binary: exit status 1"`. CI reproduces that state.
+A contributor whose machine builds the generated CLI successfully will therefore get a
+materially different result from `scripts/golden.sh update` than CI expects, and committing it
+would silently flip that `dogfood.json` baseline from WARN to PASS.
+
+**Rule: CI is the canonical environment for generated `go.mod` fixtures.** If a Go version bump
+is the only intended change, edit the `go` and `toolchain` lines in the affected fixtures
+directly and let CI's `full-golden` job adjudicate. Do not commit a local `scripts/golden.sh
+update` result that also alters `dogfood.json` or adds `// indirect` blocks — that is your
+machine's build succeeding, not a behaviour change.
