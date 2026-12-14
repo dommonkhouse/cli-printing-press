@@ -13,7 +13,9 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -29,7 +31,15 @@ var (
 	endpointLimitExplicit        = false // true when user set --max-endpoints-per-resource
 	globalScopeParamNormalizerRE = regexp.MustCompile(`[^a-zA-Z0-9]+`)
 	authFormatPlaceholderRE      = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+	simpleQueryIdentRE           = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// Must stay aligned with generated store.unusableResourceID / isoDatePattern.
+	isoDatePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+-Zz]+)?$`)
 )
+
+// resourceIDFieldCompositeSep joins composite identity fields in IDField and
+// x-resource-id (e.g. date+model_permaslug). Must stay aligned with the
+// generated store's splitResourceIDFieldOverride.
+const resourceIDFieldCompositeSep = "+"
 
 type additionalHeaderFallbackMode int
 
@@ -51,6 +61,7 @@ const (
 	extensionAuthSubtype           = "x-auth-subtype"
 	extensionAuthBasicUsername     = "x-auth-basic-username"
 	extensionAuthBasicPassword     = "x-auth-basic-password"
+	extensionAuthValuePrefix       = "x-auth-value-prefix"
 	extensionOAuthDeviceFlow       = "x-oauth-device-flow"
 	extensionOAuthRefreshTokenMech = "x-oauth-refresh-token-mechanism"
 	extensionSpeakeasyExample      = "x-speakeasy-example"
@@ -59,16 +70,24 @@ const (
 	extensionRoles                 = "x-roles"
 	extensionRequiresRole          = "x-requires-role"
 	extensionRateClass             = "x-rate-class"
+	extensionDefaultRateLimit      = "x-pp-default-rate-limit"
 	extensionMCP                   = "x-mcp"
 	extensionLegacyMCP             = "mcp"
 	extensionDataSourceStrategy    = "x-data-source-strategy"
 	extensionCache                 = "x-cache"
+	extensionLearn                 = "x-learn"
 	extensionStreaming             = "x-streaming"
 	extensionPPQuery               = "x-pp-query"
+	extensionPPResponseEnvelope    = "x-pp-response-envelope"
+	extensionPPMutation            = "x-pp-mutation"
+	extensionPPDestructive         = "x-pp-destructive"
+	extensionPPReplaySafe          = "x-pp-replay-safe"
 	extensionPPSyncable            = "x-pp-syncable"
 	extensionPPPagination          = "x-pp-pagination"
 	extensionSyncWalker            = "x-pp-sync-walker"
+	extensionSyncParams            = "x-sync-params"
 	extensionHappyArgs             = "x-happy-args"
+	extensionHappyStdin            = "x-happy-stdin"
 	extensionPPExample             = "x-pp-example"
 	extensionLiveDogfoodTier       = "x-live-dogfood-requires-tier"
 	extensionDispatchParam         = "x-pp-dispatch-param"
@@ -86,7 +105,11 @@ const (
 	// path is /tenant/{tenant}/...). When set, the parser registers
 	// "tenant" as an EndpointTemplateVar with this env var as the override,
 	// so the profiler treats /tenant/{tenant}/<resource> paths as standalone
-	// sync resources rather than parent-context-dependent.
+	// sync resources rather than parent-context-dependent. Read via
+	// lookupOpenAPIExtension (document root or info), not the info-only
+	// helper: press operators commonly declare this at the document root,
+	// matching root-or-info extensions elsewhere in this file rather than
+	// the info-only convention.
 	extensionTenantEnvVar = "x-tenant-env-var"
 	// extensionPathTemplateEnvVars is the generic, map-shaped successor to
 	// extensionTenantEnvVar. Each entry binds a path placeholder to an
@@ -98,12 +121,13 @@ const (
 	// suitable for canonical always-valid values like Gmail's userId='me'.
 	// When both are set, default wins and the env field is ignored — the
 	// placeholder is fully resolved before runtime substitution sees it.
+	// Same root-or-info lookup as extensionTenantEnvVar.
 	extensionPathTemplateEnvVars = "x-path-template-env-vars"
 )
 
 // tenantPlaceholderName is the canonical placeholder that x-tenant-env-var
-// maps to. Kept narrow on purpose — when this generalizes beyond ServiceTitan
-// (Atlassian {workspace}, GitHub {org}), promote to a list-shaped extension
+// maps to. Kept narrow on purpose — when this generalizes to other
+// placeholders ({workspace}, {org}), promote to a list-shaped extension
 // rather than overloading this constant.
 const tenantPlaceholderName = "tenant"
 
@@ -581,8 +605,8 @@ func parseWithLocation(data []byte, lenient bool, strictRefs bool, location *url
 	// existing byte-compat goldens for single-host APIs don't churn.
 	var serverTemplatePlaceholders []string
 	var serverTemplateDefaults map[string]string
-	if len(doc.Servers) > 0 && doc.Servers[0] != nil {
-		baseURL, basePath, serverTemplatePlaceholders, serverTemplateDefaults = resolveServerURLTemplate(doc.Servers[0])
+	if server := preferredTopLevelServer(doc.Servers); server != nil {
+		baseURL, basePath, serverTemplatePlaceholders, serverTemplateDefaults = resolveServerURLTemplate(server)
 	}
 	if baseURL == "" && basePath == "" {
 		// No top-level servers — walk per-operation `servers:` blocks. Specs
@@ -628,6 +652,15 @@ func parseWithLocation(data []byte, lenient bool, strictRefs bool, location *url
 	if err != nil {
 		return nil, err
 	}
+	defaultRateLimit, err := parseDefaultRateLimitOpenAPIExtension(doc, extensionDefaultRateLimit)
+	if err != nil {
+		return nil, err
+	}
+	responseEnvelopeKey, err := parseStringOpenAPIExtension(doc, extensionPPResponseEnvelope)
+	if err != nil {
+		return nil, err
+	}
+	responseEnvelopeKey = strings.TrimSpace(responseEnvelopeKey)
 	roles, err := parseStringListOpenAPIExtension(doc, extensionRoles)
 	if err != nil {
 		return nil, err
@@ -638,6 +671,10 @@ func parseWithLocation(data []byte, lenient bool, strictRefs bool, location *url
 		return nil, err
 	}
 	cacheConfig, err := parseTypedExtension[spec.CacheConfig](doc, extensionCache)
+	if err != nil {
+		return nil, err
+	}
+	learnConfig, err := parseTypedExtension[spec.LearnConfig](doc, extensionLearn)
 	if err != nil {
 		return nil, err
 	}
@@ -670,11 +707,15 @@ func parseWithLocation(data []byte, lenient bool, strictRefs bool, location *url
 		WebsiteURL:                   websiteURL,
 		ProxyRoutes:                  proxyRoutes,
 		RateClass:                    rateClass,
+		DefaultRateLimit:             defaultRateLimit,
+		ResponseEnvelopeKey:          responseEnvelopeKey,
+		SpecSource:                   "official",
 		Auth:                         auth,
 		Roles:                        roles,
 		TierRouting:                  tierRouting,
 		MCP:                          mcpConfig,
 		Cache:                        cacheConfig,
+		Learn:                        learnConfig,
 		Streaming:                    streamingConfig,
 		QuerySync:                    querySyncConfig,
 		EndpointTemplateVars:         templateVars,
@@ -714,6 +755,9 @@ func parseWithLocation(data []byte, lenient bool, strictRefs bool, location *url
 	result.RequiredHeaders, perEndpointHeaders = detectRequiredHeaders(doc, result.Auth)
 	applyHeaderOverrides(result, perEndpointHeaders)
 
+	// Record per-operation schemes before path-parameter defaults rewrite
+	// endpoint paths. The lookup key is the OpenAPI path.
+	applyPerOperationSecurity(doc, result)
 	applyPathParamDefaults(result)
 
 	// Synthesize Params entries for {placeholder} tokens in the path template
@@ -725,6 +769,7 @@ func parseWithLocation(data []byte, lenient bool, strictRefs bool, location *url
 	// here so OpenAPI-parsed specs get the same guarantee.
 	result.EnrichPathParams()
 	result.PromoteGlobalPathTemplateVars()
+	result.EnsureXMLAcceptHeaders()
 
 	if err := result.Validate(); err != nil {
 		return nil, fmt.Errorf("validating parsed spec: %w", err)
@@ -751,7 +796,7 @@ func parseEndpointTemplateExtensions(doc *openapi3.T) ([]string, map[string]stri
 	envOverrides := map[string]string{}
 	defaults := map[string]string{}
 
-	if raw, ok := lookupOpenAPIInfoExtension(doc, extensionTenantEnvVar); ok {
+	if raw, ok := lookupOpenAPIExtension(doc, extensionTenantEnvVar); ok {
 		if envName, ok := raw.(string); ok {
 			if envName = strings.TrimSpace(envName); envName != "" {
 				vars = append(vars, tenantPlaceholderName)
@@ -760,7 +805,7 @@ func parseEndpointTemplateExtensions(doc *openapi3.T) ([]string, map[string]stri
 		}
 	}
 
-	if raw, ok := lookupOpenAPIInfoExtension(doc, extensionPathTemplateEnvVars); ok {
+	if raw, ok := lookupOpenAPIExtension(doc, extensionPathTemplateEnvVars); ok {
 		if entries, ok := raw.(map[string]any); ok {
 			keys := make([]string, 0, len(entries))
 			for k := range entries {
@@ -913,6 +958,66 @@ func parseStringOpenAPIExtension(doc *openapi3.T, key string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// parseDefaultRateLimitOpenAPIExtension reads x-pp-default-rate-limit from the
+// root or info object. The value may be the string "auto" (case-insensitive) or
+// a non-negative number (JSON number or numeric string); it returns the
+// canonical string form ("auto" or e.g. "2"). Absent → "".
+func parseDefaultRateLimitOpenAPIExtension(doc *openapi3.T, key string) (string, error) {
+	var raw any
+	var ok bool
+	if doc != nil && doc.Extensions != nil {
+		raw, ok = doc.Extensions[key]
+	}
+	if !ok {
+		if doc != nil && doc.Info != nil && doc.Info.Extensions != nil {
+			raw, ok = doc.Info.Extensions[key]
+		}
+	}
+	if !ok {
+		return "", nil
+	}
+	invalid := fmt.Errorf("%s must be \"auto\" or a non-negative number", key)
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return "", nil
+		}
+		if strings.EqualFold(s, "auto") {
+			return "auto", nil
+		}
+		if f, err := parseNonNegativeFloat(s); err == nil {
+			return f, nil
+		}
+		return "", invalid
+	case json.Number:
+		if f, err := parseNonNegativeFloat(v.String()); err == nil {
+			return f, nil
+		}
+		return "", invalid
+	case float64:
+		if v < 0 {
+			return "", invalid
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64), nil
+	default:
+		return "", invalid
+	}
+}
+
+// parseNonNegativeFloat validates a numeric string is a non-negative number and
+// returns it in canonical (no trailing-zero) form.
+func parseNonNegativeFloat(s string) (string, error) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return "", err
+	}
+	if f < 0 {
+		return "", fmt.Errorf("negative")
+	}
+	return strconv.FormatFloat(f, 'g', -1, 64), nil
 }
 
 func parseStringListOpenAPIExtension(doc *openapi3.T, key string) ([]string, error) {
@@ -1223,16 +1328,32 @@ func mapAuthWithDescriptionInference(doc *openapi3.T, name string, allowDescript
 	envPrefix := naming.EnvPrefix(name)
 	switch auth.Type {
 	case "api_key":
-		auth.EnvVars = defaultAuthEnvVars(auth.Type, auth.Format, schemeName, envPrefix)
+		auth.EnvVars = defaultAuthEnvVars(auth.Type, auth.Format, schemeName, envPrefix, auth.In)
 	case "bearer_token":
-		auth.EnvVars = defaultAuthEnvVars(auth.Type, auth.Format, schemeName, envPrefix)
+		auth.EnvVars = defaultAuthEnvVars(auth.Type, auth.Format, schemeName, envPrefix, "")
 	}
 	applyAuthOverrideExtensions(&auth, scheme.Extensions)
 	applyAuthEnvVarDefaults(&auth, envPrefix)
 	applyAuthVarsRichOverride(&auth, scheme.Extensions, fmt.Sprintf("components.securitySchemes.%s.%s", schemeName, extensionAuthVars))
 	applyAuthCompanionFromInfo(&auth, doc)
+	if isGoogleServiceAccountOAuth2(doc, scheme, auth) || auth.Subtype == spec.AuthSubtypeGoogleServiceAccount {
+		applyGoogleServiceAccountAuth(&auth)
+	}
 	auth.AdditionalHeaders = collectAdditionalAuthHeaders(doc, schemeName, envPrefix)
 	return auth
+}
+
+func applyGoogleServiceAccountAuth(auth *spec.AuthConfig) {
+	if auth == nil {
+		return
+	}
+	auth.Subtype = spec.AuthSubtypeGoogleServiceAccount
+	// Google service-account JWT exchange is a non-interactive bearer flow.
+	// Keep the OAuth2 scheme's token URL and scopes, but remove the browser
+	// authorization URL so the generator selects the service-account scaffold.
+	auth.AuthorizationURL = ""
+	auth.EnvVars = []string{"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_OAUTH_ACCESS_TOKEN"}
+	auth.EnvVarSpecs = spec.NewORCaseEnvVarSpecs(auth.EnvVars)
 }
 
 // collectAdditionalAuthHeaders scans AND-group siblings of the winning
@@ -1481,14 +1602,14 @@ func derivedAdditionalHeaderEnvVar(schemeName, headerName, envPrefix string, fal
 		}
 		return envPrefix + "_" + strings.ToUpper(headerSuffix)
 	}
-	envVars := defaultAuthEnvVars("api_key", "", schemeName, envPrefix)
+	envVars := defaultAuthEnvVars("api_key", "", schemeName, envPrefix, "")
 	if len(envVars) == 0 {
 		return ""
 	}
 	return envVars[0]
 }
 
-func defaultAuthEnvVars(authType, format, schemeName, envPrefix string) []string {
+func defaultAuthEnvVars(authType, format, schemeName, envPrefix, placement string) []string {
 	switch authType {
 	case "api_key":
 		if authFormatIsBasic(format) {
@@ -1499,12 +1620,15 @@ func defaultAuthEnvVars(authType, format, schemeName, envPrefix string) []string
 		}
 		// Use scheme name for more specific env var (e.g. BotToken -> DISCORD_BOT_TOKEN).
 		schemeEnvSuffix := toSnakeCase(schemeName)
+		if !strings.EqualFold(strings.TrimSpace(placement), "cookie") {
+			schemeEnvSuffix = stripLeadingEnvPrefix(schemeEnvSuffix, envPrefix)
+		}
 		if schemeEnvSuffix != "" && !isGenericAPIKeySchemeSuffix(schemeEnvSuffix) {
 			return []string{envPrefix + "_" + strings.ToUpper(schemeEnvSuffix)}
 		}
 		return []string{envPrefix + "_API_KEY"}
 	case "bearer_token":
-		schemeEnvSuffix := toSnakeCase(schemeName)
+		schemeEnvSuffix := stripLeadingEnvPrefix(toSnakeCase(schemeName), envPrefix)
 		switch schemeEnvSuffix {
 		case "", "bearer", "bearer_token", "token":
 			return []string{envPrefix + "_TOKEN"}
@@ -1514,6 +1638,47 @@ func defaultAuthEnvVars(authType, format, schemeName, envPrefix string) []string
 	default:
 		return nil
 	}
+}
+
+func stripLeadingEnvPrefix(schemeEnvSuffix, envPrefix string) string {
+	prefix := strings.ToLower(strings.TrimSpace(envPrefix))
+	if prefix == "" || prefix == "api" {
+		return schemeEnvSuffix
+	}
+	prefixes := []string{prefix}
+	if numericPrefix, ok := strings.CutPrefix(prefix, "api_"); ok && numericPrefix != "" && numericPrefix[0] >= '0' && numericPrefix[0] <= '9' {
+		prefixes = append(prefixes, numericPrefix)
+	}
+	for _, candidate := range prefixes {
+		if stripped, ok := stripNormalizedEnvPrefix(schemeEnvSuffix, candidate); ok {
+			return stripped
+		}
+	}
+	return schemeEnvSuffix
+}
+
+func stripNormalizedEnvPrefix(schemeEnvSuffix, prefix string) (string, bool) {
+	normalizedPrefix := strings.ReplaceAll(strings.ToLower(prefix), "_", "")
+	if normalizedPrefix == "" {
+		return "", false
+	}
+	index := 0
+	for prefixIndex := 0; prefixIndex < len(normalizedPrefix); prefixIndex++ {
+		for index < len(schemeEnvSuffix) && schemeEnvSuffix[index] == '_' {
+			index++
+		}
+		if index == len(schemeEnvSuffix) || strings.ToLower(schemeEnvSuffix[index:index+1]) != normalizedPrefix[prefixIndex:prefixIndex+1] {
+			return "", false
+		}
+		index++
+	}
+	if index == len(schemeEnvSuffix) || schemeEnvSuffix[index] != '_' {
+		return "", false
+	}
+	for index < len(schemeEnvSuffix) && schemeEnvSuffix[index] == '_' {
+		index++
+	}
+	return schemeEnvSuffix[index:], true
 }
 
 func requirementAllSupportedAPIKeys(doc *openapi3.T, req openapi3.SecurityRequirement) bool {
@@ -1579,35 +1744,93 @@ func inferAuthKeyURL(doc *openapi3.T, schemeName string) string {
 	if schemeName != "" && doc.Components != nil {
 		if ref, ok := doc.Components.SecuritySchemes[schemeName]; ok {
 			if scheme := securitySchemeValue(ref); scheme != nil {
-				if u := firstHTTPSURL(scheme.Description); u != "" {
+				if u := authKeyURLFromText(scheme.Description); u != "" {
 					return u
 				}
 			}
 		}
 	}
 	if doc.Info != nil {
-		if u := firstAuthRelatedURL(doc.Info.Description); u != "" {
+		if u := authRelatedURLFromText(doc.Info.Description); u != "" {
 			return u
 		}
 	}
 	return ""
 }
 
-var httpsURLPattern = regexp.MustCompile(`https://[^\s)>\]"',]+`)
+var (
+	httpsURLPattern = regexp.MustCompile(`https://[^\s)>\]"',]+`)
 
-// firstHTTPSURL returns the first https:// substring found in s, with trailing
-// sentence punctuation trimmed.
-func firstHTTPSURL(s string) string {
+	genericAuthReferenceHosts = []string{
+		"developer.mozilla.org",
+		"datatracker.ietf.org",
+		"rfc-editor.org",
+		"tools.ietf.org",
+		"httpwg.org",
+		"en.wikipedia.org",
+	}
+)
+
+// Prefer clear credential-management surfaces because generated auth hints
+// label this URL as where users get a key; generic references would misdirect.
+func authKeyURLFromText(s string) string {
 	if s == "" {
 		return ""
 	}
-	m := httpsURLPattern.FindString(s)
-	m = strings.TrimRight(m, ".,;:!?)")
-	if m == "" || strings.ContainsAny(m, "<>{}[]") || isPlaceholderURL(m) {
-		// Reject templated placeholders (e.g. https://<your-dashboard>/...).
-		return ""
+	var best string
+	bestScore := -1
+	for _, match := range httpsURLPattern.FindAllString(s, -1) {
+		candidate := strings.TrimRight(match, ".,;:!?)")
+		if candidate == "" || strings.ContainsAny(candidate, "<>{}[]") || isPlaceholderURL(candidate) || isGenericAuthReferenceURL(candidate) {
+			continue
+		}
+		score := credentialSurfaceScore(candidate)
+		if best == "" || score > bestScore {
+			best = candidate
+			bestScore = score
+		}
 	}
-	return m
+	return best
+}
+
+func isGenericAuthReferenceURL(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	for _, genericHost := range genericAuthReferenceHosts {
+		if host == genericHost || strings.HasSuffix(host, "."+genericHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func credentialSurfaceScore(rawURL string) int {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return 0
+	}
+	tokens := strings.FieldsFunc(strings.ToLower(parsed.Hostname()+parsed.EscapedPath()), func(r rune) bool {
+		return r == '.' || r == '/'
+	})
+	hasSettings := false
+	hasIntegrations := false
+	for _, token := range tokens {
+		switch token {
+		case "console", "dashboard", "api-keys", "apikeys":
+			return 2
+		case "settings":
+			hasSettings = true
+		case "integrations":
+			hasIntegrations = true
+		}
+	}
+	if hasSettings && hasIntegrations {
+		return 2
+	}
+	return 0
 }
 
 func isPlaceholderURL(u string) bool {
@@ -1620,10 +1843,7 @@ func isPlaceholderURL(u string) bool {
 	}
 }
 
-// firstAuthRelatedURL returns the first HTTPS URL in s, but only when s also
-// contains language indicating the URL is about credentials. Avoids picking a
-// URL that happens to appear in a description of an unrelated feature.
-func firstAuthRelatedURL(s string) string {
+func authRelatedURLFromText(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -1643,7 +1863,7 @@ func firstAuthRelatedURL(s string) string {
 	if !matched {
 		return ""
 	}
-	return firstHTTPSURL(s)
+	return authKeyURLFromText(s)
 }
 
 func applyAuthOverrideExtensions(auth *spec.AuthConfig, extensions map[string]any) {
@@ -1673,6 +1893,11 @@ func applyAuthOverrideExtensions(auth *spec.AuthConfig, extensions map[string]an
 	if description := stringExtension(extensions, extensionAuthDescription); description != "" {
 		auth.Description = description
 	}
+	if auth.Type == "api_key" && strings.EqualFold(auth.In, "header") && auth.Format == "" && auth.Prefix == "" {
+		if prefix := strings.TrimSpace(stringExtension(extensions, extensionAuthValuePrefix)); prefix != "" {
+			auth.Prefix = prefix
+		}
+	}
 	if subtype := stringExtension(extensions, extensionAuthSubtype); subtype != "" {
 		// Only known subtype values are accepted. Unknown values would round-trip
 		// silently and surface later as a confusing "subtype %q is not
@@ -1680,6 +1905,8 @@ func applyAuthOverrideExtensions(auth *spec.AuthConfig, extensions map[string]an
 		// keeps the error close to the typo, matching how unknown auth types are
 		// handled elsewhere in this parser.
 		switch subtype {
+		case spec.AuthSubtypeGoogleServiceAccount:
+			auth.Subtype = subtype
 		case spec.AuthSubtypeAuth0SPAInMemory:
 			auth.Subtype = subtype
 		}
@@ -2658,25 +2885,15 @@ var bearerKeywords = []string{
 	"personal access token",
 }
 
-// apiKeyKeywords indicate API-key auth when found in info.description.
-// Produces Type="api_key" with EnvVars suffix "_API_KEY".
-// Only secret-key vendor prefixes (sk_*, cal_*), not publishable (pk_*).
-var apiKeyKeywords = []string{
-	"api key",
-	"api_key",
-	"authorization header",
-	"sk_live_",
-	"sk_test_",
-	"cal_live_",
-}
-
 // negationWords suppress a keyword match when they appear within 5 words
 // before the keyword, catching "does not require Bearer" patterns.
 var negationWords = []string{"not", "no", "without", "unnecessary", "optional"}
 
-// inferDescriptionAuth scans info.description for auth keywords when both
-// selectSecurityScheme and inferQueryParamAuth produce nothing. This is the
-// third and final tier of the auth detection pipeline.
+// inferDescriptionAuth scans info.description for bearer/token keywords when
+// selectSecurityScheme and query/header-param inference produce nothing.
+// Prose that mentions an API key is not enough to invent a credential: a
+// keyless spec with zero securitySchemes must stay keyless unless a
+// structural signal (scheme, required auth-like param) exists.
 func inferDescriptionAuth(doc *openapi3.T, name string, fallback spec.AuthConfig) spec.AuthConfig {
 	if doc == nil || doc.Info == nil {
 		return fallback
@@ -2698,19 +2915,6 @@ func inferDescriptionAuth(doc *openapi3.T, name string, fallback spec.AuthConfig
 				In:       "header",
 				Header:   "Authorization",
 				EnvVars:  []string{envPrefix + "_TOKEN"},
-				Inferred: true,
-			}
-		}
-	}
-
-	// Check API key keywords
-	for _, kw := range apiKeyKeywords {
-		if findUnnegated(desc, kw) {
-			return spec.AuthConfig{
-				Type:     "api_key",
-				In:       "header",
-				Header:   detectHeaderName(desc),
-				EnvVars:  []string{envPrefix + "_API_KEY"},
 				Inferred: true,
 			}
 		}
@@ -2792,27 +2996,6 @@ func authorizationParamMentionsBearer(p *openapi3.Parameter) bool {
 		return findUnnegated(strings.ToLower(p.Schema.Value.Description), "bearer")
 	}
 	return false
-}
-
-// commonCustomHeaders are header names that APIs use instead of Authorization.
-// Checked case-insensitively against the description text.
-var commonCustomHeaders = []string{
-	"X-Api-Key",
-	"X-API-Key",
-	"X-Auth-Token",
-	"X-Access-Token",
-}
-
-// detectHeaderName scans description text for a known custom auth header name.
-// Returns the canonical casing if found, "Authorization" otherwise.
-func detectHeaderName(desc string) string {
-	lower := strings.ToLower(desc)
-	for _, h := range commonCustomHeaders {
-		if strings.Contains(lower, strings.ToLower(h)) {
-			return h
-		}
-	}
-	return "Authorization"
 }
 
 // findUnnegated scans all occurrences of keyword in text and returns true if
@@ -3326,6 +3509,7 @@ func mapResources(doc *openapi3.T, out *spec.APISpec, basePath string) error {
 		// disagree on the same identity.
 		pathResourceIDOverride := readPathItemResourceID(pathItem, path)
 		pathTenantScopeColumn := readPathItemTenantScopeColumn(pathItem, path)
+		pathMembershipField := readPathItemMembershipField(pathItem, path)
 		pathCritical := readPathItemCritical(pathItem, path)
 		pathSyncable, _ := boolExtension(pathItem.Extensions, extensionPPSyncable)
 		pathTier := readTierExtension(pathItem.Extensions, fmt.Sprintf("path %q", path))
@@ -3415,7 +3599,10 @@ func mapResources(doc *openapi3.T, out *spec.APISpec, basePath string) error {
 				descriptionSynthesized = true
 			}
 
-			params := mapParameters(pathItem, op)
+			params, err := mapParameters(pathItem, op)
+			if err != nil {
+				return fmt.Errorf("map parameters for %s %q: %w", strings.ToUpper(method), path, err)
+			}
 			body, requestContentType, bodyJSONFallback, bodyRequired, bodyIsArray := mapRequestBody(op.RequestBody, method, path)
 
 			endpoint := spec.Endpoint{
@@ -3424,12 +3611,14 @@ func mapResources(doc *openapi3.T, out *spec.APISpec, basePath string) error {
 				BaseURL:                operationServerBaseURL(out.BaseURL, pathItem, op),
 				Description:            description,
 				DescriptionSynthesized: descriptionSynthesized,
+				Deprecated:             op.Deprecated,
 				Params:                 params,
 				Body:                   body,
 				BodyJSONFallback:       bodyJSONFallback,
 				BodyRequired:           bodyRequired,
 				BodyIsArray:            bodyIsArray,
 				RequestContentType:     requestContentType,
+				RequestBodyExample:     requestBodyMediaExample(op.RequestBody),
 				Tags:                   append([]string{}, op.Tags...),
 			}
 			endpoint.Tier = readTierExtension(op.Extensions, fmt.Sprintf("%s %q", strings.ToUpper(method), path))
@@ -3446,6 +3635,7 @@ func mapResources(doc *openapi3.T, out *spec.APISpec, basePath string) error {
 				endpoint.DataSourceStrategy = pathDataSourceStrategy
 			}
 			endpoint.HappyArgs = readHappyArgsExtension(op.Extensions, fmt.Sprintf("%s %q", strings.ToUpper(method), path))
+			endpoint.HappyStdin = readHappyStdinExtension(op.Extensions, fmt.Sprintf("%s %q", strings.ToUpper(method), path))
 			if ex := readExampleExtension(op.Extensions, fmt.Sprintf("%s %q", strings.ToUpper(method), path)); ex != "" {
 				endpoint.Example = ex
 			}
@@ -3484,6 +3674,14 @@ func mapResources(doc *openapi3.T, out *spec.APISpec, basePath string) error {
 			// templates do not re-walk schemas at generation time.
 			if responseUsesBinary(op) {
 				endpoint.ResponseFormat = spec.ResponseFormatBinary
+			} else if accept := textResponseAcceptType(op); accept != "" {
+				endpoint.ResponseFormat = spec.ResponseFormatText
+				endpoint.HeaderOverrides = upsertHeaderOverride(endpoint.HeaderOverrides, "Accept", accept)
+			} else if responseUsesXML(op) {
+				// XML-only success bodies normalize to JSON (response_format: xml).
+				// Accept is pinned later by EnsureXMLAcceptHeaders, after header
+				// merges, so an explicit Accept override is preserved.
+				endpoint.ResponseFormat = spec.ResponseFormatXML
 			}
 			if pathResourceIDOverride != "" {
 				endpoint.IDField = pathResourceIDOverride
@@ -3492,15 +3690,33 @@ func mapResources(doc *openapi3.T, out *spec.APISpec, basePath string) error {
 				endpoint.IDFieldFromPathParam = true
 			} else {
 				endpoint.IDField = resolveIDFieldFromResponseSchema(op, targetResourceName)
+				if endpoint.IDField == "name" {
+					warnf("%s %q: response-schema ID fallback chose display field \"name\"; add x-resource-id if the API exposes a stable identifier", strings.ToUpper(method), path)
+				}
 			}
 			if strings.ToUpper(method) == "POST" {
 				endpoint.Pagination = detectPostQueryIDWalkPagination(endpoint.Body, op, endpoint.IDField)
 			}
 			endpoint.TenantScopeColumn = pathTenantScopeColumn
+			endpoint.MembershipField = pathMembershipField
 			endpoint.Critical = pathCritical
+			if mutation, present := boolExtension(op.Extensions, extensionPPMutation); present {
+				endpoint.Mutation = new(mutation)
+			}
+			if raw, present := op.Extensions[extensionPPDestructive]; present {
+				if destructive, ok := boolExtension(op.Extensions, extensionPPDestructive); ok {
+					endpoint.Destructive = new(destructive)
+				} else {
+					warnf("%s %q: %s must be a boolean; ignoring %T value", strings.ToUpper(method), path, extensionPPDestructive, raw)
+				}
+			}
+			if replaySafe, present := boolExtension(op.Extensions, extensionPPReplaySafe); present {
+				endpoint.ReplaySafe = new(replaySafe)
+			}
 			opSyncable, _ := boolExtension(op.Extensions, extensionPPSyncable)
 			endpoint.Syncable = pathSyncable || opSyncable
 			endpoint.Walker = readWalkerExtension(op.Extensions, fmt.Sprintf("%s %q", strings.ToUpper(method), path))
+			endpoint.SyncParams = readSyncParamsExtension(op.Extensions, fmt.Sprintf("%s %q", strings.ToUpper(method), path))
 
 			// Binary-only success responses (e.g. PDF/octet-stream downloads)
 			// would otherwise receive the default Accept: application/json and
@@ -3545,7 +3761,16 @@ func operationServerBaseURL(specBaseURL string, pathItem *openapi3.PathItem, op 
 	if len(servers) == 0 || servers[0] == nil {
 		return ""
 	}
-	baseURL, _ := resolveServerURL(servers[0])
+	baseURL, basePath := resolveServerURL(servers[0])
+	if baseURL != "" {
+		baseURL += basePath
+	} else if basePath != "" {
+		configuredBase, configuredErr := url.Parse(strings.TrimSpace(specBaseURL))
+		relativeBase, relativeErr := url.Parse(basePath)
+		if configuredErr == nil && relativeErr == nil && configuredBase.IsAbs() {
+			baseURL = configuredBase.ResolveReference(relativeBase).String()
+		}
+	}
 	if baseURL == "" || baseURL == strings.TrimRight(specBaseURL, "/") {
 		return ""
 	}
@@ -3647,6 +3872,9 @@ func resolveServerURLTemplate(server *openapi3.Server) (baseURL, basePath string
 		}
 		return ""
 	})
+	if baseURL, basePath, ok := resolveProtocolRelativeServerURL(serverURL); ok {
+		return baseURL, basePath, placeholders, defaults
+	}
 	serverURL = normalizeURLSlashes(serverURL)
 	serverURL = strings.TrimRight(serverURL, "/")
 	if serverURL == "" {
@@ -3691,6 +3919,52 @@ func normalizeURLSlashes(s string) string {
 	s = strings.Replace(s, "http:/", "http://", 1)
 	s = strings.Replace(s, "https:/", "https://", 1)
 	return s
+}
+
+func preferredTopLevelServer(servers openapi3.Servers) *openapi3.Server {
+	if len(servers) == 0 || servers[0] == nil {
+		return nil
+	}
+	protocolRelativeHost, ok := protocolRelativeServerHost(servers[0].URL)
+	if !ok {
+		return servers[0]
+	}
+	for _, server := range servers[1:] {
+		if server == nil {
+			continue
+		}
+		parsed, err := url.Parse(strings.TrimSpace(server.URL))
+		if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") &&
+			strings.EqualFold(parsed.Host, protocolRelativeHost) {
+			return server
+		}
+	}
+	return servers[0]
+}
+
+func protocolRelativeServerHost(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "///") {
+		return "", false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "", false
+	}
+	return parsed.Host, true
+}
+
+func resolveProtocolRelativeServerURL(raw string) (baseURL, basePath string, ok bool) {
+	host, ok := protocolRelativeServerHost(raw)
+	if !ok {
+		return "", "", false
+	}
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", "", false
+	}
+	path := parsed.EscapedPath()
+	return "https://" + host, strings.TrimRight(path, "/"), true
 }
 
 // mergeServerTemplatePlaceholders folds the placeholders the parser pulled
@@ -3759,6 +4033,9 @@ func resolveServerURL(server *openapi3.Server) (baseURL, basePath string) {
 		}
 		serverURL = serverURL[:start] + serverURL[end+1:]
 	}
+	if baseURL, basePath, ok := resolveProtocolRelativeServerURL(serverURL); ok {
+		return baseURL, basePath
+	}
 	serverURL = normalizeURLSlashes(serverURL)
 	serverURL = strings.TrimRight(serverURL, "/")
 	if serverURL == "" {
@@ -3781,13 +4058,17 @@ func mostCommonOperationServer(doc *openapi3.T) (baseURL, basePath string) {
 	if doc == nil || doc.Paths == nil {
 		return "", ""
 	}
-	urlCounts := map[string]int{}
+	type resolvedServer struct {
+		baseURL  string
+		basePath string
+	}
+	urlCounts := map[resolvedServer]int{}
 	pathCounts := map[string]int{}
 	tally := func(servers openapi3.Servers) {
 		for _, srv := range servers {
 			u, p := resolveServerURL(srv)
 			if u != "" {
-				urlCounts[u]++
+				urlCounts[resolvedServer{baseURL: u, basePath: p}]++
 			} else if p != "" {
 				pathCounts[p]++
 			}
@@ -3817,8 +4098,18 @@ func mostCommonOperationServer(doc *openapi3.T) (baseURL, basePath string) {
 		}
 		return best
 	}
-	if u := pickTopKey(urlCounts); u != "" {
-		return u, ""
+	var best resolvedServer
+	var bestCount int
+	for server, count := range urlCounts {
+		key := server.baseURL + server.basePath
+		bestKey := best.baseURL + best.basePath
+		if count > bestCount || (count == bestCount && key < bestKey) {
+			best = server
+			bestCount = count
+		}
+	}
+	if best.baseURL != "" {
+		return best.baseURL, best.basePath
 	}
 	if p := pickTopKey(pathCounts); p != "" {
 		warnf("no top-level servers; using most common per-operation relative path %q (generated CLI will need base_url in config)", p)
@@ -3987,8 +4278,6 @@ func assignAliasesForEndpoints(endpoints map[string]spec.Endpoint) {
 }
 
 func computeAlias(method, path, endpointName string) string {
-	_ = endpointName
-
 	hasPathParam := strings.Contains(path, "{")
 	switch strings.ToUpper(method) {
 	case "GET":
@@ -3997,7 +4286,10 @@ func computeAlias(method, path, endpointName string) string {
 		}
 		return "list"
 	case "POST":
-		return "create"
+		if spec.CreateShapedPOST(path, endpointName) {
+			return "create"
+		}
+		return ""
 	case "PUT", "PATCH":
 		return "update"
 	case "DELETE":
@@ -4016,7 +4308,7 @@ func classifyGlobalParams(resources map[string]spec.Resource) {
 
 		seen := map[string]struct{}{}
 		for _, param := range endpoint.Params {
-			if isPathSubstitutionParam(param) {
+			if isPathSubstitutionParam(param) || !isQueryParamLocation(param) {
 				continue
 			}
 			key := strings.ToLower(param.Name)
@@ -4099,6 +4391,10 @@ func classifyGlobalParams(resources map[string]spec.Resource) {
 			if _, ok := scopeParams[key]; ok {
 				param.Required = true
 				param.GlobalScope = true
+				// Scope flags are env-backed and must send their fallback
+				// without cobra Changed(). A schema default is no longer a
+				// server assumption once the flag is required.
+				param.ServerDefault = false
 			} else if isGlobalFilterCandidate(param) {
 				if _, ok := filteredParams[key]; ok {
 					droppedCounts[key]++
@@ -4143,14 +4439,17 @@ func isPathSubstitutionParam(param spec.Param) bool {
 }
 
 func isGlobalFilterCandidate(param spec.Param) bool {
-	// A param carrying an explicit default expresses deliberate must-send
-	// intent: the author wants that value on the wire, not the API's implicit
-	// server-side default. Exclude such params from the global-frequency filter
-	// so a ubiquitous-but-load-bearing flag (e.g. a supportsAllDrives-style
-	// access scope that defaults true) is not silently stripped, while plain
-	// high-frequency boilerplate (prettyPrint, quotaUser) with no default is
-	// still dropped.
-	return !isPathSubstitutionParam(param) && !param.Required && param.Default == nil
+	// A defaulted param stays on the command even when it is ubiquitous.
+	// Native defaults are client-sent; an OpenAPI optional default is a
+	// server assumption the caller may still override. Dropping the flag
+	// would remove that override. High-frequency params with no default
+	// (prettyPrint, quotaUser) remain eligible to drop.
+	return isQueryParamLocation(param) && !isPathSubstitutionParam(param) && !param.Required && param.Default == nil
+}
+
+func isQueryParamLocation(param spec.Param) bool {
+	loc := strings.TrimSpace(param.In)
+	return loc == "" || strings.EqualFold(loc, "query")
 }
 
 func isRetainableSoleGlobalInputParam(param spec.Param) bool {
@@ -4342,7 +4641,7 @@ func hasPathParams(path string) bool {
 	return strings.Contains(path, "{") && strings.Contains(path, "}")
 }
 
-func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) []spec.Param {
+func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) ([]spec.Param, error) {
 	merged := mergeParameters(pathItem, op)
 	var urlNameOverrides map[string]string
 	urlNameOverridesRead := false
@@ -4351,15 +4650,25 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) []spec.P
 		if parameter == nil {
 			continue
 		}
-		if parameter.In != openapi3.ParameterInPath && parameter.In != openapi3.ParameterInQuery {
+		if parameter.In != openapi3.ParameterInPath && parameter.In != openapi3.ParameterInQuery && parameter.In != openapi3.ParameterInHeader {
 			continue
 		}
 
 		schema := schemaRefValue(parameter.Schema)
-		// Skip parameters with names that can't be Go identifiers
+		// Skip parameters with names that can't be Go identifiers.
+		// A leading $ on a query name is an OData key ($top): keep the
+		// original as the wire name and the remainder as the flag when
+		// that remainder is an identifier. $.xgafv-style names are not flags.
 		paramName := parameter.Name
+		dollarWire := ""
 		if strings.HasPrefix(paramName, "$") || strings.HasPrefix(paramName, ".") {
-			continue
+			rest := strings.TrimPrefix(paramName, "$")
+			if parameter.In == openapi3.ParameterInQuery && strings.HasPrefix(parameter.Name, "$") && simpleQueryIdentRE.MatchString(rest) {
+				dollarWire = parameter.Name
+				paramName = rest
+			} else {
+				continue
+			}
 		}
 		// Skip phantom names ("" / "[]") that some specs emit for unnamed
 		// array query params. They are not usable MCP/CLI arguments and would
@@ -4373,6 +4682,7 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) []spec.P
 		}
 		param := spec.Param{
 			Name:        paramName,
+			In:          string(parameter.In),
 			Type:        mapSchemaType(schema),
 			Required:    parameter.Required,
 			Positional:  parameter.In == openapi3.ParameterInPath,
@@ -4382,11 +4692,23 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) []spec.P
 		}
 		param.Example = parameterExample(parameter, schema)
 		if parameter.In == openapi3.ParameterInQuery {
+			serialization, err := parameter.SerializationMethod()
+			if err != nil {
+				return nil, fmt.Errorf("query parameter %q has invalid serialization: %w", paramName, err)
+			}
+			if !supportedQuerySerialization(serialization) {
+				return nil, fmt.Errorf("query parameter %q has invalid serialization: style=%q explode=%t", paramName, serialization.Style, serialization.Explode)
+			}
+			param.QueryStyle = serialization.Style
+			param.QueryExplode = &serialization.Explode
 			if !urlNameOverridesRead {
 				urlNameOverrides = readParamURLNameOverrides(pathItem, op)
 				urlNameOverridesRead = true
 			}
-			param.URLName = paramURLName(paramName, parameter.Extensions, urlNameOverrides)
+			param.URLName = paramURLName(parameter.Name, parameter.Extensions, urlNameOverrides)
+			if param.URLName == "" && dollarWire != "" {
+				param.URLName = dollarWire
+			}
 			if dispatch, ok := boolExtension(parameter.Extensions, extensionDispatchParam); ok {
 				param.DispatchParam = dispatch
 				param.DispatchParamSet = true
@@ -4397,7 +4719,15 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) []spec.P
 		}
 		if schema != nil && schema.Default != nil {
 			param.Default = schema.Default
+			// Path defaults fill a URL segment and are client-sent. Optional
+			// query, header, and cookie defaults are what the server assumes
+			// when the parameter is absent.
+			if !parameter.Required && parameter.In != openapi3.ParameterInPath {
+				param.ServerDefault = true
+			}
 		}
+		setParamMaximum(&param, schema)
+		setParamMinimum(&param, schema)
 		if param.Positional {
 			param.Required = true
 		}
@@ -4409,7 +4739,132 @@ func mapParameters(pathItem *openapi3.PathItem, op *openapi3.Operation) []spec.P
 	// instead of required positional args.
 	reclassifyPathParamModifiers(params)
 
-	return params
+	return params, nil
+}
+
+func supportedQuerySerialization(method *openapi3.SerializationMethod) bool {
+	if method == nil {
+		return false
+	}
+	switch method.Style {
+	case openapi3.SerializationForm, openapi3.SerializationSpaceDelimited, openapi3.SerializationPipeDelimited:
+		return true
+	case openapi3.SerializationDeepObject:
+		return method.Explode
+	default:
+		return false
+	}
+}
+
+// setParamMaximum records a numeric upper-bound constraint from the schema onto
+// the param, normalizing the two OpenAPI encodings of an exclusive bound.
+// OpenAPI 3.1 writes `exclusiveMaximum: N` as a number; OpenAPI 3.0 writes
+// `maximum: N` plus `exclusiveMaximum: true`. Either way the largest legal value
+// is strictly below N, so it lands in ExclusiveMaximum; a plain inclusive
+// `maximum` lands in Maximum. Downstream (the sync profiler) turns whichever is
+// set into an effective integer page-size cap.
+func setParamMaximum(param *spec.Param, schema *openapi3.Schema) {
+	if param == nil || schema == nil {
+		return
+	}
+	// OpenAPI 3.0: `exclusiveMaximum: true` turns `maximum` into an exclusive
+	// bound — it is not also an inclusive one.
+	if schema.ExclusiveMax.IsTrue() {
+		if schema.Max != nil {
+			param.ExclusiveMaximum = schema.Max
+		}
+		return
+	}
+	// OpenAPI 3.1 (or no exclusive modifier): `maximum` is inclusive, and a
+	// numeric `exclusiveMaximum` is an independent assertion. Both may be
+	// present; capture each so the profiler can take the most restrictive.
+	if schema.Max != nil {
+		param.Maximum = schema.Max
+	}
+	if schema.ExclusiveMax.Value != nil {
+		param.ExclusiveMaximum = schema.ExclusiveMax.Value
+	}
+}
+
+// setParamMinimum records the first legal numeric lower bound. Integer
+// exclusiveMinimum (OpenAPI 3.1's number, or 3.0's minimum plus
+// exclusiveMinimum: true) becomes the first integer strictly above that
+// bound, so sync can seed an offset or page from one inclusive value.
+// allOf members are the same constraint, so a minimum that lives only on
+// a member still counts; the highest floor wins. oneOf and anyOf are
+// alternatives and are not folded in.
+func setParamMinimum(param *spec.Param, schema *openapi3.Schema) {
+	if param == nil || schema == nil {
+		return
+	}
+	param.Minimum = tightestSchemaMinimum(schema, param.Type, map[*openapi3.Schema]struct{}{})
+}
+
+func tightestSchemaMinimum(schema *openapi3.Schema, typ string, seen map[*openapi3.Schema]struct{}) *float64 {
+	if schema == nil {
+		return nil
+	}
+	if _, ok := seen[schema]; ok {
+		return nil
+	}
+	seen[schema] = struct{}{}
+
+	best := directSchemaMinimum(schema, typ)
+	for _, ref := range schema.AllOf {
+		best = tighterLowerBound(best, tightestSchemaMinimum(schemaRefValue(ref), typ, seen))
+	}
+	return best
+}
+
+func tighterLowerBound(current, candidate *float64) *float64 {
+	if candidate == nil || math.IsNaN(*candidate) || math.IsInf(*candidate, 0) {
+		return current
+	}
+	if current == nil || math.IsNaN(*current) || math.IsInf(*current, 0) || *candidate > *current {
+		return candidate
+	}
+	return current
+}
+
+func directSchemaMinimum(schema *openapi3.Schema, typ string) *float64 {
+	minimum := schema.Min
+	if !schemaMinimumIsInteger(schema, typ) {
+		return minimum
+	}
+	if exclusive := exclusiveMinimumBound(schema); exclusive != nil && (minimum == nil || *exclusive >= *minimum) {
+		value := math.Floor(*exclusive) + 1
+		return &value
+	}
+	return minimum
+}
+
+func schemaMinimumIsInteger(schema *openapi3.Schema, typ string) bool {
+	if isIntegerParamType(typ) {
+		return true
+	}
+	return schema != nil && schema.Type != nil && schema.Type.Includes(openapi3.TypeInteger)
+}
+
+func isIntegerParamType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "int", "integer":
+		return true
+	default:
+		return false
+	}
+}
+
+func exclusiveMinimumBound(schema *openapi3.Schema) *float64 {
+	if schema == nil {
+		return nil
+	}
+	if schema.ExclusiveMin.Value != nil {
+		return schema.ExclusiveMin.Value
+	}
+	if schema.ExclusiveMin.IsTrue() {
+		return schema.Min
+	}
+	return nil
 }
 
 func readParamURLNameOverrides(pathItem *openapi3.PathItem, op *openapi3.Operation) map[string]string {
@@ -4743,8 +5198,17 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 	}
 
 	requestContentType, media := requestBodyMediaType(requestBody.Content)
-	if media == nil || media.Schema == nil || media.Schema.Value == nil {
+	if media == nil {
 		return nil, "", false, false, false
+	}
+	if media.Schema == nil || media.Schema.Value == nil {
+		if isRawRequestContentType(requestContentType) {
+			return nil, requestContentType, false, requestBody.Required, false
+		}
+		return nil, "", false, false, false
+	}
+	if isRawRequestContentType(requestContentType) {
+		return nil, requestContentType, false, requestBody.Required, false
 	}
 
 	// Bare top-level array request body: no object properties to flatten to
@@ -4755,6 +5219,27 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 	// with HTTP 422 "Invalid json" (e.g. Tripletex [BETA] PUT
 	// /supplierInvoice/voucher/{id}/postings, body [{"posting":{...}}]).
 	if media.Schema.Value.Type != nil && media.Schema.Value.Type.Is(openapi3.TypeArray) {
+		// An array-root multipart body means "one or more file parts". The item
+		// schema is no help: Atlassian, for one, emits their Java MultipartFile
+		// type here rather than `type: string, format: binary`, so the file-ness
+		// is carried by the content type alone.
+		//
+		// Dropping the content type here left endpointUsesMultipart seeing "",
+		// so the generator emitted its generic JSON path and the command POSTed
+		// a JSON body naming a local file path — which the endpoint can never
+		// accept, while its help text still advertised multipart. Synthesize the
+		// binary param instead; multipartBodyMaps routes a binary
+		// param into fileFields, and the client's PostMultipart already builds a
+		// real multipart body.
+		if isMultipartContentType(requestContentType) {
+			return []spec.Param{{
+				Name:        "file",
+				Type:        "string",
+				Format:      "binary",
+				Required:    requestBody.Required,
+				Description: "Path to the file to upload.",
+			}}, requestContentType, false, requestBody.Required, false
+		}
 		if !isJSONContentType(requestContentType) {
 			warnf("skipping request body for %s %q: array-root body and content type %q is not JSON-shaped", strings.ToUpper(method), path, requestContentType)
 			return nil, "", false, false, false
@@ -4765,7 +5250,8 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 
 	properties := map[string]*openapi3.SchemaRef{}
 	required := map[string]struct{}{}
-	if collectAllOfProperties(media.Schema, properties, required, map[*openapi3.Schema]struct{}{}) {
+	declaredBy := map[string]*openapi3.Schema{}
+	if collectAllOfProperties(media.Schema, properties, required, declaredBy, map[*openapi3.Schema]struct{}{}, foldBodyNames) {
 		// oneOf/anyOf at the body root cannot be flattened to named flags.
 		// Only enable the --body-json fallback for JSON-shaped content
 		// types; the runtime decode path is wired through the JSON branch
@@ -4783,6 +5269,8 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 		return nil, "", false, false, false
 	}
 	inferCSVArrays := isJSONContentType(requestContentType)
+	walk := newBodyFieldWalk(method, path, inferCSVArrays)
+	rootSchema := schemaRefValue(media.Schema)
 
 	names := make([]string, 0, len(properties))
 	for name := range properties {
@@ -4793,12 +5281,15 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 	body := make([]spec.Param, 0, len(names))
 	seenCamelNames := map[string]bool{}
 	for _, name := range names {
+		schema := schemaRefValue(properties[name])
+		if bodySchemaReadOnly(schema) {
+			continue
+		}
 		camelName := toCamelCase(name)
 		if seenCamelNames[camelName] {
 			continue
 		}
 		seenCamelNames[camelName] = true
-		schema := schemaRefValue(properties[name])
 		paramSchema := bodyParamSchema(schema)
 		description := schemaDescription(schema)
 		if description == "" {
@@ -4808,14 +5299,23 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 			description = humanizeFieldName(name)
 		}
 		param := spec.Param{
-			Name:        name,
-			Type:        mapBodyParamType(paramSchema, inferCSVArrays),
-			Required:    isRequired(required, name),
-			Description: description,
-			Fields:      mapBodyFields(paramSchema, inferCSVArrays),
-			Enum:        schemaEnum(paramSchema),
-			Format:      schemaFormat(paramSchema),
-			Example:     schemaExample(paramSchema),
+			Name:              name,
+			Type:              mapBodyParamType(paramSchema, inferCSVArrays),
+			Required:          isRequired(required, name),
+			Description:       description,
+			Enum:              schemaEnum(paramSchema),
+			EnumUnsatisfiable: schemaEnumUnsatisfiable(paramSchema),
+			Format:            schemaFormat(paramSchema),
+			Example:           schemaExample(paramSchema),
+		}
+		if walk.repeats(schema, declaredBy[name]) {
+			walk.warnCycle(name, properties[name])
+		} else {
+			walk.prefix = append(walk.prefix, name)
+			added := walk.push(walk.closure(rootSchema))
+			param.Fields = walk.fields(schema, 0)
+			walk.pop(added)
+			walk.prefix = walk.prefix[:len(walk.prefix)-1]
 		}
 		if schemaHasCompositeUnionAlternative(paramSchema, map[*openapi3.Schema]struct{}{}) {
 			param.Type = "string"
@@ -4824,9 +5324,9 @@ func mapRequestBody(requestBodyRef *openapi3.RequestBodyRef, method, path string
 		if inferCSVArrays && isStringArraySchema(paramSchema) {
 			param.ItemType = "string"
 		}
-		if paramSchema != nil && paramSchema.Default != nil {
-			param.Default = paramSchema.Default
-		}
+		assignBodySchemaDefault(&param, paramSchema)
+		setParamMaximum(&param, paramSchema)
+		setParamMinimum(&param, paramSchema)
 		// For array types, propagate item-level enum as a Fields entry
 		// so downstream consumers (profiler) can access it.
 		if paramSchema != nil && paramSchema.Type != nil && paramSchema.Type.Is(openapi3.TypeArray) &&
@@ -4862,6 +5362,25 @@ func isJSONContentType(ct string) bool {
 	return strings.HasPrefix(ct, "application/") && strings.HasSuffix(ct, "+json")
 }
 
+// isMultipartContentType reports whether ct is a multipart request body.
+func isMultipartContentType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	return base == "multipart/form-data"
+}
+
+func isRawRequestContentType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	if base == "" || isJSONContentType(base) {
+		return false
+	}
+	switch base {
+	case "multipart/form-data", "application/x-www-form-urlencoded":
+		return false
+	default:
+		return true
+	}
+}
+
 func requestBodyMediaType(content openapi3.Content) (string, *openapi3.MediaType) {
 	if content == nil {
 		return "", nil
@@ -4887,12 +5406,50 @@ func requestBodyMediaType(content openapi3.Content) (string, *openapi3.MediaType
 			return contentType, media
 		}
 	}
+	for _, contentType := range contentTypes {
+		if media := content[contentType]; media != nil {
+			return contentType, media
+		}
+	}
 
 	return "", nil
 }
 
+// AllOf members describe the same property; unions and child schemas do not.
+func bodySchemaReadOnly(schema *openapi3.Schema) bool {
+	pending := []*openapi3.Schema{schema}
+	visited := map[*openapi3.Schema]struct{}{}
+	for len(pending) > 0 {
+		schema := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if schema == nil {
+			continue
+		}
+		if _, seen := visited[schema]; seen {
+			continue
+		}
+		visited[schema] = struct{}{}
+		if schema.ReadOnly {
+			return true
+		}
+		for _, ref := range schema.AllOf {
+			pending = append(pending, schemaRefValue(ref))
+		}
+	}
+	return false
+}
+
 func bodyParamSchema(schema *openapi3.Schema) *openapi3.Schema {
-	if schema == nil || len(schema.AllOf) == 0 {
+	if schema == nil {
+		return nil
+	}
+	// anyOf/oneOf wrappers have no schema.Type. Without this unwrap,
+	// mapSchemaType falls back to string and the JSON body quotes numbers
+	// and booleans. allOf still merges below; its scalar members unwrap too.
+	if len(schema.AllOf) == 0 {
+		if scalar := singleScalarUnionBranch(schema); scalar != nil {
+			return scalar
+		}
 		return schema
 	}
 
@@ -4902,7 +5459,7 @@ func bodyParamSchema(schema *openapi3.Schema) *openapi3.Schema {
 
 	properties := map[string]*openapi3.SchemaRef{}
 	required := map[string]struct{}{}
-	if collectAllOfProperties(&openapi3.SchemaRef{Value: schema}, properties, required, map[*openapi3.Schema]struct{}{}) || len(properties) == 0 {
+	if collectAllOfProperties(&openapi3.SchemaRef{Value: schema}, properties, required, nil, map[*openapi3.Schema]struct{}{}, foldBodyNames) || len(properties) == 0 {
 		return schema
 	}
 
@@ -4936,6 +5493,9 @@ func firstAllOfNonObjectSchema(schema *openapi3.Schema, visited map[*openapi3.Sc
 		if value == nil {
 			continue
 		}
+		if scalar := singleScalarUnionBranch(value); scalar != nil {
+			value = scalar
+		}
 		if hasDirectObjectShape(value) {
 			hasObject = true
 		} else if firstScalar == nil && (value.Items != nil || (value.Type != nil && !value.Type.Includes(openapi3.TypeObject))) {
@@ -4962,71 +5522,420 @@ func hasDirectObjectShape(schema *openapi3.Schema) bool {
 	return len(schema.Properties) > 0
 }
 
-func mapBodyFields(schema *openapi3.Schema, inferCSVArrays bool) []spec.Param {
-	return mapBodyFieldsDepth(schema, inferCSVArrays, map[*openapi3.Schema]struct{}{}, 0)
+// Keep multiple non-null branches and object/array alternatives as unions so
+// polymorphic bodies retain --body-json / json_or_scalar.
+func singleScalarUnionBranch(schema *openapi3.Schema) *openapi3.Schema {
+	return singleScalarUnionBranchVisited(schema, map[*openapi3.Schema]struct{}{})
 }
 
-const maxBodyFieldDepth = 8
-
-func mapBodyFieldsDepth(schema *openapi3.Schema, inferCSVArrays bool, visited map[*openapi3.Schema]struct{}, depth int) []spec.Param {
-	if !isObjectSchema(schema) || len(schema.Properties) == 0 {
+func singleScalarUnionBranchVisited(schema *openapi3.Schema, visited map[*openapi3.Schema]struct{}) *openapi3.Schema {
+	if schema == nil || schemaDeclaresNonNullType(schema) {
 		return nil
 	}
-	if depth >= maxBodyFieldDepth {
+	branches := scalarUnionBranches(schema)
+	if len(branches) == 0 {
 		return nil
 	}
-	if _, ok := visited[schema]; ok {
+	if _, seen := visited[schema]; seen {
 		return nil
 	}
 	visited[schema] = struct{}{}
 	defer delete(visited, schema)
 
-	names := make([]string, 0, len(schema.Properties))
-	for name := range schema.Properties {
+	var scalar *openapi3.Schema
+	for _, ref := range branches {
+		value := schemaRefValue(ref)
+		if value == nil {
+			return nil
+		}
+		if isNullSchema(value) {
+			continue
+		}
+		if nested := singleScalarUnionBranchVisited(value, visited); nested != nil {
+			value = nested
+		}
+		if !isNonNullScalarSchema(value) {
+			return nil
+		}
+		if scalar != nil {
+			return nil
+		}
+		scalar = value
+	}
+	if scalar == nil {
+		return nil
+	}
+	return overlayUnionScalar(schema, scalar)
+}
+
+func scalarUnionBranches(schema *openapi3.Schema) openapi3.SchemaRefs {
+	if schema == nil || (len(schema.AnyOf) > 0 && len(schema.OneOf) > 0) {
+		return nil
+	}
+	if len(schema.OneOf) > 0 {
+		return schema.OneOf
+	}
+	return schema.AnyOf
+}
+
+func schemaDeclaresNonNullType(schema *openapi3.Schema) bool {
+	if schema == nil || schema.Type == nil || schema.Type.IsEmpty() {
+		return false
+	}
+	for _, typ := range schema.Type.Slice() {
+		if typ != openapi3.TypeNull {
+			return true
+		}
+	}
+	return false
+}
+
+func isNullSchema(schema *openapi3.Schema) bool {
+	if schema == nil || schema.Type == nil || schema.Type.IsEmpty() {
+		return false
+	}
+	return !schemaDeclaresNonNullType(schema)
+}
+
+func isNonNullScalarSchema(schema *openapi3.Schema) bool {
+	if schema == nil || schema.Type == nil || schema.Type.IsEmpty() {
+		return false
+	}
+	if schema.Type.Includes(openapi3.TypeObject) || schema.Type.Includes(openapi3.TypeArray) || len(schema.Properties) > 0 || schema.Items != nil {
+		return false
+	}
+	sawScalar := false
+	for _, typ := range schema.Type.Slice() {
+		if typ == openapi3.TypeNull {
+			continue
+		}
+		if typ != openapi3.TypeBoolean && typ != openapi3.TypeInteger && typ != openapi3.TypeNumber && typ != openapi3.TypeString {
+			return false
+		}
+		sawScalar = true
+	}
+	return sawScalar
+}
+
+// Flag encoding reads format, default, bounds, and enum from the schema
+// bodyParamSchema returns. Sibling constraints fill what the scalar branch
+// left empty. Enums are combined because a value must satisfy both lists:
+// a wrapper that allows only "a" must not keep a branch value "b".
+func overlayUnionScalar(wrapper, scalar *openapi3.Schema) *openapi3.Schema {
+	if wrapper == nil || scalar == nil || wrapper == scalar {
+		return scalar
+	}
+	out := *scalar
+	if out.Description == "" {
+		out.Description = wrapper.Description
+	}
+	if out.Format == "" {
+		out.Format = wrapper.Format
+	}
+	if out.Default == nil {
+		out.Default = wrapper.Default
+	}
+	if out.Example == nil {
+		out.Example = wrapper.Example
+	}
+	if len(out.Examples) == 0 {
+		out.Examples = wrapper.Examples
+	}
+	if len(out.Enum) == 0 {
+		out.Enum = wrapper.Enum
+	} else if len(wrapper.Enum) > 0 {
+		out.Enum = intersectSchemaEnums(wrapper.Enum, out.Enum)
+	}
+	if out.Min == nil {
+		out.Min = wrapper.Min
+	}
+	if out.Max == nil {
+		out.Max = wrapper.Max
+	}
+	if !out.ExclusiveMin.IsSet() && wrapper.ExclusiveMin.IsSet() {
+		out.ExclusiveMin = wrapper.ExclusiveMin
+	}
+	if !out.ExclusiveMax.IsSet() && wrapper.ExclusiveMax.IsSet() {
+		out.ExclusiveMax = wrapper.ExclusiveMax
+	}
+	return &out
+}
+
+// Both lists apply together. Wrapper order is kept so the first allowed
+// value stays the one declared beside the union. An empty overlap must not
+// fall back to the wider branch set or to "no enum".
+func intersectSchemaEnums(wrapper, branch []any) []any {
+	branchKeys := make(map[string]struct{}, len(branch))
+	for _, value := range branch {
+		branchKeys[enumValueKey(value)] = struct{}{}
+	}
+	out := make([]any, 0, len(wrapper))
+	seen := make(map[string]struct{}, len(wrapper))
+	for _, value := range wrapper {
+		key := enumValueKey(value)
+		if _, ok := branchKeys[key]; !ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, value)
+	}
+	if len(out) == 0 {
+		// An empty Enum is "no constraint" in the generated flag check, so a
+		// disjoint pair would accept every string. Keep a marker the flag
+		// rejects instead of dropping the constraint.
+		return []any{unsatisfiableEnumToken}
+	}
+	return out
+}
+
+// A listed enum value would be accepted by the flag. This marker is stripped
+// before emission and only means the flag must reject every supplied value.
+const unsatisfiableEnumToken = "\x00pp-unsatisfiable-enum"
+
+func schemaEnumUnsatisfiable(schema *openapi3.Schema) bool {
+	if schema == nil || len(schema.Enum) != 1 {
+		return false
+	}
+	text, ok := schema.Enum[0].(string)
+	return ok && text == unsatisfiableEnumToken
+}
+
+func enumValueKey(value any) string {
+	if text, ok := value.(string); ok {
+		return "s:" + text
+	}
+	return "o:" + fmt.Sprint(value)
+}
+
+const maxBodyFieldDepth = 8
+
+// bodyFieldWalk flattens one request body. ancestors is the path of schemas
+// already entered; closures memoizes allOf identity so a merged copy is not
+// required to notice a cycle.
+type bodyFieldWalk struct {
+	inferCSVArrays bool
+	method         string
+	endpoint       string
+	ancestors      map[*openapi3.Schema]struct{}
+	closures       map[*openapi3.Schema]map[*openapi3.Schema]struct{}
+	warned         map[string]struct{}
+	prefix         []string
+}
+
+func newBodyFieldWalk(method, endpoint string, inferCSVArrays bool) *bodyFieldWalk {
+	return &bodyFieldWalk{
+		inferCSVArrays: inferCSVArrays,
+		method:         method,
+		endpoint:       endpoint,
+		ancestors:      map[*openapi3.Schema]struct{}{},
+		closures:       map[*openapi3.Schema]map[*openapi3.Schema]struct{}{},
+		warned:         map[string]struct{}{},
+	}
+}
+
+// repeats reports a writable cycle: the property's schema is already on the
+// path, or the property points back at the schema that declared it (the
+// declarer sits in that schema's allOf closure). allOf merges allocate a new
+// schema per visit, so pointer identity on the merged copy never hits.
+func (w *bodyFieldWalk) repeats(schema, declaredBy *openapi3.Schema) bool {
+	if w == nil || schema == nil {
+		return false
+	}
+	for target := range w.closure(schema) {
+		if _, ok := w.ancestors[target]; ok {
+			return true
+		}
+		if declaredBy != nil {
+			if _, ok := w.closure(target)[declaredBy]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *bodyFieldWalk) warnCycle(name string, ref *openapi3.SchemaRef) {
+	if w == nil {
+		return
+	}
+	parts := append(append([]string{}, w.prefix...), name)
+	label := strings.Join(parts, ".")
+	if _, ok := w.warned[label]; ok {
+		return
+	}
+	w.warned[label] = struct{}{}
+	target := "a schema already on this path"
+	if ref != nil && ref.Ref != "" {
+		target = ref.Ref
+	}
+	where := ""
+	if w.method != "" || w.endpoint != "" {
+		where = fmt.Sprintf("%s %q: ", strings.ToUpper(w.method), w.endpoint)
+	}
+	warnf("%srequest body field %q repeats %s; omitting nested flags (pass that object as JSON, or the full body with --stdin)", where, label, target)
+}
+
+// closure is schema plus the allOf members it is composed of. Property
+// schemas are not included; those are nested values, not this object's identity.
+func (w *bodyFieldWalk) closure(schema *openapi3.Schema) map[*openapi3.Schema]struct{} {
+	if schema == nil {
+		return nil
+	}
+	if cached, ok := w.closures[schema]; ok {
+		return cached
+	}
+	out := map[*openapi3.Schema]struct{}{}
+	w.closures[schema] = out
+	var walk func(*openapi3.Schema)
+	walk = func(s *openapi3.Schema) {
+		if s == nil {
+			return
+		}
+		if _, ok := out[s]; ok {
+			return
+		}
+		out[s] = struct{}{}
+		for _, sub := range s.AllOf {
+			walk(schemaRefValue(sub))
+		}
+	}
+	walk(schema)
+	return out
+}
+
+func (w *bodyFieldWalk) push(schemas map[*openapi3.Schema]struct{}) []*openapi3.Schema {
+	if len(schemas) == 0 {
+		return nil
+	}
+	added := make([]*openapi3.Schema, 0, len(schemas))
+	for schema := range schemas {
+		if schema == nil {
+			continue
+		}
+		if _, ok := w.ancestors[schema]; ok {
+			continue
+		}
+		w.ancestors[schema] = struct{}{}
+		added = append(added, schema)
+	}
+	return added
+}
+
+func (w *bodyFieldWalk) pop(added []*openapi3.Schema) {
+	for _, schema := range added {
+		delete(w.ancestors, schema)
+	}
+}
+
+func (w *bodyFieldWalk) fields(schema *openapi3.Schema, depth int) []spec.Param {
+	if w == nil || schema == nil || depth >= maxBodyFieldDepth {
+		return nil
+	}
+	props := map[string]*openapi3.SchemaRef{}
+	required := map[string]struct{}{}
+	declared := map[string]*openapi3.Schema{}
+	// Keep spec property names. Folding them here renames the JSON key and
+	// misses required, which is declared against the original name.
+	if collectAllOfProperties(&openapi3.SchemaRef{Value: schema}, props, required, declared, map[*openapi3.Schema]struct{}{}, keepBodyNames) || len(props) == 0 {
+		return nil
+	}
+
+	names := make([]string, 0, len(props))
+	for name := range props {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 
-	required := map[string]struct{}{}
-	for _, name := range schema.Required {
-		required[name] = struct{}{}
-	}
-
+	here := w.closure(schema)
 	fields := make([]spec.Param, 0, len(names))
 	for _, name := range names {
-		fieldSchema := bodyParamSchema(schemaRefValue(schema.Properties[name]))
-		description := schemaDescription(schemaRefValue(schema.Properties[name]))
+		propertyRef := props[name]
+		propertySchema := schemaRefValue(propertyRef)
+		if bodySchemaReadOnly(propertySchema) {
+			continue
+		}
+		fieldSchema := bodyParamSchema(propertySchema)
+		description := schemaDescription(propertySchema)
 		if description == "" {
 			description = schemaDescription(fieldSchema)
 		}
 		if description == "" {
 			description = humanizeFieldName(name)
 		}
-		fields = append(fields, spec.Param{
-			Name:        name,
-			Type:        mapBodyParamType(fieldSchema, inferCSVArrays),
-			Required:    isRequired(required, name),
-			Description: description,
-			Fields:      mapBodyFieldsDepth(fieldSchema, inferCSVArrays, visited, depth+1),
-			Enum:        schemaEnum(fieldSchema),
-			Format:      schemaFormat(fieldSchema),
-		})
+		publicName, bodyName := nestedBodyPublicName(name)
+		field := spec.Param{
+			Name:              publicName,
+			BodyName:          bodyName,
+			Type:              mapBodyParamType(fieldSchema, w.inferCSVArrays),
+			Required:          isRequired(required, name),
+			Description:       description,
+			Enum:              schemaEnum(fieldSchema),
+			EnumUnsatisfiable: schemaEnumUnsatisfiable(fieldSchema),
+			Format:            schemaFormat(fieldSchema),
+		}
+		if w.repeats(propertySchema, declared[name]) {
+			w.warnCycle(name, propertyRef)
+		} else {
+			w.prefix = append(w.prefix, name)
+			added := w.push(here)
+			field.Fields = w.fields(propertySchema, depth+1)
+			w.pop(added)
+			w.prefix = w.prefix[:len(w.prefix)-1]
+		}
 		if schemaHasCompositeUnionAlternative(fieldSchema, map[*openapi3.Schema]struct{}{}) {
-			fields[len(fields)-1].Type = "string"
-			fields[len(fields)-1].Format = "json_or_scalar"
+			field.Type = "string"
+			field.Format = "json_or_scalar"
 		}
-		if inferCSVArrays && isStringArraySchema(fieldSchema) {
-			fields[len(fields)-1].ItemType = "string"
+		if w.inferCSVArrays && isStringArraySchema(fieldSchema) {
+			field.ItemType = "string"
 		}
+		assignBodySchemaDefault(&field, fieldSchema)
+		fields = append(fields, field)
 	}
 	return fields
+}
+
+// assignBodySchemaDefault copies an OpenAPI schema default onto a body
+// field. Optional defaults are server assumptions: help shows them, and
+// the request omits them until the caller sets the value. Required
+// defaults stay client-sent once the enclosing object is included; a
+// prefilled child must not by itself put an omitted object on the wire.
+func assignBodySchemaDefault(param *spec.Param, schema *openapi3.Schema) {
+	if param == nil || schema == nil || schema.Default == nil {
+		return
+	}
+	param.Default = schema.Default
+	if !param.Required {
+		param.ServerDefault = true
+	}
+}
+
+const (
+	foldBodyNames = true
+	keepBodyNames = false
+)
+
+func nestedBodyPublicName(wireName string) (publicName, bodyName string) {
+	publicName = naming.ASCIIFold(wireName)
+	if publicName == "" {
+		publicName = wireName
+	}
+	if publicName != wireName {
+		bodyName = wireName
+	}
+	return publicName, bodyName
 }
 
 func collectAllOfProperties(
 	schemaRef *openapi3.SchemaRef,
 	properties map[string]*openapi3.SchemaRef,
 	required map[string]struct{},
+	declaredBy map[string]*openapi3.Schema,
 	visited map[*openapi3.Schema]struct{},
+	foldNames bool,
 ) bool {
 	if schemaRef == nil || schemaRef.Value == nil {
 		return false
@@ -5043,7 +5952,7 @@ func collectAllOfProperties(
 	}
 
 	for _, sub := range schema.AllOf {
-		if collectAllOfProperties(sub, properties, required, visited) {
+		if collectAllOfProperties(sub, properties, required, declaredBy, visited, foldNames) {
 			return true
 		}
 	}
@@ -5054,7 +5963,14 @@ func collectAllOfProperties(
 		if prop == nil {
 			continue
 		}
-		properties[naming.ASCIIFold(name)] = prop
+		key := name
+		if foldNames {
+			key = naming.ASCIIFold(name)
+		}
+		properties[key] = prop
+		if declaredBy != nil {
+			declaredBy[key] = schema
+		}
 	}
 
 	return false
@@ -5199,6 +6115,63 @@ func responseUsesBinary(op *openapi3.Operation) bool {
 	return false
 }
 
+// responseUsesXML reports whether the operation's success response is
+// XML-only. It returns true when at least one declared success media type is
+// XML (application/xml, text/xml, or a *+xml suffix other than xhtml) and none
+// is JSON. A mixed JSON+XML response keeps the JSON default, so only genuinely
+// XML-only endpoints opt into the xml response_format normalization path.
+func responseUsesXML(op *openapi3.Operation) bool {
+	if op == nil || op.Responses == nil {
+		return false
+	}
+	success := selectSuccessResponse(op.Responses)
+	if success == nil || success.Value == nil || len(success.Value.Content) == 0 {
+		return false
+	}
+	sawXML := false
+	for ct := range success.Value.Content {
+		base := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+		switch {
+		case base == "application/json", base == "text/json", strings.HasSuffix(base, "+json"):
+			return false
+		case xmlResponseContentType(base):
+			sawXML = true
+		}
+	}
+	return sawXML
+}
+
+// xmlResponseContentType reports whether a media type is XML for response
+// normalization. application/xhtml+xml is intentionally excluded: it is
+// HTML-shaped and belongs to the html response path, not XML normalization.
+func xmlResponseContentType(base string) bool {
+	if base == "" || base == "application/xhtml+xml" {
+		return false
+	}
+	return base == "application/xml" || base == "text/xml" || strings.HasSuffix(base, "+xml")
+}
+
+func textResponseAcceptType(op *openapi3.Operation) string {
+	if op == nil || op.Responses == nil {
+		return ""
+	}
+	success := selectSuccessResponse(op.Responses)
+	if success == nil || success.Value == nil || len(success.Value.Content) == 0 {
+		return ""
+	}
+	contentTypes := sortedContentTypes(success.Value.Content)
+	for _, contentType := range contentTypes {
+		base := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+		if !strings.HasPrefix(base, "text/") || base == "text/json" || base == "text/xml" {
+			return ""
+		}
+	}
+	if len(contentTypes) == 0 {
+		return ""
+	}
+	return contentTypes[0]
+}
+
 func binaryContentType(contentType string) bool {
 	base := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
 	if base == "" {
@@ -5328,6 +6301,26 @@ func readPathItemTenantScopeColumn(pathItem *openapi3.PathItem, path string) str
 	}
 }
 
+// readPathItemMembershipField reads `x-pp-membership-field` from a path item.
+// String-only; other shapes warn and return "". Mirrors
+// readPathItemTenantScopeColumn.
+func readPathItemMembershipField(pathItem *openapi3.PathItem, path string) string {
+	if pathItem == nil || pathItem.Extensions == nil {
+		return ""
+	}
+	raw, ok := pathItem.Extensions["x-pp-membership-field"]
+	if !ok {
+		return ""
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	default:
+		warnf("path %q: x-pp-membership-field must be a string, got %T; ignoring", path, raw)
+		return ""
+	}
+}
+
 // readPathItemCritical reads the `x-critical` extension from a path item.
 // Accepts native booleans and the truthy strings "true"/"1" (case-insensitive).
 // Other shapes emit a warning and return false.
@@ -5428,6 +6421,27 @@ func readHappyArgsExtension(extensions map[string]any, context string) string {
 		return ""
 	}
 	return strings.TrimSpace(value)
+}
+
+func readHappyStdinExtension(extensions map[string]any, context string) string {
+	if extensions == nil {
+		return ""
+	}
+	raw, ok := extensions[extensionHappyStdin]
+	if !ok || raw == nil {
+		return ""
+	}
+	value, ok := raw.(string)
+	if !ok {
+		warnf("%s: %s must be a string, got %T; ignoring", context, extensionHappyStdin, raw)
+		return ""
+	}
+	value = strings.TrimSpace(value)
+	if value == "" || !json.Valid([]byte(value)) {
+		warnf("%s: %s must contain valid JSON; ignoring", context, extensionHappyStdin)
+		return ""
+	}
+	return value
 }
 
 // readExampleExtension reads an operation-level x-pp-example string and returns
@@ -5575,6 +6589,73 @@ func readWalkerExtension(extensions map[string]any, context string) *spec.Walker
 	return &cfg
 }
 
+// readSyncParamsExtension reads the `x-sync-params` operation extension.
+// Values are query parameters applied only during generated sync so a list
+// command can keep the API's documented default (status=open) while sync
+// mirrors the complete resource. Malformed values warn and return nil.
+func readSyncParamsExtension(extensions map[string]any, context string) map[string]string {
+	if extensions == nil {
+		return nil
+	}
+	raw, ok := extensions[extensionSyncParams]
+	if !ok || raw == nil {
+		return nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		warnf("%s: %s must be an object mapping parameter names to values; ignoring", context, extensionSyncParams)
+		return nil
+	}
+	var out map[string]string
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		paramName := strings.TrimSpace(name)
+		if paramName == "" {
+			warnf("%s: %s entries must have a non-empty parameter name; ignoring", context, extensionSyncParams)
+			continue
+		}
+		rendered := strings.TrimSpace(stringifyExtensionScalar(values[name]))
+		if rendered == "" {
+			warnf("%s: %s.%s must be a non-empty value; ignoring", context, extensionSyncParams, name)
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[paramName] = rendered
+	}
+	return out
+}
+
+func stringifyExtensionScalar(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case bool:
+		return strconv.FormatBool(v)
+	case json.Number:
+		return v.String()
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 64)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
+}
+
 // Member paths can provide a stronger primary-key signal than generic response
 // fallbacks: /sites/{siteId} points at siteId even when the schema also has a
 // display name. Prefer placeholders after the endpoint's target resource
@@ -5626,7 +6707,7 @@ func responsePropertyForPathParam(schema *openapi3.Schema, paramName string) str
 	if schema == nil || paramName == "" {
 		return ""
 	}
-	if propRef, ok := schema.Properties[paramName]; ok && propRef != nil && isPlausibleIDFieldSchema(schemaRefValue(propRef)) {
+	if propRef, ok := schema.Properties[paramName]; ok && propRef != nil && isSoloUsableIDField(paramName, schemaRefValue(propRef)) {
 		return paramName
 	}
 	paramSnake := toSnakeCase(paramName)
@@ -5639,7 +6720,7 @@ func responsePropertyForPathParam(schema *openapi3.Schema, paramName string) str
 		if toSnakeCase(propName) != paramSnake {
 			continue
 		}
-		if propRef := schema.Properties[propName]; propRef != nil && isPlausibleIDFieldSchema(schemaRefValue(propRef)) {
+		if propRef := schema.Properties[propName]; propRef != nil && isSoloUsableIDField(propName, schemaRefValue(propRef)) {
 			return propName
 		}
 	}
@@ -5661,11 +6742,17 @@ func responseItemSchema(op *openapi3.Operation) *openapi3.Schema {
 	return unwrapItemSchema(schemaRef.Value)
 }
 
-// resolveIDFieldFromResponseSchema implements tiers 2-5 of the IDField fallback
+// resolveIDFieldFromResponseSchema implements tiers 2-6 of the IDField fallback
 // chain: prefer "id", then a resource-prefixed key (`<singular>_id` /
-// `_uuid` / `_guid`), then a vendor identifier (`gid` / `sid` / `uid` /
-// `uuid` / `guid`), then "name", then the first scalar field listed in the
-// response schema's `required:` array (walking properties in their schema order).
+// `_uuid` / `_guid` / `_uid`), then a vendor identifier (`gid` / `sid` /
+// `uid` / `uuid` / `guid`), then a sole remaining `<own>_uid` field whose
+// stem is the resource's collection noun, then a URL-shaped identifier
+// (`uri` / `self` / `selfLink` / `href` / `url`), then "name", then the first
+// solo-usable required scalar. When the first required identity field is
+// date-shaped (format, name, or ISO-date example) and later required string
+// fields exist, those fields are joined with `+` so the store can key the
+// real composite row identity; a date-shaped field is never emitted as a
+// solo IDField because CanonicalResourceID rejects ISO-date values.
 // Returns "" when no field qualifies; templates fall through to runtime list
 // scanning. Tier 1 (`x-resource-id` extension) is handled separately by the
 // caller — it overrides every tier here.
@@ -5710,33 +6797,31 @@ func resolveIDFieldFromResponseSchema(op *openapi3.Operation, resourceName strin
 		}
 	}
 
-	// Tier 4: explicit `name`
+	// Tier 3.6: sole remaining `<stem>_uid` / camelCase `stemUid` whose
+	// stem is the resource's own collection noun. Resource names like
+	// `account-alerts-open` do not yield the mid-name stem `alert` in
+	// tier 3, so `alertUid` would otherwise be missed. A foreign
+	// reference such as `accountUid` on `/sites` must not win over
+	// `name` or a qualified URL. Exact `uid` stays in tier 3.5.
+	if id := soleStemUIDField(itemSchema, resourceName); id != "" {
+		return id
+	}
+
+	// Tier 4: URL-shaped identifiers. These trail id-shaped keys so APIs that
+	// expose both `id` and `self` keep keying on the compact primary key.
+	if id := urlShapedIDField(itemSchema, itemFields.required); id != "" {
+		return id
+	}
+
+	// Tier 5: explicit `name`
 	if _, ok := itemSchema.Properties["name"]; ok {
 		return "name"
 	}
 
-	// Tier 5: first plausible-PK scalar field appearing in the schema's
-	// required[] array, matched against properties in their schema-declared
-	// order. kin-openapi preserves YAML/JSON property order in MapKeys/Extensions
-	// but not via range over Properties (it's a Go map). Fall back to iterating
-	// the required[] slice itself: that order is stable and is what spec authors
-	// intend when they care about which field "wins."
-	//
-	// "Plausible-PK" excludes boolean, enum, and date/date-time fields even
-	// though they are scalar — they are structurally low-cardinality or
-	// non-identifier-shaped, so committing them as a runtime override
-	// collapses unrelated rows onto the same PK during upsert.
-	for _, fieldName := range itemSchema.Required {
-		propRef, ok := itemSchema.Properties[fieldName]
-		if !ok || propRef == nil || propRef.Value == nil {
-			continue
-		}
-		if isPlausibleIDFieldSchema(propRef.Value) {
-			return fieldName
-		}
-	}
-
-	return ""
+	// Tier 6: first solo-usable required scalar, or a composite when the
+	// first identity field is date-shaped. required[] order is stable;
+	// ranging Properties is not.
+	return resolveRequiredIDField(itemSchema)
 }
 
 type idSchemaFields struct {
@@ -5791,13 +6876,13 @@ func collectIDSchemaFieldsInto(schemaRef *openapi3.SchemaRef, fields *idSchemaFi
 }
 
 // resourcePrefixedIDField returns the first property whose snake-cased name
-// matches `<singular_resource>_id`, then `_uuid`, then `_guid`. Returns "" when
-// the resource name is empty or no property matches. Property names are
-// returned verbatim so callers preserve the spec's original casing (e.g.
-// `categoryId` rather than `category_id`).
+// matches a resource-derived base plus `_id`, then `_uuid`, then `_guid`,
+// then `_uid`. Composed resource names also probe their leaf segment so
+// child collections like `projects_tasks` can key on `taskId`. Property
+// names are returned verbatim so callers preserve the spec's original casing.
 func resourcePrefixedIDField(schema *openapi3.Schema, resourceName string) string {
-	singular := singularizeIdentifier(toSnakeCase(resourceName))
-	if singular == "" {
+	bases := resourceIDBaseCandidates(resourceName)
+	if len(bases) == 0 {
 		return ""
 	}
 	// Sort property names so behavior is deterministic across Go map
@@ -5808,15 +6893,149 @@ func resourcePrefixedIDField(schema *openapi3.Schema, resourceName string) strin
 		propNames = append(propNames, name)
 	}
 	sort.Strings(propNames)
-	for _, suffix := range []string{"_id", "_uuid", "_guid"} {
-		target := singular + suffix
+	for _, suffix := range []string{"_id", "_uuid", "_guid", "_uid"} {
+		for _, base := range bases {
+			target := base + suffix
+			for _, propName := range propNames {
+				if toSnakeCase(propName) == target {
+					return propName
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// soleStemUIDField returns the sole property whose snake-cased name is
+// `<own>_uid` for this resource's collection noun, with a plausible scalar
+// schema. Bare `uid` is left to the vendor-identifier tier. A foreign
+// `accountUid` on a non-account collection is ignored so later tiers can
+// keep `name` or a qualified URL. Two own-stem spellings are ambiguous
+// and return "".
+func soleStemUIDField(schema *openapi3.Schema, resourceName string) string {
+	if schema == nil {
+		return ""
+	}
+	own := resourceOwnIdentityStem(resourceName)
+	if own == "" {
+		return ""
+	}
+	var match string
+	for name, propRef := range schema.Properties {
+		if stemUIDFieldStem(name) != own {
+			continue
+		}
+		if !isPlausibleIDFieldSchema(schemaRefValue(propRef)) {
+			continue
+		}
+		if match != "" {
+			return ""
+		}
+		match = name
+	}
+	return match
+}
+
+func stemUIDFieldStem(propName string) string {
+	snake := toSnakeCase(propName)
+	if !strings.HasSuffix(snake, "_uid") || len(snake) <= len("_uid") {
+		return ""
+	}
+	return strings.TrimSuffix(snake, "_uid")
+}
+
+// resourceOwnIdentityStem is the collection noun a resource's own
+// `<stem>_uid` would use. Multi-segment names keep the last token that
+// actually singularizes (`account-alerts-open` → `alert`) so a parent
+// or status segment is not treated as the item identity.
+func resourceOwnIdentityStem(resourceName string) string {
+	snake := strings.Trim(toSnakeCase(resourceName), "_")
+	if snake == "" {
+		return ""
+	}
+	tokens := strings.Split(snake, "_")
+	own := ""
+	for _, tok := range tokens {
+		tok = strings.Trim(tok, "_")
+		if tok == "" {
+			continue
+		}
+		singular := singularizeIdentifier(tok)
+		if singular != tok {
+			own = singular
+		}
+	}
+	if own != "" {
+		return own
+	}
+	return singularizeIdentifier(tokens[len(tokens)-1])
+}
+
+func resourceIDBaseCandidates(resourceName string) []string {
+	snake := strings.Trim(toSnakeCase(resourceName), "_")
+	if snake == "" {
+		return nil
+	}
+	candidates := []string{}
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.Trim(s, "_")
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		candidates = append(candidates, s)
+	}
+	add(singularizeIdentifier(snake))
+	if i := strings.LastIndex(snake, "_"); i >= 0 && i+1 < len(snake) {
+		add(singularizeIdentifier(snake[i+1:]))
+	}
+	return candidates
+}
+
+func urlShapedIDField(schema *openapi3.Schema, required []string) string {
+	if schema == nil {
+		return ""
+	}
+	requiredSet := map[string]struct{}{}
+	for _, name := range required {
+		requiredSet[name] = struct{}{}
+	}
+	propNames := make([]string, 0, len(schema.Properties))
+	for name := range schema.Properties {
+		propNames = append(propNames, name)
+	}
+	sort.Strings(propNames)
+	for _, key := range []string{"uri", "self", "selfLink", "href", "url"} {
+		keySnake := toSnakeCase(key)
 		for _, propName := range propNames {
-			if toSnakeCase(propName) == target {
+			if propName != key && toSnakeCase(propName) != keySnake {
+				continue
+			}
+			propRef := schema.Properties[propName]
+			propSchema := schemaRefValue(propRef)
+			if propRef != nil && isPlausibleIDFieldSchema(propSchema) && urlFieldLooksIdentifier(propName, propSchema, isRequired(requiredSet, propName)) {
 				return propName
 			}
 		}
 	}
 	return ""
+}
+
+func urlFieldLooksIdentifier(name string, schema *openapi3.Schema, required bool) bool {
+	if required {
+		return true
+	}
+	if schema == nil {
+		return false
+	}
+	text := strings.ToLower(strings.Join([]string{name, schema.Title, schema.Description, schema.Format}, " "))
+	for _, token := range []string{"unique", "identifier", "permalink", "canonical", "resource uri", "resource url"} {
+		if strings.Contains(text, token) {
+			return true
+		}
+	}
+	return false
 }
 
 // singularizeIdentifier returns a simple singular form of a snake-cased
@@ -5864,16 +7083,15 @@ func singularizeIdentifier(s string) string {
 
 // unwrapItemSchema returns the schema of items inside a list response. Handles
 // four shapes: bare array (return Items.Value), {data: [...]} wrapper (fast
-// path; mirrors mapResponse's handling), single-named-array envelope where the
-// resource is wrapped under its own key alongside scalar/object metadata
-// siblings (e.g. Kalshi's {events: [...], cursor: "..."}), and bare object
-// (no array, treat as a single-item resource and inspect its fields).
+// path; mirrors mapResponse's handling), single-named-array envelope whose
+// other properties are paging or envelope metadata (e.g. {events: [...],
+// cursor: "..."}), and a record (no array, or one array plus a domain field
+// such as an id or commandId — inspect the object's own fields).
 //
-// The single-named-array envelope detection is deliberately strict: it
-// requires *exactly one* array-typed property at the top level. Multi-array
-// envelopes (e.g. /portfolio/positions returning event_positions and
-// market_positions) fall through to the bare-object path; they need explicit
-// per-resource declaration since picking one would lose data.
+// Single-array detection requires exactly one array-typed property and
+// rejects any sibling that is not paging or envelope metadata, so a detail
+// object is not treated as a page. Multi-array envelopes fall through to the
+// record path; picking one array would drop the others.
 func unwrapItemSchema(schema *openapi3.Schema) *openapi3.Schema {
 	if schema == nil {
 		return nil
@@ -5890,24 +7108,110 @@ func unwrapItemSchema(schema *openapi3.Schema) *openapi3.Schema {
 			return schemaRefValue(data.Items)
 		}
 	}
-	// Single-named-array envelope: object whose only array-typed property is
-	// the resource list, with the rest being pagination/metadata fields. This
-	// catches API patterns like {events: [...], cursor: "..."} where the
-	// wrapper key matches the resource name. Without this, the PK profiler
-	// would walk the wrapper itself and pick a scalar sibling (cursor,
-	// has_more) as the resource ID.
+	// Single-named-array envelope: one array plus paging/envelope siblings
+	// ({events: [...], cursor: "..."}). A record that merely contains one
+	// array keeps its own fields so the PK walk does not pick a child id.
 	if itemRef, _ := singleArrayPropertyRef(schema); itemRef != nil {
 		return schemaRefValue(itemRef)
 	}
 	return schema
 }
 
+// envelopeMetadataPropertyNames lists sibling names that may sit next to a
+// single array when that object is a list envelope. Domain fields are absent
+// on purpose: an id, a command id, or any other record field means the array
+// is one property of the record. Names are matched after stripping case and
+// separators, so TotalCount, nextPageToken, and request_id all hit.
+var envelopeMetadataPropertyNames = func() map[string]bool {
+	names := []string{
+		"after",
+		"before",
+		"continuation",
+		"continuation_token",
+		"count",
+		"current_page",
+		"cursor",
+		"end_cursor",
+		"has_more",
+		"has_next",
+		"has_previous",
+		"item_count",
+		"items_per_page",
+		"limit",
+		"links",
+		"meta",
+		"metadata",
+		"next",
+		"next_cursor",
+		"next_link",
+		"next_offset",
+		"next_page",
+		"next_page_token",
+		"next_page_url",
+		"next_token",
+		"next_url",
+		"offset",
+		"page",
+		"page_count",
+		"page_details",
+		"page_info",
+		"page_number",
+		"page_size",
+		"page_token",
+		"pagination",
+		"paging",
+		"per_page",
+		"prev",
+		"prev_cursor",
+		"prev_page",
+		"previous",
+		"previous_cursor",
+		"previous_page",
+		"request_id",
+		"response_metadata",
+		"result_size_estimate",
+		"results_metadata",
+		"results_per_page",
+		"start_cursor",
+		"status_code",
+		"total",
+		"total_count",
+		"total_items",
+		"total_pages",
+		"total_results",
+	}
+	set := make(map[string]bool, len(names))
+	for _, name := range names {
+		set[normalizeEnvelopePropertyName(name)] = true
+	}
+	return set
+}()
+
+func normalizeEnvelopePropertyName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if r == '_' || r == '-' {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+func isEnvelopeMetadataProperty(name string) bool {
+	return envelopeMetadataPropertyNames[normalizeEnvelopePropertyName(name)]
+}
+
 // singleArrayPropertyRef returns the items schema ref and property name of an
-// object's sole array-typed property, or nil if zero or multiple array
-// properties exist.
-// Non-array siblings (scalars, objects) are ignored — they're typically
-// pagination metadata.
+// object's sole array-typed property when every other property is paging or
+// envelope metadata. It returns nil when there is not exactly one array, or
+// when a sibling is part of the record. A malformed array (no items) is
+// ignored and does not count as that sibling.
 func singleArrayPropertyRef(schema *openapi3.Schema) (*openapi3.SchemaRef, string) {
+	if schema == nil {
+		return nil, ""
+	}
 	var items *openapi3.SchemaRef
 	var name string
 	count := 0
@@ -5923,10 +7227,26 @@ func singleArrayPropertyRef(schema *openapi3.Schema) (*openapi3.SchemaRef, strin
 		name = propName
 		items = prop.Items
 	}
-	if count == 1 {
-		return items, name
+	if count != 1 || !envelopeMetadataSiblings(schema, name) {
+		return nil, ""
 	}
-	return nil, ""
+	return items, name
+}
+
+func envelopeMetadataSiblings(schema *openapi3.Schema, arrayName string) bool {
+	for propName, propRef := range schema.Properties {
+		if propName == arrayName {
+			continue
+		}
+		prop := schemaRefValue(propRef)
+		if isArraySchema(prop) && prop.Items == nil {
+			continue
+		}
+		if !isEnvelopeMetadataProperty(propName) {
+			return false
+		}
+	}
+	return true
 }
 
 // isScalarSchema reports whether the schema's type is a scalar — string,
@@ -5946,12 +7266,12 @@ func isScalarSchema(schema *openapi3.Schema) bool {
 	return false
 }
 
-// isPlausibleIDFieldSchema is the tier-5 PK predicate: a scalar that is also
-// not boolean, not enum-restricted, and not date/date-time formatted. Booleans
-// have cardinality 2 (true/false), enums have hand-picked low cardinality, and
-// date/date-time fields are timestamps — none can serve as a primary key
-// without collapsing distinct rows during upsert. See profiler.resourceIDFieldOverrides
-// and store.UpsertBatch.
+// isPlausibleIDFieldSchema is the schema-only PK predicate: a scalar that is
+// also not boolean, not enum-restricted, and not date/date-time formatted.
+// Name- and example-shaped dates are rejected separately by
+// isDateShapedIDField so a required `date` string without format cannot
+// become a solo IDField. See profiler.resourceIDFieldOverrides and
+// store.UpsertBatch.
 func isPlausibleIDFieldSchema(schema *openapi3.Schema) bool {
 	if !isScalarSchema(schema) {
 		return false
@@ -5967,6 +7287,132 @@ func isPlausibleIDFieldSchema(schema *openapi3.Schema) bool {
 		return false
 	}
 	return true
+}
+
+func isSoloUsableIDField(name string, schema *openapi3.Schema) bool {
+	return isPlausibleIDFieldSchema(schema) && !isDateShapedIDField(name, schema)
+}
+
+func resolveRequiredIDField(itemSchema *openapi3.Schema) string {
+	if itemSchema == nil {
+		return ""
+	}
+	var compositeParts []string
+	composing := false
+	for _, fieldName := range itemSchema.Required {
+		propRef, ok := itemSchema.Properties[fieldName]
+		if !ok || propRef == nil || propRef.Value == nil {
+			continue
+		}
+		schema := propRef.Value
+		if !isIdentityCapableScalar(schema) {
+			continue
+		}
+		if composing {
+			if isDateShapedIDField(fieldName, schema) {
+				continue
+			}
+			if isPlausibleIDFieldSchema(schema) && !isVolatileCompositeFieldName(fieldName) {
+				compositeParts = append(compositeParts, fieldName)
+			}
+			continue
+		}
+		if isDateShapedIDField(fieldName, schema) {
+			composing = true
+			if isCompositeIDPartSchema(schema) {
+				compositeParts = append(compositeParts, fieldName)
+			}
+			continue
+		}
+		if isPlausibleIDFieldSchema(schema) {
+			return fieldName
+		}
+	}
+	if composing && len(compositeParts) >= 2 {
+		return strings.Join(compositeParts, resourceIDFieldCompositeSep)
+	}
+	return ""
+}
+
+func isIdentityCapableScalar(schema *openapi3.Schema) bool {
+	if !isScalarSchema(schema) {
+		return false
+	}
+	if schema.Type.Includes(openapi3.TypeBoolean) {
+		return false
+	}
+	return len(schema.Enum) == 0
+}
+
+func isCompositeIDPartSchema(schema *openapi3.Schema) bool {
+	if schema == nil || schema.Type == nil {
+		return false
+	}
+	if len(schema.Enum) > 0 {
+		return false
+	}
+	if schema.Type.Includes(openapi3.TypeBoolean) {
+		return false
+	}
+	return schema.Type.Includes(openapi3.TypeString) ||
+		schema.Type.Includes(openapi3.TypeInteger) ||
+		schema.Type.Includes(openapi3.TypeNumber)
+}
+
+func isVolatileCompositeFieldName(name string) bool {
+	n := strings.ToLower(toSnakeCase(name))
+	switch n {
+	case "status", "state", "type", "kind", "mode", "phase", "stage",
+		"result", "outcome", "message", "description", "title", "label",
+		"note", "comment", "reason", "visibility", "severity", "priority",
+		"name", "display_name", "full_name", "short_name":
+		return true
+	}
+	for tok := range strings.SplitSeq(n, "_") {
+		switch tok {
+		case "token", "tokens", "count", "total", "amount", "price",
+			"quantity", "sum", "avg", "average", "score", "weight",
+			"volume", "size", "percent", "ratio", "balance", "qty":
+			return true
+		}
+	}
+	return false
+}
+
+func isDateShapedIDField(name string, schema *openapi3.Schema) bool {
+	if schema != nil {
+		format := strings.ToLower(schema.Format)
+		if format == "date" || format == "date-time" {
+			return true
+		}
+		if exampleLooksLikeISODate(schema.Example) {
+			return true
+		}
+	}
+	return isDateShapedIDFieldName(name)
+}
+
+func isDateShapedIDFieldName(name string) bool {
+	n := strings.ToLower(toSnakeCase(name))
+	switch n {
+	case "date", "datetime", "date_time", "timestamp":
+		return true
+	}
+	return strings.HasSuffix(n, "_date") ||
+		strings.HasSuffix(n, "_at") ||
+		strings.HasSuffix(n, "_datetime") ||
+		strings.HasSuffix(n, "_timestamp")
+}
+
+func exampleLooksLikeISODate(example any) bool {
+	switch v := example.(type) {
+	case string:
+		return isoDatePattern.MatchString(strings.TrimSpace(v))
+	case time.Time:
+		return true
+	default:
+		return false
+	}
 }
 
 func mapTypes(doc *openapi3.T, out *spec.APISpec) {
@@ -6228,11 +7674,14 @@ func isStringArraySchema(schema *openapi3.Schema) bool {
 }
 
 func schemaEnum(schema *openapi3.Schema) []string {
-	if schema == nil || len(schema.Enum) == 0 {
+	if schema == nil || len(schema.Enum) == 0 || schemaEnumUnsatisfiable(schema) {
 		return nil
 	}
 	enum := make([]string, 0, len(schema.Enum))
 	for _, value := range schema.Enum {
+		if text, ok := value.(string); ok && text == unsatisfiableEnumToken {
+			continue
+		}
 		switch v := value.(type) {
 		case string:
 			enum = append(enum, v)
@@ -6272,20 +7721,47 @@ func parameterExample(parameter *openapi3.Parameter, schema *openapi3.Schema) an
 	if parameter.Example != nil {
 		return parameter.Example
 	}
-	if len(parameter.Examples) > 0 {
-		names := make([]string, 0, len(parameter.Examples))
-		for name := range parameter.Examples {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			ref := parameter.Examples[name]
-			if ref != nil && ref.Value != nil && ref.Value.Value != nil {
-				return ref.Value.Value
-			}
-		}
+	if value := firstNamedExampleValue(parameter.Examples); value != nil {
+		return value
 	}
 	return schemaExample(schema)
+}
+
+// Same media type mapRequestBody turns into flags, so example fields match
+// the generated command. A singular example wins; named examples follow
+// sorted-name order because map iteration is not stable.
+func requestBodyMediaExample(requestBodyRef *openapi3.RequestBodyRef) any {
+	requestBody := requestBodyValue(requestBodyRef)
+	if requestBody == nil {
+		return nil
+	}
+	_, media := requestBodyMediaType(requestBody.Content)
+	if media == nil {
+		return nil
+	}
+	if media.Example != nil {
+		return media.Example
+	}
+	return firstNamedExampleValue(media.Examples)
+}
+
+func firstNamedExampleValue(examples openapi3.Examples) any {
+	if len(examples) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(examples))
+	for name := range examples {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ref := examples[name]
+		if ref == nil || ref.Value == nil || ref.Value.Value == nil {
+			continue
+		}
+		return ref.Value.Value
+	}
+	return nil
 }
 
 func schemaDescription(schema *openapi3.Schema) string {
@@ -7270,6 +8746,21 @@ func isGoogleAPIsServerURL(raw string) bool {
 	return false
 }
 
+// isGoogleServiceAccountOAuth2 narrows the Google auth scaffold to OAuth2
+// schemes. A plain bearer scheme on a Google-hosted proxy still represents a
+// user-supplied token and must keep the normal bearer path.
+func isGoogleServiceAccountOAuth2(doc *openapi3.T, scheme *openapi3.SecurityScheme, auth spec.AuthConfig) bool {
+	if scheme == nil || !strings.EqualFold(strings.TrimSpace(scheme.Type), "oauth2") || auth.Type != "bearer_token" {
+		return false
+	}
+	// Preserve an explicitly declared browser flow. Google-hosted APIs can
+	// expose ordinary user OAuth alongside service-account-compatible scopes.
+	if strings.TrimSpace(auth.AuthorizationURL) != "" {
+		return false
+	}
+	return hasGoogleAPIsServer(doc)
+}
+
 func operationIDResourceVariants(resourceName string) []string {
 	resource := toSnakeCase(strings.TrimSpace(resourceName))
 	if resource == "" {
@@ -7569,6 +9060,10 @@ func cleanSpecName(title string) string {
 	return cleanSpecNameInternal(title, true)
 }
 
+func SpecNameSlug(title string) string {
+	return cleanSpecName(title)
+}
+
 // cleanSpecNameUnicode is cleanSpecName without the ASCII fold, so display_name
 // keeps accents the slug must drop for filesystem and shell safety.
 func cleanSpecNameUnicode(title string) string {
@@ -7816,38 +9311,55 @@ func selectDescription(summary, description string) string {
 	return description
 }
 
+func paginationParamKey(name string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "$")
+}
+
 func detectPagination(params []spec.Param, op *openapi3.Operation) *spec.Pagination {
-	// Map lowercase parameter name back to the spec's original casing so
-	// the detected LimitParam/CursorParam preserves whatever the API
-	// expects (e.g. Google APIs reject `pagesize` but accept `pageSize`).
+	// Map the candidate key back to the wire name so LimitParam/CursorParam
+	// preserve the API's casing and OData $ names (pageSize, $top).
 	originalCase := map[string]string{}
+	paramsByKey := map[string]spec.Param{}
 	for _, p := range params {
-		originalCase[strings.ToLower(p.Name)] = p.Name
+		if !isQueryParamLocation(p) || isPathSubstitutionParam(p) {
+			continue
+		}
+		record := func(key string) {
+			if key == "" {
+				return
+			}
+			originalCase[key] = p.WireName()
+			paramsByKey[key] = p
+		}
+		record(paginationParamKey(p.Name))
+		record(paginationParamKey(p.WireName()))
 	}
 
 	var pag spec.Pagination
 
-	// Detect limit param
-	for _, name := range []string{"limit", "maxresults", "pagesize", "page_size", "max_results", "perpage", "per_page", "page[size]"} {
+	// Detect limit param. top is last so limit still wins when both exist.
+	// count is not a candidate: OData $count is a boolean, and an integer
+	// count is filled later by profiler inference when LimitParam is empty.
+	for _, name := range []string{"limit", "take", "maxresults", "pagesize", "page_size", "max_results", "perpage", "per_page", "page[size]", "top"} {
 		if orig, ok := originalCase[name]; ok {
 			pag.LimitParam = orig
 			break
 		}
 	}
 
-	// Detect cursor param and pagination type
+	// Date-formatted names such as after/before are range filters. Skip them
+	// so a later opaque cursor is still detected.
 	for _, name := range []string{"pagetoken", "page_token"} {
-		if orig, ok := originalCase[name]; ok {
-			pag.CursorParam = orig
+		if p, ok := paramsByKey[name]; ok && !p.HasDateFormat() {
+			pag.CursorParam = p.WireName()
 			pag.Type = "page_token"
-			pag.NextCursorPath = "nextPageToken"
 			break
 		}
 	}
 	if pag.Type == "" {
-		for _, name := range []string{"after", "cursor", "page[cursor]", "nexttoken", "next_token"} {
-			if orig, ok := originalCase[name]; ok {
-				pag.CursorParam = orig
+		for _, name := range []string{"after", "cursor", "page[cursor]", "nexttoken", "next_token", "page_key"} {
+			if p, ok := paramsByKey[name]; ok && !p.HasDateFormat() {
+				pag.CursorParam = p.WireName()
 				pag.Type = "cursor"
 				break
 			}
@@ -7855,8 +9367,8 @@ func detectPagination(params []spec.Param, op *openapi3.Operation) *spec.Paginat
 	}
 	if pag.Type == "" {
 		for _, name := range []string{"offset", "skip"} {
-			if orig, ok := originalCase[name]; ok {
-				pag.CursorParam = orig
+			if p, ok := paramsByKey[name]; ok && !p.HasDateFormat() {
+				pag.CursorParam = p.WireName()
 				pag.Type = "offset"
 				break
 			}
@@ -7868,11 +9380,18 @@ func detectPagination(params []spec.Param, op *openapi3.Operation) *spec.Paginat
 	// CursorParam as an integer when no body cursor is extracted.
 	if pag.Type == "" {
 		for _, name := range []string{"page", "pagenumber", "page_number", "page[number]"} {
-			if orig, ok := originalCase[name]; ok {
-				pag.CursorParam = orig
+			if p, ok := paramsByKey[name]; ok && !p.HasDateFormat() {
+				pag.CursorParam = p.WireName()
 				pag.Type = "page"
 				break
 			}
+		}
+	}
+	// `size` is also a common domain filter, so require pagination wording in
+	// its description before treating it as the page length.
+	if pag.LimitParam == "" && pag.CursorParam != "" {
+		if sizeParam, ok := paramsByKey["size"]; ok && describesPageSize(sizeParam.Description) {
+			pag.LimitParam = sizeParam.WireName()
 		}
 	}
 
@@ -7885,6 +9404,21 @@ func detectPagination(params []spec.Param, op *openapi3.Operation) *spec.Paginat
 				detectPaginationResponseFields(schemaRef.Value, "", &pag)
 			}
 		}
+	}
+	// Some APIs accept both an after filter and an opaque cursor. Prefer the
+	// cursor when the response explicitly supplies its next value.
+	if cursor, ok := paramsByKey["cursor"]; ok && pag.Type == "cursor" &&
+		paginationParamKey(pag.CursorParam) == "after" && !cursor.HasDateFormat() {
+		leaf := pag.NextCursorPath[strings.LastIndex(pag.NextCursorPath, ".")+1:]
+		if strings.EqualFold(leaf, "next_cursor") || strings.EqualFold(leaf, "nextCursor") {
+			pag.CursorParam = cursor.WireName()
+		}
+	}
+	// Preserve the historical Google-style fallback when the response schema
+	// does not declare a cursor field. When a schema does declare one, the
+	// response walk above owns the path so nested and snake_case fields win.
+	if pag.NextCursorPath == "" && pag.Type == "page_token" {
+		pag.NextCursorPath = "nextPageToken"
 	}
 
 	// Only return pagination if we detected at least a limit or cursor param
@@ -7990,6 +9524,25 @@ func successResponseSchema(op *openapi3.Operation) *openapi3.Schema {
 	return schemaRef.Value
 }
 
+func describesPageSize(description string) bool {
+	description = strings.ToLower(description)
+	if strings.Contains(description, "page size") ||
+		strings.Contains(description, "page-size") ||
+		strings.Contains(description, "size of the page") ||
+		strings.Contains(description, "size of a page") {
+		return true
+	}
+	if !strings.Contains(description, "per page") {
+		return false
+	}
+	for _, noun := range []string{"item", "result", "record", "entry", "object", "element", "resource", "row", "value"} {
+		if strings.Contains(description, noun) {
+			return true
+		}
+	}
+	return false
+}
+
 func detectPaginationResponseFields(schema *openapi3.Schema, prefix string, pag *spec.Pagination) {
 	if schema == nil {
 		return
@@ -8025,6 +9578,13 @@ func detectPaginationResponseFields(schema *openapi3.Schema, prefix string, pag 
 			if pag.Type == "" {
 				pag.Type = "page"
 			}
+		case lower == "next" && isNumericPaginationField(propRef):
+			if pag.NextCursorPath == "" && pag.CursorParam != "" {
+				pag.NextCursorPath = path
+			}
+			if pag.Type == "" {
+				pag.Type = "cursor"
+			}
 		case stringInSlice(lower, nextFieldCursorNames):
 			if pag.NextCursorPath == "" && pag.CursorParam != "" {
 				pag.NextCursorPath = path
@@ -8041,11 +9601,41 @@ func detectPaginationResponseFields(schema *openapi3.Schema, prefix string, pag 
 			}
 		}
 
+		// HubSpot CRM v3: paging.next.after. Inside a pagination wrapper, a
+		// "next" object carrying a property named like the request cursor
+		// param is where the next cursor lives.
+		if prefix != "" && lower == "next" && pag.NextCursorPath == "" && pag.CursorParam != "" {
+			if nextSchema := schemaRefValue(propRef); nextSchema != nil {
+				nextNames := make([]string, 0, len(nextSchema.Properties))
+				for name := range nextSchema.Properties {
+					nextNames = append(nextNames, name)
+				}
+				sort.Strings(nextNames)
+				for _, name := range nextNames {
+					if strings.EqualFold(name, pag.CursorParam) {
+						pag.NextCursorPath = path + "." + name
+						if pag.Type == "" {
+							pag.Type = "cursor"
+						}
+						break
+					}
+				}
+			}
+		}
+
 		if prefix != "" || !isPaginationWrapperField(lower) || propRef == nil || propRef.Value == nil {
 			continue
 		}
 		detectPaginationResponseFields(propRef.Value, path, pag)
 	}
+}
+
+func isNumericPaginationField(ref *openapi3.SchemaRef) bool {
+	schema := schemaRefValue(ref)
+	if schema == nil || schema.Type == nil {
+		return false
+	}
+	return schema.Type.Includes(openapi3.TypeInteger)
 }
 
 func isPaginationWrapperField(lower string) bool {

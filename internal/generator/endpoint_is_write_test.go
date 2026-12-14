@@ -3,8 +3,10 @@ package generator
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,9 +33,249 @@ func TestEndpointIsWriteCommand(t *testing.T) {
 			want:     false,
 		},
 		{
+			name:   "GET action explicitly marked mutation is write",
+			opName: "restartApplication",
+			endpoint: spec.Endpoint{
+				Method:   "GET",
+				Path:     "/applications/{id}/restart",
+				Mutation: new(true),
+			},
+			want: true,
+		},
+		{
+			name:     "GET action with leading mutation token is write",
+			opName:   "deployApplication",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/applications/{id}/deploy"},
+			want:     true,
+		},
+		{
+			name:     "GET action with kebab-case leading mutation token is write",
+			opName:   "restart-job",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/applications/{id}/restart"},
+			want:     true,
+		},
+		{
+			name:   "GET RPC login without mutation token is write",
+			opName: "login",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/webapi/entry.cgi?api=SYNO.API.Auth&method=login&version=7",
+			},
+			want: true,
+		},
+		{
+			name:   "GET RPC rename without mutation token is write",
+			opName: "rename",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/webapi/entry.cgi?api=SYNO.FileStation.Rename&method=rename&version=2",
+			},
+			want: true,
+		},
+		{
+			name:   "GET RPC delete is write",
+			opName: "delete",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/webapi/entry.cgi?api=SYNO.FileStation.Delete&method=delete&version=2",
+			},
+			want: true,
+		},
+		{
+			name:   "GET RPC list keeps read signal",
+			opName: "list",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/webapi/entry.cgi?api=SYNO.FileStation.List&method=list&version=2",
+			},
+			want: false,
+		},
+		{
+			name:   "GET RPC getInfo keeps read signal",
+			opName: "getInfo",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/webapi/entry.cgi?api=SYNO.FileStation.Info&method=get&version=2",
+			},
+			want: false,
+		},
+		{
+			name:   "GET RPC login via query param name is write",
+			opName: "login",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/webapi/entry.cgi",
+				Params: []spec.Param{
+					{Name: "api", In: "query", Type: "string"},
+					{Name: "method", In: "query", Type: "string", Default: "login"},
+				},
+			},
+			want: true,
+		},
+		{
+			name:     "unique REST GET without read prefix stays read",
+			opName:   "check",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/health"},
+			want:     false,
+		},
+		{
+			name:     "unique REST GET report-year stays read",
+			opName:   "report-year",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/reports/{year}/export"},
+			want:     false,
+		},
+		{
+			name:     "GET PascalCase action path with generic list op is write",
+			opName:   "list",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/RemoveStandard"},
+			want:     true,
+		},
+		{
+			name:     "GET Exec-prefixed action path is write",
+			opName:   "list",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/ExecSendOrgMessage"},
+			want:     true,
+		},
+		{
+			name:     "GET PascalCase List path stays read",
+			opName:   "list",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/ListUsers"},
+			want:     false,
+		},
+		{
+			name:     "GET bare action segment after a path param is write",
+			opName:   "get",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/devices/{id}/reboot"},
+			want:     true,
+		},
+		{
+			name:     "GET multi-word kebab resource segment stays read",
+			opName:   "list",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/scan-results"},
+			want:     false,
+		},
+		{
+			name:     "GET lowerCamel resource segment stays read",
+			opName:   "list",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/gmail/v1/users/{userId}/settings/sendAs"},
+			want:     false,
+		},
+		{
+			name:     "GET lowerCamel collection starting with a verb token stays read",
+			opName:   "list",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/api/v1/restorePoints"},
+			want:     false,
+		},
+		{
+			name:     "GET verb-named resource followed by an id stays read",
+			opName:   "get",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/scan/{id}"},
+			want:     false,
+		},
+		{
+			name:     "GET with an explicit read operation keeps it over a verb-named path",
+			opName:   "listArchive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records/archive"},
+			want:     false,
+		},
+		{
+			name:     "GET collection named archive is read",
+			opName:   "archive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/api/v1/archive"},
+			want:     false,
+		},
+		{
+			name:     "GET archive on a host-templated collection path is read",
+			opName:   "archive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "https://{publication}.example.com/api/v1/archive"},
+			want:     false,
+		},
+		{
+			name:     "GET archive action after an id is write",
+			opName:   "archive",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/posts/{id}/archive"},
+			want:     true,
+		},
+		{
+			name:     "GET one-word delete on an item path stays write",
+			opName:   "delete",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/users/{id}"},
+			want:     true,
+		},
+		{
+			name:     "GET list-bulk-update-history noun phrase is read",
+			opName:   "list-bulk-update-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/link-genius/bulk-update/history"},
+			want:     false,
+		},
+		{
+			name:     "GET get-bulk-update-changes noun phrase is read",
+			opName:   "get-bulk-update-changes",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/link-genius/bulk-update/changes/{batch_id}"},
+			want:     false,
+		},
+		{
+			name:     "GET list-update-history without a conjunction is read",
+			opName:   "list-update-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/history"},
+			want:     false,
+		},
+		{
+			name:     "GET getOrCreate stays write",
+			opName:   "getOrCreate",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/users"},
+			want:     true,
+		},
+		{
+			name:     "GET getAndBulkDelete stays write",
+			opName:   "getAndBulkDelete",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records"},
+			want:     true,
+		},
+		{
+			name:     "GET listThenBulkRemove stays write",
+			opName:   "listThenBulkRemove",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/records"},
+			want:     true,
+		},
+		{
+			name:     "GET list-bulk-delete-history without a conjunction is read",
+			opName:   "list-bulk-delete-history",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/history"},
+			want:     false,
+		},
+		{
+			name:   "GET operations-progress with an operation filter is read",
+			opName: "operations-progress",
+			endpoint: spec.Endpoint{
+				Method: "GET",
+				Path:   "/link-genius/operations/progress",
+				Params: []spec.Param{{Name: "operation", In: "query", Type: "string"}},
+			},
+			want: false,
+		},
+		{
+			name:     "GET progress with operation selector in the path is write",
+			opName:   "progress",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/gateway?operation=delete"},
+			want:     true,
+		},
+		{
+			name:     "GET categories on a shared REST path is read",
+			opName:   "categories",
+			endpoint: spec.Endpoint{Method: "GET", Path: "/keyword-explorer", ResponsePath: "data.topCategories"},
+			want:     false,
+		},
+		{
 			name:     "HEAD endpoint is read",
 			opName:   "headStatus",
 			endpoint: spec.Endpoint{Method: "HEAD", Path: "/status"},
+			want:     false,
+		},
+		{
+			name:     "HEAD action token stays read without explicit signal",
+			opName:   "restartApplication",
+			endpoint: spec.Endpoint{Method: "HEAD", Path: "/applications/{id}/restart"},
 			want:     false,
 		},
 		{
@@ -154,6 +396,17 @@ func TestEndpointIsWriteCommand(t *testing.T) {
 			want: false,
 		},
 		{
+			name:   "POST endpoint with mutation false is read regardless of name",
+			opName: "items",
+			endpoint: spec.Endpoint{
+				Method:   "POST",
+				Path:     "/sets/items",
+				Mutation: new(false),
+				Body:     []spec.Param{{Name: "term", Type: "string"}},
+			},
+			want: false,
+		},
+		{
 			name:     "operationId prefix matching is case-insensitive",
 			opName:   "SearchCollections",
 			endpoint: spec.Endpoint{Method: "POST", Path: "/search/collections"},
@@ -234,6 +487,230 @@ func TestEndpointIsWriteCommand(t *testing.T) {
 	}
 }
 
+// Action-named GET paths must not reach MCP as read-only tools, even when
+// the operation id is a generic "list".
+func TestGenerateGETActionPathEndpointsFailClosedMCPReadOnly(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("get-action-path")
+	apiSpec.Resources = map[string]spec.Resource{
+		"standards": {Description: "Standards", Endpoints: map[string]spec.Endpoint{
+			"list": {Method: "GET", Path: "/RemoveStandard", Description: "Remove a standard"},
+		}},
+		"messages": {Description: "Messages", Endpoints: map[string]spec.Endpoint{
+			"list": {Method: "GET", Path: "/ExecSendOrgMessage", Description: "Send an org message"},
+		}},
+		"users": {Description: "Users", Endpoints: map[string]spec.Endpoint{
+			"list": {Method: "GET", Path: "/ListUsers", Description: "List users"},
+		}},
+	}
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	assertGeneratedEndpointReadOnly(t, outputDir, "standards.list", false)
+	assertGeneratedEndpointReadOnly(t, outputDir, "messages.list", false)
+	assertGeneratedEndpointReadOnly(t, outputDir, "users.list", true)
+	toolsSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
+	assertMCPToolReadOnlyHint(t, toolsSrc, "standards_list", false)
+	assertMCPToolReadOnlyHint(t, toolsSrc, "messages_list", false)
+	assertMCPToolReadOnlyHint(t, toolsSrc, "users_list", true)
+	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestSharedGETPathStaysReadWithoutRPCSelector(t *testing.T) {
+	t.Parallel()
+
+	categories := spec.Endpoint{Method: "GET", Path: "/keyword-explorer", ResponsePath: "data.topCategories"}
+	search := spec.Endpoint{Method: "GET", Path: "/keyword-explorer", ResponsePath: "rows"}
+	resources := map[string]spec.Resource{
+		"keywords": {Endpoints: map[string]spec.Endpoint{
+			"categories": categories,
+			"search":     search,
+		}},
+	}
+
+	assert.False(t, endpointIsWriteCommand(categories, "categories"),
+		"a paramless GET that shares its path with another read stays a read")
+	assert.False(t, endpointIsWriteCommand(search, "search"),
+		"the sibling GET on the same path stays a read")
+	assert.False(t, hasWriteCommands(resources),
+		"two REST GETs on one path are not a write surface")
+
+	login := spec.Endpoint{Method: "GET", Path: "/webapi/entry"}
+	assert.False(t, endpointIsWriteCommand(login, "login"),
+		"a GET without a dispatcher shape or a method selector is not RPC")
+	assert.True(t, endpointIsWriteCommand(spec.Endpoint{
+		Method: "GET",
+		Path:   "/webapi/entry.cgi",
+		Params: []spec.Param{{Name: "method", In: "query", Type: "string"}},
+	}, "login"), "a method selector on a .cgi dispatcher still fails closed")
+}
+
+// TestGenerateReadOnlyGETShapes keeps plain GETs on the read template:
+// response_path extraction, mcp:read-only, and no mutation client call.
+// An explicit mutation and the other write verbs stay on the write path.
+func TestGenerateReadOnlyGETShapes(t *testing.T) {
+	t.Parallel()
+
+	mutating := true
+	apiSpec := minimalSpec("get-read-shapes")
+	apiSpec.Resources = map[string]spec.Resource{
+		"keywords": {
+			Description: "Keyword explorer",
+			Endpoints: map[string]spec.Endpoint{
+				"categories": {
+					Method:       "GET",
+					Path:         "/keyword-explorer",
+					Description:  "Top categories",
+					ResponsePath: "data.topCategories",
+				},
+				"search": {
+					Method:       "GET",
+					Path:         "/keyword-explorer",
+					Description:  "Search keywords",
+					ResponsePath: "rows",
+					Params:       []spec.Param{{Name: "q", In: "query", Type: "string"}},
+				},
+			},
+		},
+		"posts": {
+			Description: "Posts",
+			Endpoints: map[string]spec.Endpoint{
+				"archive": {
+					Method:       "GET",
+					Path:         "/api/v1/archive",
+					Description:  "Public archive of posts",
+					ResponsePath: "data.posts",
+				},
+			},
+		},
+		"link-genius": {
+			Description: "Link genius",
+			Endpoints: map[string]spec.Endpoint{
+				"list-bulk-update-history": {
+					Method:       "GET",
+					Path:         "/link-genius/bulk-update/history",
+					Description:  "List bulk update history",
+					ResponsePath: "data.history",
+				},
+				"get-bulk-update-changes": {
+					Method:       "GET",
+					Path:         "/link-genius/bulk-update/changes/{batch_id}",
+					Description:  "Get bulk update changes",
+					ResponsePath: "data.changes",
+				},
+				"operations-progress": {
+					Method:       "GET",
+					Path:         "/link-genius/operations/progress",
+					Description:  "Operation progress",
+					ResponsePath: "data.progress",
+					Params:       []spec.Param{{Name: "operation", In: "query", Type: "string", Required: true}},
+				},
+			},
+		},
+		"applications": {
+			Description: "Applications",
+			Endpoints: map[string]spec.Endpoint{
+				"listApplications": {
+					Method:      "GET",
+					Path:        "/applications",
+					Description: "List applications",
+				},
+				"restartApplication": {
+					Method:       "GET",
+					Path:         "/applications/{id}/restart",
+					Description:  "Restart an application",
+					Mutation:     &mutating,
+					ResponsePath: "data.ignored",
+				},
+			},
+		},
+		"widgets": {
+			Description: "Widgets",
+			Endpoints: map[string]spec.Endpoint{
+				"createWidget": {
+					Method:      "POST",
+					Path:        "/widgets",
+					Description: "Create a widget",
+					Body:        []spec.Param{{Name: "name", Type: "string", Required: true}},
+				},
+				"replaceWidget": {
+					Method:      "PUT",
+					Path:        "/widgets/{id}",
+					Description: "Replace a widget",
+					Body:        []spec.Param{{Name: "name", Type: "string"}},
+				},
+				"patchWidget": {
+					Method:      "PATCH",
+					Path:        "/widgets/{id}",
+					Description: "Patch a widget",
+					Body:        []spec.Param{{Name: "name", Type: "string"}},
+				},
+				"deleteWidget": {
+					Method:      "DELETE",
+					Path:        "/widgets/{id}",
+					Description: "Delete a widget",
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	reads := []struct {
+		endpointID   string
+		responsePath string
+		tool         string
+	}{
+		{"keywords.categories", "data.topCategories", "keywords_categories"},
+		{"keywords.search", "rows", "keywords_search"},
+		{"posts.archive", "data.posts", "posts_archive"},
+		{"link-genius.list-bulk-update-history", "data.history", "link-genius_list-bulk-update-history"},
+		{"link-genius.get-bulk-update-changes", "data.changes", "link-genius_get-bulk-update-changes"},
+		{"link-genius.operations-progress", "data.progress", "link-genius_operations-progress"},
+	}
+	for _, read := range reads {
+		src := readGeneratedCLIFileContaining(t, outputDir, `"pp:endpoint": "`+read.endpointID+`"`)
+		require.Contains(t, src, `"mcp:read-only": "true"`, read.endpointID)
+		require.Contains(t, src, "resolveReadWithStrategyAndResponsePath", read.endpointID)
+		require.Contains(t, src, `"`+read.responsePath+`"`, read.endpointID)
+		require.NotContains(t, src, "GetMutating", read.endpointID)
+	}
+
+	restart := readGeneratedCLIFileContaining(t, outputDir, `"pp:endpoint": "applications.restartApplication"`)
+	require.Contains(t, restart, "c.GetMutating(cmd.Context(), path, params)")
+	require.NotContains(t, restart, `"mcp:read-only": "true"`)
+	require.NotContains(t, restart, "resolveReadWithStrategyAndResponsePath")
+	require.NotContains(t, restart, `"data.ignored"`)
+
+	writes := []struct {
+		endpointID string
+		call       string
+	}{
+		{"widgets.createWidget", "c.PostWithParams("},
+		{"widgets.replaceWidget", "c.PutWithParams("},
+		{"widgets.patchWidget", "c.PatchWithParams("},
+		{"widgets.deleteWidget", "c.DeleteWithParams("},
+	}
+	for _, write := range writes {
+		src := readGeneratedCLIFileContaining(t, outputDir, `"pp:endpoint": "`+write.endpointID+`"`)
+		require.Contains(t, src, write.call, write.endpointID)
+		require.NotContains(t, src, `"mcp:read-only": "true"`, write.endpointID)
+	}
+
+	toolsSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
+	for _, read := range reads {
+		assertMCPToolReadOnlyHint(t, toolsSrc, read.tool, true)
+	}
+	assertMCPToolReadOnlyHint(t, toolsSrc, "applications_restart_application", false)
+	assertMCPToolReadOnlyHint(t, toolsSrc, "widgets_create_widget", false)
+
+	requireGeneratedCompiles(t, outputDir)
+}
+
 // TestHasWriteCommands_PostAsQueryFlipsHasWriteFalse verifies the
 // classifier propagates through resourceHasWriteCommand and hasWriteCommands
 // so a resource containing only a POST search endpoint flips HasWriteCommands
@@ -270,6 +747,7 @@ func TestPromotedCommandVerbBranching(t *testing.T) {
 		resourceName string
 		endpointName string
 		endpoint     spec.Endpoint
+		useStore     bool
 		mustContain  []string
 		mustNotHave  []string
 	}{
@@ -314,6 +792,49 @@ func TestPromotedCommandVerbBranching(t *testing.T) {
 			mustNotHave: []string{"c.Post(", "c.Put(", "c.Patch("},
 		},
 		{
+			name:         "GET action mutation uses the mutation client path",
+			apiName:      "get-action-promoted",
+			resourceName: "applications",
+			endpointName: "restartApplication",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/applications/{id}/restart",
+				Description: "Restart an application",
+				Mutation:    new(true),
+			},
+			mustContain: []string{"c.GetMutating(cmd.Context(), path, params)"},
+			mustNotHave: []string{"resolveReadWithStrategyAndResponsePath", "c.Get(cmd.Context(), path, params)"},
+		},
+		{
+			name:         "GET action mutation bypasses pagination helpers",
+			apiName:      "get-action-pagination",
+			resourceName: "applications",
+			endpointName: "restartApplication",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/applications/{id}/restart",
+				Description: "Restart an application",
+				Mutation:    new(true),
+				Pagination:  &spec.Pagination{Type: "cursor", CursorParam: "cursor", LimitParam: "limit"},
+			},
+			useStore:    true,
+			mustContain: []string{"c.GetMutating(cmd.Context(), path, params)"},
+			mustNotHave: []string{"paginatedGetWithResponsePath", "resolvePaginatedReadWithStrategy", "Fetch all pages"},
+		},
+		{
+			name:         "GET action leading token uses the mutation client path",
+			apiName:      "get-action-inferred",
+			resourceName: "applications",
+			endpointName: "deployApplication",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/applications/{id}/deploy",
+				Description: "Deploy an application",
+			},
+			mustContain: []string{"c.GetMutating(cmd.Context(), path, params)"},
+			mustNotHave: []string{"resolveReadWithStrategyAndResponsePath", "c.Get(cmd.Context(), path, params)"},
+		},
+		{
 			// HEAD / OPTIONS aren't supported by the generated client.
 			// Falling back to c.Get keeps generation compileable; the only
 			// alternative would be emitting an undefined method like c.Head.
@@ -344,7 +865,11 @@ func TestPromotedCommandVerbBranching(t *testing.T) {
 			}
 
 			outputDir := filepath.Join(t.TempDir(), tc.apiName+"-pp-cli")
-			require.NoError(t, New(apiSpec, outputDir).Generate())
+			gen := New(apiSpec, outputDir)
+			if tc.useStore {
+				gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+			}
+			require.NoError(t, gen.Generate())
 
 			src := readPromotedCommandFile(t, outputDir)
 			for _, want := range tc.mustContain {
@@ -353,8 +878,116 @@ func TestPromotedCommandVerbBranching(t *testing.T) {
 			for _, banned := range tc.mustNotHave {
 				require.NotContains(t, src, banned)
 			}
+			if endpointIsWriteCommand(tc.endpoint, tc.endpointName) && strings.EqualFold(tc.endpoint.Method, "GET") {
+				requireGeneratedCompiles(t, outputDir)
+			}
 		})
 	}
+}
+
+func TestEndpointGETMutationWithStoreCompiles(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("get-action-endpoint-store")
+	apiSpec.Resources = map[string]spec.Resource{
+		"applications": {
+			Description: "Manage applications",
+			Endpoints: map[string]spec.Endpoint{
+				"listApplications": {
+					Method:      "GET",
+					Path:        "/applications",
+					Description: "List applications",
+				},
+				"restartApplication": {
+					Method:      "GET",
+					Path:        "/applications/{id}/restart",
+					Description: "Restart an application",
+					Mutation:    new(true),
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	require.Contains(t, readGeneratedCLIFileContaining(t, outputDir, "c.GetMutating(cmd.Context(), path, params)"),
+		"c.GetMutating(cmd.Context(), path, params)")
+	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestPromotedReadOnlyPOSTDoesNotEmitPartialFailureSupport(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("promoted-readonly-post")
+	apiSpec.Resources = map[string]spec.Resource{
+		"queries": {
+			Description: "Search queries",
+			Endpoints: map[string]spec.Endpoint{
+				"searchAll": {
+					Method:      "POST",
+					Path:        "/search-all",
+					Description: "Search collections by free text",
+					Body:        []spec.Param{{Name: "queryText", Type: "string"}},
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), "promoted-readonly-post-pp-cli")
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet.Store = true
+	gen.VisionSet.MCP = true
+	require.NoError(t, gen.Generate())
+
+	promotedSrc := readPromotedCommandFile(t, outputDir)
+	require.Contains(t, promotedSrc, "c.PostQueryWithParams(")
+	require.NotContains(t, promotedSrc, "detectPartialFailure(")
+	require.NotContains(t, promotedSrc, "flags.allowPartialFailure")
+
+	helpers, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "helpers.go"))
+	require.NoError(t, err)
+	helpersSrc := string(helpers)
+	require.NotContains(t, helpersSrc, "func partialFailureErr(")
+	require.NotContains(t, helpersSrc, "type partialFailureReport struct")
+	require.NotContains(t, helpersSrc, "func detectPartialFailure(")
+
+	root, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "root.go"))
+	require.NoError(t, err)
+	require.NotContains(t, string(root), "allow-partial-failure")
+
+	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestPartialFailureEmissionFlagsRecurseIntoNestedSubresources(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("nested-mutation")
+	apiSpec.Resources = map[string]spec.Resource{
+		"orgs": {
+			SubResources: map[string]spec.Resource{
+				"projects": {
+					SubResources: map[string]spec.Resource{
+						"tasks": {
+							Endpoints: map[string]spec.Endpoint{
+								"update": {
+									Method:      "PATCH",
+									Path:        "/orgs/{org_id}/projects/{project_id}/tasks/{task_id}",
+									Description: "Update a task",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	hasSupport, hasTypedErr := partialFailureEmissionFlags(apiSpec, nil, nil, false)
+	require.True(t, hasSupport, "nested mutation endpoints need partial-failure support")
+	require.True(t, hasTypedErr, "nested command_endpoint.go callers need partialFailureErr")
 }
 
 func TestPromotedCommandSubstitutesFlagPathParams(t *testing.T) {
@@ -473,6 +1106,55 @@ func TestMCPReadOnlyAnnotationEmission(t *testing.T) {
 			wantReadOnly: true,
 		},
 		{
+			name:         "GET RPC login omits mcp:read-only annotation",
+			apiName:      "get-rpc-login",
+			resourceName: "session",
+			endpointName: "login",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/webapi/entry.cgi?api=SYNO.API.Auth&method=login&version=7",
+				Description: "Log in",
+			},
+			wantReadOnly: false,
+		},
+		{
+			name:         "GET RPC rename omits mcp:read-only annotation",
+			apiName:      "get-rpc-rename",
+			resourceName: "files",
+			endpointName: "rename",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/webapi/entry.cgi?api=SYNO.FileStation.Rename&method=rename&version=2",
+				Description: "Rename a file",
+			},
+			wantReadOnly: false,
+		},
+		{
+			name:         "GET RPC delete omits mcp:read-only annotation",
+			apiName:      "get-rpc-delete",
+			resourceName: "files",
+			endpointName: "delete",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/webapi/entry.cgi?api=SYNO.FileStation.Delete&method=delete&version=2",
+				Description: "Delete a file",
+			},
+			wantReadOnly: false,
+		},
+		{
+			name:         "GET action mutation omits mcp:read-only annotation",
+			apiName:      "get-action-mutation",
+			resourceName: "applications",
+			endpointName: "restartApplication",
+			endpoint: spec.Endpoint{
+				Method:      "GET",
+				Path:        "/applications/{id}/restart",
+				Description: "Restart an application",
+				Mutation:    new(true),
+			},
+			wantReadOnly: false,
+		},
+		{
 			name:         "POST create endpoint omits mcp:read-only annotation",
 			apiName:      "post-mutation",
 			resourceName: "users",
@@ -583,9 +1265,9 @@ func TestPromotedCommandPlumbsBodyFields(t *testing.T) {
 
 	// 4. The RunE builds a body map from the body* vars and passes it
 	// to c.Post — not `params`, which is what the OLD template did.
-	require.Contains(t, src, `body := map[string]any{}`,
+	require.Contains(t, src, `bodyMap := map[string]any{}`,
 		"promoted command must build a body map from body flags")
-	require.Contains(t, src, `body["name"] = bodyName`,
+	require.Contains(t, src, `bodyMap["name"] = bodyName`,
 		"body map must use the spec-declared field name, not the camelCased flag var")
 	require.Contains(t, src, `c.PostWithParams(cmd.Context(), path, params, body)`,
 		"promoted command must pass the body map to c.PostWithParams, not the params map")

@@ -89,12 +89,7 @@ func AnalyzeCaptureWithOptions(capture *EnrichedCapture, options AnalyzeOptions)
 	for _, group := range groups {
 		endpoint, responseFields := buildEndpoint(group, auth)
 		inferredTypes.addEndpointTypes(group.NormalizedPath, &endpoint, responseFields)
-		if options.PreserveHosts {
-			groupBaseURL := mostCommonBaseURL(group.Entries)
-			if groupBaseURL != "" && groupBaseURL != baseURL {
-				endpoint.BaseURL = groupBaseURL
-			}
-		}
+		applyEndpointOrigin(&endpoint, group, baseURL)
 		resourceKey, resourceName := discovery.ResourceKey(group.NormalizedPath)
 		if resourceKey == "" {
 			resourceKey = "default"
@@ -132,6 +127,8 @@ func AnalyzeCaptureWithOptions(capture *EnrichedCapture, options AnalyzeOptions)
 		Resources: resources,
 		Types:     inferredTypes.types,
 	}
+
+	SanitizeSpecCapturedResourceIDs(apiSpec)
 
 	if err := apiSpec.Validate(); err != nil {
 		if len(apiSpec.Resources) == 0 && len(groups) > 0 {
@@ -615,9 +612,6 @@ func buildEndpoint(group EndpointGroup, auth spec.AuthConfig) (spec.Endpoint, []
 	}
 
 	responseType := inferResponseType(responseBodies)
-	if len(params) == 0 && len(responseFields) > 0 {
-		params = responseFields
-	}
 	requestContentType := inferRequestContentType(group.Entries)
 
 	endpoint := spec.Endpoint{
@@ -1036,10 +1030,11 @@ func looksLikeHTMLTableFragment(lowerBody string) bool {
 func inferRequestContentType(entries []EnrichedEntry) string {
 	var chosen string
 	for _, entry := range entries {
-		if strings.TrimSpace(entry.RequestBody) == "" {
+		body := strings.TrimSpace(entry.RequestBody)
+		if body == "" {
 			continue
 		}
-		contentType := normalizeRequestContentType(getHeaderValue(entry.RequestHeaders, "Content-Type"))
+		contentType := effectiveRequestContentType(body, getHeaderValue(entry.RequestHeaders, "Content-Type"))
 		if contentType == "" {
 			continue
 		}
@@ -1052,6 +1047,17 @@ func inferRequestContentType(entries []EnrichedEntry) string {
 		}
 	}
 	return chosen
+}
+
+// effectiveRequestContentType prefers the payload that actually parsed over
+// the advertised media type. A raw JSON object sent under a form Content-Type
+// is modeled and replayed as JSON so the generated CLI does not treat the
+// entire document as one form-field name.
+func effectiveRequestContentType(body string, advertised string) string {
+	if _, ok := parseJSONRequestObject(body); ok {
+		return "application/json"
+	}
+	return normalizeRequestContentType(advertised)
 }
 
 func normalizeRequestContentType(contentType string) string {
@@ -1160,7 +1166,9 @@ func inferRequestBody(entries []EnrichedEntry, responseFields []spec.Param) []sp
 				fields[param.Name] = field
 			}
 			field.count++
-			field.param = param
+			// Last sample must not turn a real value into an empty default,
+			// or an always-empty field back into a required flag.
+			field.param = mergeObservedRequestParam(field.param, param, field.count == 1)
 		}
 	}
 
@@ -1535,6 +1543,7 @@ func detectCapturedAuth(capture *AuthCapture, envPrefix string) spec.AuthConfig 
 				Header:       "Cookie",
 				In:           "cookie",
 				CookieDomain: capture.BoundDomain,
+				Cookies:      cookieNames(capture.Cookies),
 				EnvVars:      envVarsOrNil(envPrefix, "COOKIES"),
 			}
 		case "composed":
@@ -1556,6 +1565,7 @@ func detectCapturedAuth(capture *AuthCapture, envPrefix string) spec.AuthConfig 
 			Header:       "Cookie",
 			In:           "cookie",
 			CookieDomain: capture.BoundDomain,
+			Cookies:      cookieNames(capture.Cookies),
 			EnvVars:      envVarsOrNil(envPrefix, "COOKIES"),
 		}
 	}
@@ -1716,7 +1726,7 @@ func FilterEndpointsByMinSamplesWithOptions(apiSpec *spec.APISpec, capture *Enri
 	qualifying := map[string]bool{}
 	for _, g := range groups {
 		if len(g.Entries) >= minSamples {
-			qualifying[endpointFilterKey(g.Method, g.NormalizedPath, groupBaseURLOverride(g, options, apiSpec.BaseURL))] = true
+			qualifying[endpointFilterKey(g.Method, g.NormalizedPath, groupBaseURLOverride(g, apiSpec.BaseURL))] = true
 		}
 	}
 
@@ -1738,10 +1748,16 @@ func FilterEndpointsByMinSamplesWithOptions(apiSpec *spec.APISpec, capture *Enri
 	return dropped
 }
 
-func groupBaseURLOverride(group EndpointGroup, options AnalyzeOptions, specBaseURL string) string {
-	if !options.PreserveHosts {
-		return ""
+func applyEndpointOrigin(endpoint *spec.Endpoint, group EndpointGroup, specBaseURL string) {
+	if endpoint == nil {
+		return
 	}
+	if override := groupBaseURLOverride(group, specBaseURL); override != "" {
+		endpoint.BaseURL = override
+	}
+}
+
+func groupBaseURLOverride(group EndpointGroup, specBaseURL string) string {
 	groupBaseURL := mostCommonBaseURL(group.Entries)
 	if groupBaseURL == "" || groupBaseURL == specBaseURL {
 		return ""
@@ -1778,6 +1794,10 @@ type SampleFile struct {
 
 const sampleBodyMaxBytes = 16 * 1024
 
+// Present in every samples directory so publish can exclude that directory
+// without depending on the --output stem.
+const SamplesDirMarker = ".pp-sniff-samples"
+
 // DefaultSamplesPath returns the canonical samples directory for a spec at
 // specPath: a sibling directory named <stem>-samples/. Mirrors
 // DefaultTrafficAnalysisPath's naming convention so artifacts cluster.
@@ -1813,6 +1833,10 @@ func WriteSamplesWithOptions(capture *EnrichedCapture, outputDir string, options
 		return 0, fmt.Errorf("output directory is required")
 	}
 
+	if err := writeSamplesDirMarker(outputDir); err != nil {
+		return 0, err
+	}
+
 	apiEntries, _ := specVisibleEntries(capture, options)
 	groups := deduplicateSpecEndpoints(apiEntries, options)
 
@@ -1831,6 +1855,14 @@ func WriteSamplesWithOptions(capture *EnrichedCapture, outputDir string, options
 		written++
 	}
 	return written, nil
+}
+
+func writeSamplesDirMarker(outputDir string) error {
+	path := filepath.Join(outputDir, SamplesDirMarker)
+	if err := os.WriteFile(path, []byte("browser-sniff endpoint samples\n"), 0o644); err != nil {
+		return fmt.Errorf("writing samples marker: %w", err)
+	}
+	return nil
 }
 
 // encodeSampleJSON marshals a SampleFile with HTML-escaping disabled so the
@@ -1923,6 +1955,11 @@ func buildSampleFile(group EndpointGroup) SampleFile {
 	}
 	redactions = append(redactions, reqBodyRedactions...)
 	redactions = append(redactions, respBodyRedactions...)
+	rawURL := entry.URL
+	if redactedURL, pattern := redactURLLikeScalar(entry.URL); pattern != "" {
+		rawURL = redactedURL
+		redactions = append(redactions, "raw_url.pattern:"+pattern)
+	}
 	sort.Strings(redactions)
 	if len(redactions) == 0 {
 		redactions = nil
@@ -1931,7 +1968,7 @@ func buildSampleFile(group EndpointGroup) SampleFile {
 	return SampleFile{
 		Endpoint:              fmt.Sprintf("%s %s", group.Method, group.NormalizedPath),
 		Method:                group.Method,
-		RawURL:                entry.URL,
+		RawURL:                rawURL,
 		Status:                entry.ResponseStatus,
 		RequestHeaders:        redactedReqHeaders,
 		RequestBody:           reqBody,

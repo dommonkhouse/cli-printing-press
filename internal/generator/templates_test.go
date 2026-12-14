@@ -164,7 +164,8 @@ func TestIsInsideGoDoubleQuotedStringSkipsTemplateActionSyntax(t *testing.T) {
 
 func goTemplateActionEscapesSpecText(action string) bool {
 	return strings.Contains(action, "oneline ") ||
-		strings.Contains(action, "printf \"%q\"")
+		strings.Contains(action, "printf \"%q\"") ||
+		strings.Contains(action, "goString ")
 }
 
 func TestGoTemplateActionEscapesSpecTextRejectsRawStringHelper(t *testing.T) {
@@ -172,7 +173,56 @@ func TestGoTemplateActionEscapesSpecTextRejectsRawStringHelper(t *testing.T) {
 
 	assert.True(t, goTemplateActionEscapesSpecText(`{{oneline .Description}}`))
 	assert.True(t, goTemplateActionEscapesSpecText(`{{printf "%q" .Description}}`))
+	assert.True(t, goTemplateActionEscapesSpecText(`{{goString (syncHintInvocation)}}`))
 	assert.False(t, goTemplateActionEscapesSpecText(`{{goRawSafe .Description}}`))
+	assert.False(t, goTemplateActionEscapesSpecText(`{{syncHintInvocation}}`))
+}
+
+func TestGoTemplatesEscapeSyncHintInvocationInStringLiterals(t *testing.T) {
+	t.Parallel()
+
+	var violations []string
+	err := fs.WalkDir(templateFS, "templates", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go.tmpl") {
+			return nil
+		}
+
+		data, err := templateFS.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for lineNo, line := range strings.Split(string(data), "\n") {
+			for start := strings.Index(line, "{{"); start >= 0; {
+				end := strings.Index(line[start+2:], "}}")
+				if end < 0 {
+					break
+				}
+				end += start + 2
+				action := line[start : end+2]
+				if isInsideGoDoubleQuotedString(line[:start]) &&
+					strings.Contains(action, "syncHintInvocation") &&
+					!strings.Contains(action, "if ") &&
+					!goTemplateActionEscapesSpecText(action) {
+					violations = append(violations, path+":"+strconv.Itoa(lineNo+1)+": "+strings.TrimSpace(line))
+				}
+				next := end + 2
+				if next >= len(line) {
+					break
+				}
+				if rel := strings.Index(line[next:], "{{"); rel >= 0 {
+					start = next + rel
+				} else {
+					break
+				}
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Empty(t, violations, "syncHintInvocation inside Go string literals must use goString/printf %%q; unsafe template sites:\n%s", strings.Join(violations, "\n"))
 }
 
 func TestDoctorTemplateRendersKindAwareAuthEnvPresence(t *testing.T) {
@@ -235,12 +285,13 @@ func TestAuthStatusHintsOnlyRequestCredentialEnvVars(t *testing.T) {
 	require.NotEqual(t, -1, end, "auth status hint block should terminate before returning auth error:\n%s", hintBlock)
 	hintBlock = hintBlock[:end]
 
-	require.Contains(t, hintBlock, `export STATUS_AUTH_TOKEN=\"your-token-here\"`)
-	require.Contains(t, hintBlock, `export STATUS_AUTH_OPTIONAL_TOKEN=\"your-token-here\"`)
+	require.Contains(t, hintBlock, `cliutil.EnvAssignHint(true, "STATUS_AUTH_TOKEN", "your-token-here")`)
+	require.Contains(t, hintBlock, `cliutil.EnvAssignHint(true, "STATUS_AUTH_OPTIONAL_TOKEN", "your-token-here")`)
 	require.NotContains(t, hintBlock, `STATUS_AUTH_CLIENT_ID`)
 	require.NotContains(t, hintBlock, `STATUS_AUTH_CLIENT_SECRET`)
 	require.NotContains(t, hintBlock, `STATUS_AUTH_SESSION_COOKIE`)
-	require.Contains(t, hintBlock, `auth set-token <token>`)
+	require.Contains(t, hintBlock, `echo \"$TOKEN\" | auth-status-rich-auth-pp-cli auth set-token`)
+	require.NotContains(t, hintBlock, `auth set-token <token>`)
 }
 
 func TestAuthStatusHintsUseDescriptionAndNameShapePlaceholders(t *testing.T) {
@@ -271,11 +322,11 @@ func TestAuthStatusHintsUseDescriptionAndNameShapePlaceholders(t *testing.T) {
 	require.NoError(t, err)
 	content := string(authSrc)
 
-	require.Contains(t, content, `export FRESHSERVICE_DOMAIN=\"acme.freshservice.com\" # Tenant domain (for example acme.freshservice.com), not your Freshworks org dashboard URL.`)
-	require.Contains(t, content, `export SEC_EDGAR_USER_AGENT=\"you@example.com (Your Tool Name)\"`)
-	require.Contains(t, content, `export DOMINOS_USERNAME=\"your-username\"`)
-	require.Contains(t, content, `export GOOGLE_ADS_LOGIN_CUSTOMER_ID=\"your-token-here\"`)
-	require.Contains(t, content, `export SENTRY_AUTH_TOKEN=\"your-token-here\"`)
+	require.Contains(t, content, `cliutil.EnvAssignHint(true, "FRESHSERVICE_DOMAIN", "acme.freshservice.com")+" # Tenant domain (for example acme.freshservice.com), not your Freshworks org dashboard URL."`)
+	require.Contains(t, content, `cliutil.EnvAssignHint(true, "SEC_EDGAR_USER_AGENT", "you@example.com (Your Tool Name)")`)
+	require.Contains(t, content, `cliutil.EnvAssignHint(true, "DOMINOS_USERNAME", "your-username")`)
+	require.Contains(t, content, `cliutil.EnvAssignHint(true, "GOOGLE_ADS_LOGIN_CUSTOMER_ID", "your-token-here")`)
+	require.Contains(t, content, `cliutil.EnvAssignHint(true, "SENTRY_AUTH_TOKEN", "your-token-here")`)
 }
 
 // An auth env var description containing a double-quote or backslash must not
@@ -555,7 +606,7 @@ func TestAuthHeaderComposedAndCookieApplySchemePrefix(t *testing.T) {
 				"%s auth AccessToken path should wrap return in ensureAuthScheme:\n%s", tt.authType, content)
 
 			// Confirm AuthSource label preserved (no behavior regression on which branch we took).
-			require.Contains(t, content, `c.AuthSource = "`+tt.authSource+`"`)
+			require.Contains(t, content, `c.stampAuthSource("`+tt.authSource+`", false)`)
 
 			// Generated config must compile and pass its own tests.
 			runGoCommand(t, outputDir, "test", "./internal/config")

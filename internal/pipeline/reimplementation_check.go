@@ -69,6 +69,13 @@ type ReimplementationCheckResult struct {
 	// MissingDataSourceStrategy is the list of hand-written novel-feature
 	// commands that do not declare // pp:data-source <auto|local|live|computed>.
 	MissingDataSourceStrategy []ReimplementationFinding `json:"missing_data_source_strategy,omitempty"`
+	// Direct auth environment reads miss credentials saved by auth login
+	// or auth set-token; endpoint commands use config.Load + AuthHeader().
+	AuthGetenv []ReimplementationFinding `json:"auth_getenv,omitempty"`
+	// UnverifiedHosts are absolute hosts declared by a novel feature that
+	// never appear in research artifacts (OpenAPI servers, sniff samples,
+	// or a documented URL list). Dry-run success does not clear them.
+	UnverifiedHosts []ReimplementationFinding `json:"unverified_hosts,omitempty"`
 	// Skipped is true when the check could not run (no research dir, no
 	// novel features, no matchable files).
 	Skipped bool `json:"skipped,omitempty"`
@@ -81,6 +88,8 @@ type ReimplementationFinding struct {
 	Command string `json:"command"`
 	File    string `json:"file"`
 	Reason  string `json:"reason"`
+	Line    int    `json:"line,omitempty"`
+	Host    string `json:"host,omitempty"`
 }
 
 // The primitive store/client signals stay regex-based because they are broad
@@ -168,6 +177,14 @@ var (
 // check returns Skipped. This mirrors the behavior of checkNovelFeatures:
 // if there is nothing planned, there is nothing to validate.
 func checkReimplementation(cliDir, researchDir string) ReimplementationCheckResult {
+	return checkReimplementationWithHostGate(cliDir, researchDir, nil, nil)
+}
+
+// checkReimplementationWithHostGate runs the reimplementation scan and
+// attaches novel-host findings once, using the caller's spec paths and
+// resolver. Dogfood passes the resolved spec and DNS lookup here so the
+// gate is not scanned a second time.
+func checkReimplementationWithHostGate(cliDir, researchDir string, specPaths []string, resolve NovelHostResolver) ReimplementationCheckResult {
 	if researchDir == "" {
 		return ReimplementationCheckResult{Skipped: true}
 	}
@@ -179,7 +196,7 @@ func checkReimplementation(cliDir, researchDir string) ReimplementationCheckResu
 	cliFilesDir := filepath.Join(cliDir, "internal", "cli")
 	entries, err := os.ReadDir(cliFilesDir)
 	if err != nil {
-		return ReimplementationCheckResult{Skipped: true}
+		return attachNovelHostFindings(ReimplementationCheckResult{Skipped: true}, cliDir, researchDir, specPaths, resolve)
 	}
 
 	// Build a quick index: leaf command name -> candidate file paths.
@@ -220,6 +237,7 @@ func checkReimplementation(cliDir, researchDir string) ReimplementationCheckResu
 	}
 
 	result := ReimplementationCheckResult{}
+	authEnvVars := novelAuthEnvVars(cliDir)
 	storeHelpers := storeHelperNames(helperContent)
 	clientHelpers := clientHelperNames(helperContent)
 	for _, nf := range research.NovelFeatures {
@@ -240,6 +258,10 @@ func checkReimplementation(cliDir, researchDir string) ReimplementationCheckResu
 		if finding, ok := dataSourceStrategyFinding(files, fileContent); ok {
 			finding.Command = nf.Command
 			result.MissingDataSourceStrategy = append(result.MissingDataSourceStrategy, finding)
+		}
+		if finding, ok := authGetenvFinding(files, fileContent, authEnvVars); ok {
+			finding.Command = nf.Command
+			result.AuthGetenv = append(result.AuthGetenv, finding)
 		}
 		finding, kind, ok := classifyReimplementation(leaf, files, fileContent, storeHelpers, clientHelpers)
 		switch kind {
@@ -269,6 +291,19 @@ func checkReimplementation(cliDir, researchDir string) ReimplementationCheckResu
 		result.Skipped = true
 	}
 
+	return attachNovelHostFindings(result, cliDir, researchDir, specPaths, resolve)
+}
+
+func attachNovelHostFindings(result ReimplementationCheckResult, cliDir, researchDir string, specPaths []string, resolve NovelHostResolver) ReimplementationCheckResult {
+	result.UnverifiedHosts = unverifiedNovelHosts(NovelHostInput{
+		CLIDir:      cliDir,
+		ResearchDir: researchDir,
+		SpecPaths:   specPaths,
+		Resolve:     resolve,
+	})
+	if len(result.UnverifiedHosts) > 0 {
+		result.Skipped = false
+	}
 	return result
 }
 
@@ -295,7 +330,10 @@ var novelStaticReferenceRe = regexp.MustCompile(`(?m)^\s*//\s*pp:novel-static-re
 // verify mechanically."
 var clientCallDirectiveRe = regexp.MustCompile(`(?m)^\s*//\s*pp:client-call\b`)
 
-var dataSourceDirectiveRe = regexp.MustCompile(`(?m)^\s*//\s*pp:data-source\s+([a-zA-Z_-]+)\b`)
+var (
+	explicitDataSourceDirectiveRe = regexp.MustCompile(`(?i)^//\s*pp:data-source\s+(\S+)`)
+	trailingDataSourceDirectiveRe = regexp.MustCompile(`(?i)[.!?:;]\s+pp:data-source\s+(\S+)(?:\s*[.!])?\s*$`)
+)
 
 // exemptionKind labels which carve-out vindicated a command, so the
 // caller can route the bump to the right counter on
@@ -413,22 +451,17 @@ func dataSourceStrategyFinding(files []string, fileContent map[string]string) (R
 		if !ok || isGeneratedPrintingPressFile(content) {
 			continue
 		}
-		m := dataSourceDirectiveRe.FindStringSubmatch(content)
-		if len(m) == 0 {
+		strategy, invalidReason := declaredDataSourceStrategy(content)
+		if invalidReason != "" {
+			return ReimplementationFinding{File: f, Reason: invalidReason}, true
+		}
+		if strategy == "" {
 			if firstMissing == "" {
 				firstMissing = f
 			}
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(m[1])) {
-		case "auto", "local", "live", "computed":
-			return ReimplementationFinding{}, false
-		default:
-			return ReimplementationFinding{
-				File:   f,
-				Reason: "invalid // pp:data-source annotation: must be auto, local, live, or computed",
-			}, true
-		}
+		return ReimplementationFinding{}, false
 	}
 	if firstMissing != "" {
 		return ReimplementationFinding{
@@ -440,13 +473,69 @@ func dataSourceStrategyFinding(files []string, fileContent map[string]string) (R
 }
 
 func computedDataSource(content string) bool {
-	m := dataSourceDirectiveRe.FindStringSubmatch(content)
-	return len(m) > 1 && strings.EqualFold(strings.TrimSpace(m[1]), "computed")
+	strategy, invalidReason := declaredDataSourceStrategy(content)
+	return invalidReason == "" && strategy == "computed"
 }
 
 func localDataSource(content string) bool {
-	m := dataSourceDirectiveRe.FindStringSubmatch(content)
-	return len(m) > 1 && strings.EqualFold(strings.TrimSpace(m[1]), "local")
+	strategy, invalidReason := declaredDataSourceStrategy(content)
+	return invalidReason == "" && strategy == "local"
+}
+
+// declaredDataSourceStrategy reads only parsed Go line comments. A directive
+// may lead the comment or follow punctuation in a descriptive comment;
+// comment-shaped strings and prose mentions are not declarations. When a
+// scaffold's auto default remains beside one narrower declaration, the narrower
+// strategy wins.
+func declaredDataSourceStrategy(content string) (string, string) {
+	parsed, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ParseComments)
+	if err != nil {
+		return "", ""
+	}
+
+	strategies := make(map[string]struct{})
+	for _, group := range parsed.Comments {
+		for _, comment := range group.List {
+			if !strings.HasPrefix(comment.Text, "//") {
+				continue
+			}
+
+			match := explicitDataSourceDirectiveRe.FindStringSubmatch(comment.Text)
+			if len(match) == 0 {
+				match = trailingDataSourceDirectiveRe.FindStringSubmatch(comment.Text)
+			}
+			if len(match) > 1 {
+				strategy := strings.ToLower(match[1])
+				if strings.HasSuffix(strategy, ".") || strings.HasSuffix(strategy, "!") {
+					strategy = strategy[:len(strategy)-1]
+				}
+				if !validDataSourceStrategy(strategy) {
+					return "", "invalid // pp:data-source annotation: must be auto, local, live, or computed"
+				}
+				strategies[strategy] = struct{}{}
+			}
+		}
+	}
+
+	if len(strategies) > 1 {
+		delete(strategies, "auto")
+	}
+	if len(strategies) > 1 {
+		return "", "conflicting // pp:data-source annotations: use exactly one of auto, local, live, or computed"
+	}
+	for strategy := range strategies {
+		return strategy, ""
+	}
+	return "", ""
+}
+
+func validDataSourceStrategy(strategy string) bool {
+	switch strategy {
+	case "auto", "local", "live", "computed":
+		return true
+	default:
+		return false
+	}
 }
 
 func isGeneratedPrintingPressFile(content string) bool {
@@ -931,4 +1020,157 @@ func lastPathSegment(path string) string {
 		return leaf
 	}
 	return path
+}
+
+func novelAuthEnvVars(cliDir string) []string {
+	manifest, err := ReadCLIManifest(cliDir)
+	if err != nil {
+		return nil
+	}
+	return manifest.AuthEnvVars
+}
+
+func authGetenvFinding(files []string, fileContent map[string]string, authEnvVars []string) (ReimplementationFinding, bool) {
+	if len(authEnvVars) == 0 {
+		return ReimplementationFinding{}, false
+	}
+	wanted := make(map[string]struct{}, len(authEnvVars))
+	for _, env := range authEnvVars {
+		if env != "" {
+			wanted[env] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return ReimplementationFinding{}, false
+	}
+	for _, file := range files {
+		env, ok := authGetenvCall(fileContent[file], wanted)
+		if !ok {
+			continue
+		}
+		return ReimplementationFinding{
+			File:   file,
+			Reason: `os.Getenv("` + env + `") bypasses credentials saved by auth login / set-token; use config.Load + AuthHeader() or novelAuthHeader(flags)`,
+		}, true
+	}
+	return ReimplementationFinding{}, false
+}
+
+func authGetenvCall(content string, wanted map[string]struct{}) (string, bool) {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, 0)
+	if err != nil {
+		return "", false
+	}
+	osNames, osDot := osPackageNames(file)
+	if len(osNames) == 0 && !osDot {
+		return "", false
+	}
+	consts := stringConstValues(file)
+	var found string
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found != "" {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		if !isOsGetenvCall(call.Fun, osNames, osDot) {
+			return true
+		}
+		name, ok := getenvArgString(call.Args[0], consts)
+		if !ok {
+			return true
+		}
+		if _, want := wanted[name]; want {
+			found = name
+			return false
+		}
+		return true
+	})
+	return found, found != ""
+}
+
+func osPackageNames(file *ast.File) (map[string]bool, bool) {
+	names := map[string]bool{}
+	dot := false
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, "`\"")
+		if path != "os" {
+			continue
+		}
+		if spec.Name == nil {
+			names["os"] = true
+			continue
+		}
+		switch spec.Name.Name {
+		case "_":
+		case ".":
+			dot = true
+		default:
+			names[spec.Name.Name] = true
+		}
+	}
+	return names, dot
+}
+
+func isOsGetenvCall(fun ast.Expr, osNames map[string]bool, osDot bool) bool {
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		ident, ok := f.X.(*ast.Ident)
+		return ok && f.Sel != nil && f.Sel.Name == "Getenv" && osNames[ident.Name]
+	case *ast.Ident:
+		return osDot && f.Name == "Getenv"
+	default:
+		return false
+	}
+}
+
+func stringConstValues(file *ast.File) map[string]string {
+	out := map[string]string{}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name == nil || name.Name == "_" || i >= len(vs.Values) {
+					continue
+				}
+				if s, ok := stringLiteral(vs.Values[i]); ok {
+					out[name.Name] = s
+				}
+			}
+		}
+	}
+	return out
+}
+
+func getenvArgString(arg ast.Expr, consts map[string]string) (string, bool) {
+	if s, ok := stringLiteral(arg); ok {
+		return s, true
+	}
+	ident, ok := arg.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	s, ok := consts[ident.Name]
+	return s, ok
+}
+
+func stringLiteral(expr ast.Expr) (string, bool) {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	return s, true
 }

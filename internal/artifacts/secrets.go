@@ -21,6 +21,14 @@ type secretReplacement struct {
 	replacement string
 }
 
+const (
+	githubOpaqueTokenPatternArchived = `(?:ghp|gho|ghs)_[A-Za-z0-9]{20,}`
+	githubOpaqueTokenPatternPublish  = `(?:ghp|gho|ghs)_[A-Za-z0-9]{36,}`
+	// Three base64url segments after ghs_. Dots are separators only, so a
+	// following sentence period or extra hyphenated segment is not consumed.
+	githubInstallationJWTPattern = `ghs_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`
+)
+
 var archivedSpecSecretPatterns = []secretReplacement{
 	{
 		pattern:     regexp.MustCompile(`secret-token:[A-Za-z0-9][A-Za-z0-9:_-]{20,}`),
@@ -35,7 +43,7 @@ var archivedSpecSecretPatterns = []secretReplacement{
 		replacement: `<REDACTED_OPENROUTER_TOKEN_EXAMPLE>`,
 	},
 	{
-		pattern:     regexp.MustCompile(`Bearer (?:ghp|gho|ghs)_[A-Za-z0-9]{20,}`),
+		pattern:     regexp.MustCompile(`Bearer (?:` + githubInstallationJWTPattern + `|` + githubOpaqueTokenPatternArchived + `)`),
 		replacement: `Bearer <REDACTED_GITHUB_TOKEN_EXAMPLE>`,
 	},
 	{
@@ -70,6 +78,55 @@ func RedactArchivedSpecSecrets(data []byte) []byte {
 	return out
 }
 
+const (
+	LiveOutputAuthEnvRedacted   = "<REDACTED:auth-env>"
+	LiveOutputVendorKeyRedacted = "<REDACTED:vendor-api-key>"
+)
+
+// Keep live samples aligned with publish scanning so credential-shaped output
+// cannot enter reports or proofs while known placeholders remain intact.
+func RedactLiveOutputSecrets(data []byte, authEnvValue string) []byte {
+	out := append([]byte(nil), data...)
+	if len(authEnvValue) >= 16 {
+		authValue := []byte(authEnvValue)
+		out = bytes.ReplaceAll(out, authValue, []byte(LiveOutputAuthEnvRedacted))
+		out = redactPartialLiveOutputAuth(out, authValue)
+	}
+	for _, pattern := range vendorPrefixSecretPatterns {
+		out = pattern.pattern.ReplaceAllFunc(out, func(match []byte) []byte {
+			candidate := string(match)
+			if pattern.accept != nil && !pattern.accept(candidate) {
+				return match
+			}
+			return []byte(LiveOutputVendorKeyRedacted)
+		})
+	}
+	return out
+}
+
+func redactPartialLiveOutputAuth(data, authValue []byte) []byte {
+	prefixLength := min(len(authValue), 16)
+	prefix := authValue[:prefixLength]
+	for start := bytes.Index(data, prefix); start >= 0; {
+		tail := data[start:]
+		if len(tail) < len(authValue) && bytes.HasPrefix(authValue, tail) {
+			redacted := make([]byte, 0, start+len(LiveOutputAuthEnvRedacted))
+			redacted = append(redacted, data[:start]...)
+			return append(redacted, LiveOutputAuthEnvRedacted...)
+		}
+		next := start + 1
+		if next >= len(data) {
+			break
+		}
+		relative := bytes.Index(data[next:], prefix)
+		if relative < 0 {
+			break
+		}
+		start = next + relative
+	}
+	return data
+}
+
 type VendorPrefixSecretFinding struct {
 	Path        string
 	Line        int
@@ -88,6 +145,10 @@ type ReviewedSecretSuppression struct {
 type SecretScanResult struct {
 	Findings     []VendorPrefixSecretFinding
 	Suppressions []ReviewedSecretSuppression
+	// UnscannedSQLite is files skipped because a NUL in the first 8 KiB would
+	// hide a SQLite store from the text scan. Callers surface these paths
+	// instead of treating the skip as a clean file.
+	UnscannedSQLite []string
 }
 
 type vendorPrefixSecretPattern struct {
@@ -102,7 +163,7 @@ var vendorPrefixSecretPatterns = []vendorPrefixSecretPattern{
 	vendorSecretPattern("openrouter-api-key", `sk-or-v1-[A-Za-z0-9_-]{24,}`),
 	vendorSecretPattern("stripe-secret-key", `sk_(?:live|test)_[A-Za-z0-9]{16,}`),
 	vendorSecretPattern("calcom-api-key", `cal_(?:live|test)_[A-Za-z0-9]{16,}`),
-	vendorSecretPattern("github-token", `(?:ghp|gho|ghs)_[A-Za-z0-9]{36,}`),
+	vendorSecretPattern("github-token", githubInstallationJWTPattern+`|`+githubOpaqueTokenPatternPublish),
 	vendorSecretPattern("github-fine-grained-token", `github_pat_[A-Za-z0-9_]{60,}`),
 	vendorSecretPattern("slack-token", `xox[abprs]-[A-Za-z0-9-]{32,}`),
 	vendorSecretPattern("slack-app-token", `xapp-[A-Za-z0-9-]{32,}`),
@@ -159,6 +220,27 @@ func opaqueCredentialPattern(kind, keyPattern string) vendorPrefixSecretPattern 
 		},
 		accept: looksLikeOpaqueCredentialValue,
 	}
+}
+
+// PackageSecretKindsOnLine reports publish-scan kinds for one source line
+// when no cookie names are declared. Callers that emit Go use it to keep a
+// field selector out of a colon-keyed literal the same scan would flag.
+func PackageSecretKindsOnLine(line string) []string {
+	patterns := append([]vendorPrefixSecretPattern(nil), vendorPrefixSecretPatterns...)
+	patterns = append(patterns, opaqueCredentialPatterns...)
+	var kinds []string
+	seen := map[string]bool{}
+	for _, pattern := range patterns {
+		for _, candidate := range vendorPrefixSecretLineMatches(pattern, line) {
+			fingerprint := secretFingerprint(candidate)
+			if seen[fingerprint] {
+				continue
+			}
+			seen[fingerprint] = true
+			kinds = append(kinds, pattern.kind)
+		}
+	}
+	return kinds
 }
 
 func FindVendorPrefixSecrets(root string) ([]VendorPrefixSecretFinding, error) {
@@ -245,6 +327,7 @@ func findSecrets(root string, patterns []vendorPrefixSecretPattern) (SecretScanR
 		}
 		result.Findings = append(result.Findings, fileFindings.Findings...)
 		result.Suppressions = append(result.Suppressions, fileFindings.Suppressions...)
+		result.UnscannedSQLite = append(result.UnscannedSQLite, fileFindings.UnscannedSQLite...)
 		return nil
 	})
 	return result, err
@@ -263,6 +346,13 @@ func scanSecretFile(root, path string, patterns []vendorPrefixSecretPattern) (Se
 		return SecretScanResult{}, err
 	}
 	if bytes.Contains(probe, []byte{0}) {
+		if IsSQLiteStoreFileName(filepath.Base(path)) || HasSQLiteStoreHeader(probe) {
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				return SecretScanResult{}, relErr
+			}
+			return SecretScanResult{UnscannedSQLite: []string{filepath.ToSlash(rel)}}, nil
+		}
 		return SecretScanResult{}, nil
 	}
 

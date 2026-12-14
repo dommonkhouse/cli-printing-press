@@ -7,8 +7,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -47,7 +49,9 @@ const (
 	ResponseFormatJSON   = "json"
 	ResponseFormatCSV    = "csv"
 	ResponseFormatHTML   = "html"
+	ResponseFormatXML    = "xml"
 	ResponseFormatBinary = "binary"
+	ResponseFormatText   = "text"
 )
 
 const (
@@ -208,6 +212,11 @@ type APISpec struct {
 	// PlaceholderBaseURL fallback because the source declared no real host.
 	// The generate command refuses to ship in that state — see internal/cli/root.go.
 	BaseURLIsPlaceholder bool `yaml:"-" json:"-"`
+	// omittedConfigPath is the path synthesized from Name. generate --name
+	// and other post-parse renames run after that fill; a later
+	// ApplyOmittedConfigDefaults refreshes a path only while it still
+	// equals this value. Author-supplied paths are not recorded here.
+	omittedConfigPath string
 	// Description describes the API itself ("REST API for ordering pizza").
 	// It flows into generated docs and SKILL.md but is intentionally NOT used
 	// as the printed CLI's --help text; that's CLIDescription's job.
@@ -244,6 +253,10 @@ type APISpec struct {
 	// enough across the API to resolve from root CLI flags / env-backed
 	// TemplateVars instead of per-command positional arguments.
 	GlobalPathTemplateVars []string `yaml:"-" json:"global_path_template_vars,omitempty"`
+	// SyncPathContextVars lists ordinary path placeholders that skip default
+	// sync until a caller supplies them via --path-context. They are not
+	// tenant/base-url template vars and must not be advertised as required env.
+	SyncPathContextVars []string `yaml:"-" json:"-"`
 	// EndpointTemplateEnvOverrides maps a placeholder in EndpointTemplateVars
 	// to an explicit env-var name, overriding the default
 	// <APINAME>_<UPPER_PLACEHOLDER> resolution. Used for per-tenant or
@@ -283,39 +296,52 @@ type APISpec struct {
 	// (so older skills/library tooling that still read them keep working
 	// during the transition window). Derived from Creator at write time; a
 	// future major release removes them. See AGENTS.md "Attribution".
-	Owner           string              `yaml:"owner,omitempty" json:"owner,omitempty"`                   // legacy: slug, derived from Creator.Handle
-	OwnerName       string              `yaml:"owner_name,omitempty" json:"owner_name,omitempty"`         // legacy: display, derived from Creator.Name
-	Printer         string              `yaml:"printer,omitempty" json:"printer,omitempty"`               // legacy: @handle, derived from Creator.Handle
-	PrinterName     string              `yaml:"printer_name,omitempty" json:"printer_name,omitempty"`     // legacy: display, derived from Creator.Name
-	Kind            string              `yaml:"kind,omitempty" json:"kind,omitempty"`                     // "rest" (default) or "synthetic" — synthetic CLIs aggregate multiple sources beyond the spec; dogfood's path-validity check is relaxed accordingly
-	Source          string              `yaml:"source,omitempty" json:"source,omitempty"`                 // source archetype; local-sqlite declares an operator-local SQLite source with no HTTP base URL
-	SpecSource      string              `yaml:"spec_source,omitempty" json:"spec_source,omitempty"`       // official, community, sniffed, docs — affects generated client defaults
-	ClientPattern   string              `yaml:"client_pattern,omitempty" json:"client_pattern,omitempty"` // rest (default), proxy-envelope — affects generated HTTP client
-	HTTPTransport   string              `yaml:"http_transport,omitempty" json:"http_transport,omitempty"` // standard (default for official APIs), browser-http, browser-chrome, browser-chrome-h2, or browser-chrome-h3
-	RateClass       string              `yaml:"rate_class,omitempty" json:"rate_class,omitempty"`         // per-second, daily, monthly, or unlimited — affects generated sync concurrency defaults
-	HealthCheckPath string              `yaml:"health_check_path,omitempty" json:"health_check_path,omitempty"`
-	ProxyRoutes     map[string]string   `yaml:"proxy_routes,omitempty" json:"proxy_routes,omitempty"`    // path prefix → service name for proxy-envelope routing
-	BearerRefresh   BearerRefreshConfig `yaml:"bearer_refresh,omitempty" json:"bearer_refresh,omitzero"` // live-source metadata for rotating public client bearer tokens
-	WebsiteURL      string              `yaml:"website_url,omitempty" json:"website_url,omitempty"`      // product/company website (not the API base URL)
-	Category        string              `yaml:"category,omitempty" json:"category,omitempty"`            // public-library category (e.g., productivity, developer-tools) — used for library install path
-	Regions         []string            `yaml:"regions,omitempty" json:"regions,omitempty"`              // geographic availability/scope tokens (ISO 3166-1 alpha-2 like NL, EU, or * for global)
-	APILanguage     string              `yaml:"api_language,omitempty" json:"api_language,omitempty"`    // BCP 47 language tag for the API's native/domain language
-	Auth            AuthConfig          `yaml:"auth" json:"auth"`
-	AuthWarnings    []string            `yaml:"auth_warnings,omitempty" json:"auth_warnings,omitempty"`
-	Roles           []string            `yaml:"roles,omitempty" json:"roles,omitempty"` // per-spec authenticated persona labels that endpoints may require (e.g. parent, teacher, admin)
-	TierRouting     TierRoutingConfig   `yaml:"tier_routing,omitempty" json:"tier_routing,omitzero"`
-	RequiredHeaders []RequiredHeader    `yaml:"required_headers,omitempty" json:"required_headers,omitempty"`
-	Config          ConfigSpec          `yaml:"config" json:"config"`
-	Resources       map[string]Resource `yaml:"resources" json:"resources"`
-	Types           map[string]TypeDef  `yaml:"types" json:"types"`
-	ExtraCommands   []ExtraCommand      `yaml:"extra_commands,omitempty" json:"extra_commands,omitempty"` // hand-written cobra commands declared so SKILL.md can document them; spec-only metadata, no code generated
-	Cache           CacheConfig         `yaml:"cache,omitempty" json:"cache"`                             // cache freshness + auto-refresh config; when enabled, generated read commands auto-refresh stale local data before serving
-	Share           ShareConfig         `yaml:"share,omitempty" json:"share"`                             // git-backed snapshot sharing config; when enabled, emits a `share` subcommand that publishes/subscribes to a git repo
-	Learn           LearnConfig         `yaml:"learn,omitempty" json:"learn,omitzero"`                    // self-learning loop config: ticker patterns, stopwords, and entity-lookup seeds the generated CLI uses to cache teaches and generalize through entity substitution. Absent or disabled is a benign no-op.
-	MCP             MCPConfig           `yaml:"mcp,omitempty" json:"mcp"`                                 // MCP server generation config; when unset, small APIs (typed-endpoint count <= DefaultRemoteTransportEndpointThreshold) get stdio+http compiled in by APISpec.EffectiveMCPTransports so the same binary can serve cloud-hosted agents. Larger APIs without an explicit orchestration mode default to the Cloudflare MCP pattern during generation. Opting into http explicitly adds a --transport/--addr flag surface regardless of size.
-	Throttling      ThrottlingConfig    `yaml:"throttling,omitempty" json:"throttling"`                   // cost-based throttling config; when Enabled with a recognized Shape, the generator emits a ThrottleState (generic harness) plus a per-Shape parser that reads the API's cost bucket. Only the "shopify" Shape ships in v1.
-	Streaming       StreamingConfig     `yaml:"streaming,omitempty" json:"streaming"`                     // streaming-primary ingest config; when Transport is websocket, emits a live ws sync scaffold plus REST metadata refresh and rebase-log support.
-	QuerySync       *QuerySyncConfig    `yaml:"query_sync,omitempty" json:"query_sync,omitempty"`         // SQL-query-endpoint sync hint (QuickBooks Online / Salesforce SOQL): one shared query endpoint read with an injected SELECT, an entity-named result envelope, and in-query offset paging. When set, the sync generator emits the query injection + envelope unwrap + offset-paging loop by construction.
+	Owner         string `yaml:"owner,omitempty" json:"owner,omitempty"`                   // legacy: slug, derived from Creator.Handle
+	OwnerName     string `yaml:"owner_name,omitempty" json:"owner_name,omitempty"`         // legacy: display, derived from Creator.Name
+	Printer       string `yaml:"printer,omitempty" json:"printer,omitempty"`               // legacy: @handle, derived from Creator.Handle
+	PrinterName   string `yaml:"printer_name,omitempty" json:"printer_name,omitempty"`     // legacy: display, derived from Creator.Name
+	Kind          string `yaml:"kind,omitempty" json:"kind,omitempty"`                     // "rest" (default) or "synthetic" — synthetic CLIs aggregate multiple sources beyond the spec; dogfood's path-validity check is relaxed accordingly
+	Source        string `yaml:"source,omitempty" json:"source,omitempty"`                 // source archetype; local-sqlite declares an operator-local SQLite source with no HTTP base URL
+	SpecSource    string `yaml:"spec_source,omitempty" json:"spec_source,omitempty"`       // official, community, sniffed, docs — affects generated client defaults
+	ClientPattern string `yaml:"client_pattern,omitempty" json:"client_pattern,omitempty"` // rest (default), proxy-envelope — affects generated HTTP client
+	// ResponseEnvelopeKey opts the generated HTTP client into unwrapping a
+	// single-key JSON response object whose key is known from the API spec.
+	// Empty leaves the response body unchanged.
+	ResponseEnvelopeKey string `yaml:"response_envelope_key,omitempty" json:"response_envelope_key,omitempty"`
+	HTTPTransport       string `yaml:"http_transport,omitempty" json:"http_transport,omitempty"` // standard (default for official APIs), browser-http, browser-chrome, browser-chrome-h2, or browser-chrome-h3
+	RateClass           string `yaml:"rate_class,omitempty" json:"rate_class,omitempty"`         // per-second, daily, monthly, or unlimited — affects generated sync concurrency defaults
+	// DefaultRateLimit sets the built-in default for the generated CLI's
+	// --rate-limit flag. "auto" selects the header-driven adaptive limiter
+	// (client.RateLimitAuto) so the CLI paces itself to the server's
+	// X-Ratelimit-* headers with no hardcoded ceiling; a numeric string
+	// (e.g. "2") pins a fixed requests-per-second ceiling. Empty is the
+	// same as "auto" — sniffed and documented specs share that rule.
+	// Populated from the yaml field or the OpenAPI x-pp-default-rate-limit
+	// extension.
+	DefaultRateLimit string              `yaml:"default_rate_limit,omitempty" json:"default_rate_limit,omitempty"`
+	HealthCheckPath  string              `yaml:"health_check_path,omitempty" json:"health_check_path,omitempty"`
+	ProxyRoutes      map[string]string   `yaml:"proxy_routes,omitempty" json:"proxy_routes,omitempty"`    // path prefix → service name for proxy-envelope routing
+	BearerRefresh    BearerRefreshConfig `yaml:"bearer_refresh,omitempty" json:"bearer_refresh,omitzero"` // live-source metadata for rotating public client bearer tokens
+	WebsiteURL       string              `yaml:"website_url,omitempty" json:"website_url,omitempty"`      // product/company website (not the API base URL)
+	Category         string              `yaml:"category,omitempty" json:"category,omitempty"`            // public-library category (e.g., productivity, developer-tools) — used for library install path
+	Regions          []string            `yaml:"regions,omitempty" json:"regions,omitempty"`              // geographic availability/scope tokens (ISO 3166-1 alpha-2 like NL, EU, or * for global)
+	APILanguage      string              `yaml:"api_language,omitempty" json:"api_language,omitempty"`    // BCP 47 language tag for the API's native/domain language
+	Auth             AuthConfig          `yaml:"auth" json:"auth"`
+	AuthWarnings     []string            `yaml:"auth_warnings,omitempty" json:"auth_warnings,omitempty"`
+	Roles            []string            `yaml:"roles,omitempty" json:"roles,omitempty"` // per-spec authenticated persona labels that endpoints may require (e.g. parent, teacher, admin)
+	TierRouting      TierRoutingConfig   `yaml:"tier_routing,omitempty" json:"tier_routing,omitzero"`
+	RequiredHeaders  []RequiredHeader    `yaml:"required_headers,omitempty" json:"required_headers,omitempty"`
+	Config           ConfigSpec          `yaml:"config" json:"config"`
+	Resources        map[string]Resource `yaml:"resources" json:"resources"`
+	Types            map[string]TypeDef  `yaml:"types" json:"types"`
+	ExtraCommands    []ExtraCommand      `yaml:"extra_commands,omitempty" json:"extra_commands,omitempty"` // hand-written cobra commands declared so SKILL.md can document them; spec-only metadata, no code generated
+	Cache            CacheConfig         `yaml:"cache,omitempty" json:"cache"`                             // cache freshness + auto-refresh config; when enabled, generated read commands auto-refresh stale local data before serving
+	Share            ShareConfig         `yaml:"share,omitempty" json:"share"`                             // git-backed snapshot sharing config; when enabled, emits a `share` subcommand that publishes/subscribes to a git repo
+	Learn            LearnConfig         `yaml:"learn,omitempty" json:"learn,omitzero"`                    // self-learning loop config: ticker patterns, stopwords, and entity-lookup seeds the generated CLI uses to cache teaches and generalize through entity substitution. Absent or disabled is a benign no-op.
+	MCP              MCPConfig           `yaml:"mcp,omitempty" json:"mcp"`                                 // MCP server generation config; when unset, small APIs (typed-endpoint count <= DefaultRemoteTransportEndpointThreshold) get stdio+http compiled in by APISpec.EffectiveMCPTransports so the same binary can serve cloud-hosted agents. Larger APIs without an explicit orchestration mode default to the Cloudflare MCP pattern during generation. Opting into http explicitly adds a --transport/--addr flag surface regardless of size.
+	Throttling       ThrottlingConfig    `yaml:"throttling,omitempty" json:"throttling"`                   // cost-based throttling config; when Enabled with a recognized Shape, the generator emits a ThrottleState (generic harness) plus a per-Shape parser that reads the API's cost bucket. Only the "shopify" Shape ships in v1.
+	Streaming        StreamingConfig     `yaml:"streaming,omitempty" json:"streaming"`                     // streaming-primary ingest config; when Transport is websocket, emits a live ws sync scaffold plus REST metadata refresh and rebase-log support.
+	QuerySync        *QuerySyncConfig    `yaml:"query_sync,omitempty" json:"query_sync,omitempty"`         // SQL-query-endpoint sync hint (QuickBooks Online / Salesforce SOQL): one shared query endpoint read with an injected SELECT, an entity-named result envelope, and in-query offset paging. When set, the sync generator emits the query injection + envelope unwrap + offset-paging loop by construction.
 }
 
 type TierRoutingConfig struct {
@@ -418,18 +444,48 @@ func (m StreamingMetadataConfig) EffectivePrimaryKey() string {
 // existing <APINAME>_<UPPER_PLACEHOLDER> convention so unannotated specs
 // (the common case) regenerate byte-for-byte.
 func (s *APISpec) EndpointTemplateEnvName(placeholder string) string {
-	if s != nil {
-		if override, ok := s.EndpointTemplateEnvOverrides[placeholder]; ok {
-			if trimmed := strings.TrimSpace(override); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
 	apiName := ""
+	override := ""
+	var authNames []string
 	if s != nil {
 		apiName = s.Name
+		if v, ok := s.EndpointTemplateEnvOverrides[placeholder]; ok {
+			override = v
+		}
+		authNames = s.Auth.DeclaredEnvVarNames()
 	}
-	return DefaultEndpointTemplateEnvName(apiName, placeholder)
+	return ResolveEndpointTemplateEnvName(apiName, placeholder, override, authNames)
+}
+
+// ResolveEndpointTemplateEnvName is the shared override-vs-default rule
+// used by generate and the MCPB binder. A credential-shaped override that
+// is not this placeholder's own default (e.g. {shop} → ACCESS_TOKEN) is
+// rejected so the printed Getenv and the installer collect the same name.
+func ResolveEndpointTemplateEnvName(apiName, placeholder, override string, authNames []string) string {
+	defaultName := DefaultEndpointTemplateEnvName(apiName, placeholder)
+	trimmed := strings.TrimSpace(override)
+	if trimmed == "" {
+		return defaultName
+	}
+	if IsAuthOrCredentialEnvName(trimmed, authNames) && trimmed != defaultName {
+		return defaultName
+	}
+	return trimmed
+}
+
+// DropCollidingEndpointTemplateEnvOverrides removes stored overrides that
+// ResolveEndpointTemplateEnvName would ignore, so later manifest writes
+// and reprints do not re-apply a rejected {shop} → ACCESS_TOKEN mapping.
+func (s *APISpec) DropCollidingEndpointTemplateEnvOverrides() {
+	if s == nil || len(s.EndpointTemplateEnvOverrides) == 0 {
+		return
+	}
+	authNames := s.Auth.DeclaredEnvVarNames()
+	for placeholder, override := range s.EndpointTemplateEnvOverrides {
+		if ResolveEndpointTemplateEnvName(s.Name, placeholder, override, authNames) != strings.TrimSpace(override) {
+			delete(s.EndpointTemplateEnvOverrides, placeholder)
+		}
+	}
 }
 
 // DefaultEndpointTemplateEnvName builds the conventional env-var name for a
@@ -437,6 +493,86 @@ func (s *APISpec) EndpointTemplateEnvName(placeholder string) string {
 // manifest emitter can reuse the same rule without importing the generator.
 func DefaultEndpointTemplateEnvName(apiName, placeholder string) string {
 	return strings.ToUpper(strings.ReplaceAll(naming.Snake(apiName), "-", "_") + "_" + strings.ReplaceAll(naming.Snake(placeholder), "-", "_"))
+}
+
+const clientProfileEnvName = "PRINTING_PRESS_CLIENT_PROFILE"
+
+// credentialEnvSuffixes name secret-bearing env vars. Keep this list
+// secret-shaped; per-instance knobs such as *_TENANT_ID and *_SHOP are
+// valid endpoint bindings.
+var credentialEnvSuffixes = []string{
+	"_ACCESS_TOKEN",
+	"_REFRESH_TOKEN",
+	"_API_KEY",
+	"_API_SECRET",
+	"_API_TOKEN",
+	"_CLIENT_SECRET",
+	"_PASSWORD",
+	"_SECRET",
+	"_PRIVATE_KEY",
+	"_BEARER_TOKEN",
+	"_AUTH_TOKEN",
+	"_TOKEN",
+}
+
+var credentialEnvExactNames = map[string]struct{}{
+	"ACCESS_TOKEN":  {},
+	"API_KEY":       {},
+	"API_SECRET":    {},
+	"API_TOKEN":     {},
+	"AUTH_TOKEN":    {},
+	"BEARER_TOKEN":  {},
+	"CLIENT_SECRET": {},
+	"PASSWORD":      {},
+	"PRIVATE_KEY":   {},
+	"REFRESH_TOKEN": {},
+	"SECRET":        {},
+	"TOKEN":         {},
+}
+
+func IsCredentialShapedEnvVarName(name string) bool {
+	if _, ok := credentialEnvExactNames[name]; ok {
+		return true
+	}
+	for _, suffix := range credentialEnvSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func IsAuthOrCredentialEnvName(name string, authNames []string) bool {
+	if name == "" {
+		return false
+	}
+	if name == clientProfileEnvName {
+		return true
+	}
+	if slices.Contains(authNames, name) {
+		return true
+	}
+	return IsCredentialShapedEnvVarName(name)
+}
+
+func (c AuthConfig) DeclaredEnvVarNames() []string {
+	names := make([]string, 0, len(c.EnvVars)+len(c.EnvVarSpecs)+len(c.AdditionalHeaders))
+	for _, name := range c.EnvVars {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	for _, envVar := range c.EnvVarSpecs {
+		if envVar.Name != "" {
+			names = append(names, envVar.Name)
+		}
+	}
+	for _, header := range c.AdditionalHeaders {
+		if header.EnvVar.Name != "" {
+			names = append(names, header.EnvVar.Name)
+		}
+	}
+	return names
 }
 
 // EndpointTemplateDefault returns the spec-declared default value for the
@@ -598,6 +734,38 @@ func sortedStringKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// Spec-level auth sends one credential on every operation. Generation has
+// to branch when operations name different sole schemes, or a credential
+// is attached to calls that reject it.
+func (s *APISpec) HasPerOperationAuth() bool {
+	if s == nil {
+		return false
+	}
+	var found bool
+	var walk func(resources map[string]Resource)
+	walk = func(resources map[string]Resource) {
+		if found {
+			return
+		}
+		for _, resource := range resources {
+			for _, endpoint := range resource.Endpoints {
+				if endpoint.AuthScheme != "" {
+					found = true
+					return
+				}
+			}
+			if len(resource.SubResources) > 0 {
+				walk(resource.SubResources)
+			}
+			if found {
+				return
+			}
+		}
+	}
+	walk(s.Resources)
+	return found
 }
 
 func (s *APISpec) EffectiveTier(resource Resource, endpoint Endpoint) string {
@@ -849,19 +1017,18 @@ func (s *APISpec) EffectiveHTTPTransport() string {
 	case HTTPTransportStandard, HTTPTransportBrowserHTTP, HTTPTransportBrowserChrome, HTTPTransportBrowserChromeH2, HTTPTransportBrowserChromeH3:
 		return s.HTTPTransport
 	}
-	// Defaults map to the explicit -h2 variant. The bare "browser-chrome"
-	// enum means "no version force"; default-sniffed and
-	// browser-auth-for-HTML specs surface their H/2 force through the
-	// explicit "-h2" enum so the spec field always names the wire
-	// protocol the runtime will pick. browser-sniff overrides this with
-	// HAR-driven mapping in ApplyReachabilityDefaults before
-	// EffectiveHTTPTransport runs.
+	// browser-chrome negotiates h2 and falls back to HTTP/1.1.
+	// browser-chrome-h2 is h2-only and stays opt-in: an explicit field
+	// wins above, cookie/composed HTML auth keeps it, and browser-sniff
+	// writes it from HAR in ApplyReachabilityDefaults before this runs.
+	// Community and sniffed specs with an empty field must still reach
+	// HTTP/1.1-only origins.
 	if s.usesBrowserAuthForHTML() {
 		return HTTPTransportBrowserChromeH2
 	}
 	switch s.SpecSource {
 	case "community", "sniffed":
-		return HTTPTransportBrowserChromeH2
+		return HTTPTransportBrowserChrome
 	default:
 		return HTTPTransportStandard
 	}
@@ -959,6 +1126,84 @@ func (s *APISpec) HasHTMLExtraction() bool {
 	return false
 }
 
+func (s *APISpec) HasTextResponse() bool {
+	if s == nil {
+		return false
+	}
+	for _, resource := range s.Resources {
+		if resourceHasTextResponse(resource) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *APISpec) HasBinaryResponse() bool {
+	if s == nil {
+		return false
+	}
+	for _, resource := range s.Resources {
+		if resourceHasBinaryResponse(resource) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *APISpec) HasRawRequest() bool {
+	if s == nil {
+		return false
+	}
+	for _, resource := range s.Resources {
+		if resourceHasRawRequest(resource) {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceHasRawRequest(resource Resource) bool {
+	for _, endpoint := range resource.Endpoints {
+		if endpoint.UsesRawRequestBody() {
+			return true
+		}
+	}
+	for _, sub := range resource.SubResources {
+		if resourceHasRawRequest(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceHasTextResponse(resource Resource) bool {
+	for _, endpoint := range resource.Endpoints {
+		if endpoint.UsesTextResponse() {
+			return true
+		}
+	}
+	for _, sub := range resource.SubResources {
+		if resourceHasTextResponse(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceHasBinaryResponse(resource Resource) bool {
+	for _, endpoint := range resource.Endpoints {
+		if endpoint.UsesBinaryResponse() {
+			return true
+		}
+	}
+	for _, sub := range resource.SubResources {
+		if resourceHasBinaryResponse(sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func resourceHasHTMLExtraction(resource Resource) bool {
 	for _, endpoint := range resource.Endpoints {
 		if endpoint.UsesHTMLResponse() {
@@ -967,6 +1212,35 @@ func resourceHasHTMLExtraction(resource Resource) bool {
 	}
 	for _, sub := range resource.SubResources {
 		if resourceHasHTMLExtraction(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasXMLResponse reports whether any endpoint in the spec declares
+// response_format: xml. The generated client gates its XML→JSON
+// normalization helper on this so JSON-only CLIs emit no XML code.
+func (s *APISpec) HasXMLResponse() bool {
+	if s == nil {
+		return false
+	}
+	for _, resource := range s.Resources {
+		if resourceHasXMLResponse(resource) {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceHasXMLResponse(resource Resource) bool {
+	for _, endpoint := range resource.Endpoints {
+		if endpoint.UsesXMLResponse() {
+			return true
+		}
+	}
+	for _, sub := range resource.SubResources {
+		if resourceHasXMLResponse(sub) {
 			return true
 		}
 	}
@@ -1035,7 +1309,7 @@ func (c BearerRefreshConfig) Enabled() bool {
 
 type AuthConfig struct {
 	Type                   string       `yaml:"type" json:"type"`                           // api_key, oauth2, oauth2_refresh, bearer_token, cookie, composed, session_handshake, none
-	Subtype                string       `yaml:"subtype,omitempty" json:"subtype,omitempty"` // optional refinement of Type. Currently used for "auth0_spa_in_memory": bearer_token whose JWT lives in JS heap (Auth0 SPA SDK v2+ with cacheLocation: memory) and is reachable only via CDP runtime interception, not via cookie/localStorage extraction. Mirrors x-auth-subtype on the OpenAPI security scheme.
+	Subtype                string       `yaml:"subtype,omitempty" json:"subtype,omitempty"` // optional refinement of Type. Recognized values include "google_service_account" for service-account JWT exchange and "auth0_spa_in_memory" for bearer tokens whose JWT lives in JS heap (Auth0 SPA SDK v2+ with cacheLocation: memory) and is reachable only via CDP runtime interception, not via cookie/localStorage extraction. Mirrors x-auth-subtype on the OpenAPI security scheme.
 	Header                 string       `yaml:"header" json:"header"`
 	Prefix                 string       `yaml:"prefix,omitempty" json:"prefix,omitempty"` // Authorization scheme word (e.g., "Token", "PRIVATE-TOKEN"); empty defaults to "Bearer". Ignored when Format is set.
 	Format                 string       `yaml:"format" json:"format"`
@@ -1128,14 +1402,9 @@ type AuthConfig struct {
 	// Used by the authorization_code flow only; ignored for other grants.
 	RefreshTokenMechanism string `yaml:"refresh_token_mechanism,omitempty" json:"refresh_token_mechanism,omitempty"`
 
-	// AdditionalHeaders carries per-call credentials from non-winning sibling
-	// security schemes. Composed apiKey + OAuth (or apiKey + bearer) shapes
-	// declare both schemes in components.securitySchemes; selectSecurityScheme
-	// picks one as the primary (Authorization-bearer half) and the parser then
-	// scans the rest for apiKey schemes carrying x-auth-vars[*].kind: per_call,
-	// so the apiKey credential gets sent alongside the primary auth. Generator
-	// emits a Config field + os.Getenv loader per entry, then applies the
-	// credential according to In on every request.
+	// Credentials from security schemes other than the primary. An AND-group
+	// sibling has to ride with the primary credential; a per-operation
+	// credential must not, or an operation that names one scheme rejects the other.
 	AdditionalHeaders []AdditionalAuthHeader `yaml:"additional_headers,omitempty" json:"additional_headers,omitempty"`
 }
 
@@ -1143,16 +1412,24 @@ type AuthConfig struct {
 // per-call env var that supplies its value. Header stores the OpenAPI apiKey
 // scheme's name field; In distinguishes header and query placements.
 type AdditionalAuthHeader struct {
-	Header string     `yaml:"header" json:"header"`
-	In     string     `yaml:"in,omitempty" json:"in,omitempty"`
-	Scheme string     `yaml:"scheme,omitempty" json:"scheme,omitempty"`
-	EnvVar AuthEnvVar `yaml:"env_var" json:"env_var"`
+	Header string `yaml:"header" json:"header"`
+	In     string `yaml:"in,omitempty" json:"in,omitempty"`
+	Scheme string `yaml:"scheme,omitempty" json:"scheme,omitempty"`
+	// AND-group siblings leave this false and ride with the primary credential.
+	// Set when the credential has to be omitted from operations that name a
+	// different scheme.
+	PerOperation bool       `yaml:"per_operation,omitempty" json:"per_operation,omitempty"`
+	EnvVar       AuthEnvVar `yaml:"env_var" json:"env_var"`
 }
 
 const (
 	RefreshTokenMechanismKindScope = "scope"
 	RefreshTokenMechanismKindQuery = "query"
 )
+
+// AuthSubtypeGoogleServiceAccount marks a Google OAuth2 bearer spec whose
+// generated CLI can exchange a service-account JSON key for a bearer token.
+const AuthSubtypeGoogleServiceAccount = "google_service_account"
 
 // AuthSubtypeAuth0SPAInMemory marks a bearer_token spec whose access token is
 // held in JS heap by the Auth0 SPA SDK (cacheLocation: memory) and is reachable
@@ -1239,17 +1516,26 @@ func (v AuthEnvVar) IsRequestCredential() bool {
 	return v.EffectiveKind() == AuthEnvVarKindPerCall
 }
 
-func isOAuthClientIDEnvVar(name string) bool {
+// IsOAuthClientIDEnvVar reports whether name is a public OAuth client id
+// (CLIENT_ID or *_CLIENT_ID). It identifies the app during auth setup and
+// is not a usable request credential on its own.
+func IsOAuthClientIDEnvVar(name string) bool {
 	placeholder := naming.EnvVarPlaceholder(name)
 	return placeholder == "client_id" || strings.HasSuffix(placeholder, "_client_id")
 }
 
-func isOAuthClientSecretEnvVar(name string) bool {
+// IsOAuthClientSecretEnvVar reports whether name is an OAuth client secret
+// (CLIENT_SECRET or *_CLIENT_SECRET).
+func IsOAuthClientSecretEnvVar(name string) bool {
 	placeholder := naming.EnvVarPlaceholder(name)
 	return placeholder == "client_secret" || strings.HasSuffix(placeholder, "_client_secret")
 }
 
-func isOAuthRefreshTokenEnvVar(name string) bool {
+// IsOAuthRefreshTokenEnvVar reports whether name is the long-lived
+// oauth2_refresh token env (REFRESH_TOKEN or *_REFRESH_TOKEN). Live
+// dogfood uses this to seed and strip only refresh-shaped --auth-env
+// values, so a client-ID variable is never written as refresh_token.
+func IsOAuthRefreshTokenEnvVar(name string) bool {
 	placeholder := naming.EnvVarPlaceholder(name)
 	return placeholder == "refresh_token" || strings.HasSuffix(placeholder, "_refresh_token")
 }
@@ -1312,7 +1598,7 @@ func (c *AuthConfig) OAuth2RefreshTokenEnvVar() *AuthEnvVar {
 	}
 	c.NormalizeEnvVarSpecs("")
 	for i := range c.EnvVarSpecs {
-		if isOAuthRefreshTokenEnvVar(c.EnvVarSpecs[i].Name) {
+		if IsOAuthRefreshTokenEnvVar(c.EnvVarSpecs[i].Name) {
 			return &c.EnvVarSpecs[i]
 		}
 	}
@@ -1408,8 +1694,8 @@ func (c *AuthConfig) NormalizeEnvVarSpecs(context string) {
 				sensitive := true
 				if c.Type == AuthTypeOAuth2Refresh {
 					kind = AuthEnvVarKindAuthFlowInput
-					required = !isOAuthClientSecretEnvVar(name)
-					sensitive = !isOAuthClientIDEnvVar(name)
+					required = !IsOAuthClientSecretEnvVar(name)
+					sensitive = !IsOAuthClientIDEnvVar(name)
 				}
 				c.EnvVarSpecs = append(c.EnvVarSpecs, AuthEnvVar{
 					Name:      name,
@@ -1511,7 +1797,12 @@ func (c AuthConfig) HasCompanionHints() bool {
 // auth.cookies when they need jar plumbing, and a composed-auth spec
 // without auth.cookies has nothing to persist.
 func (c AuthConfig) HasCookies() bool {
-	return len(c.Cookies) > 0
+	for _, name := range c.Cookies {
+		if strings.TrimSpace(name) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // HasNonCookieAuth reports whether the auth block exposes at least one
@@ -1519,6 +1810,9 @@ func (c AuthConfig) HasCookies() bool {
 // callers do not add secrets-bus plumbing where browser cookies are the
 // credential source.
 func (c AuthConfig) HasNonCookieAuth() bool {
+	if strings.EqualFold(strings.TrimSpace(c.Type), "none") {
+		return false
+	}
 	return len(c.EnvVarSpecs) > 0 || len(c.EnvVars) > 0
 }
 
@@ -1581,14 +1875,66 @@ func validateHTTPSURL(label, raw string) error {
 	}
 }
 
-func validateAuthURL(label, raw string) error {
-	if strings.ContainsAny(raw, "{}<>") {
+func validateAuthURL(label, raw string, registered []string) error {
+	concrete := substituteRegisteredAuthPlaceholders(raw, registered)
+	if strings.ContainsAny(concrete, "{}<>") {
 		return fmt.Errorf("%s contains an unresolved placeholder; supply a concrete URL before generation", label)
 	}
-	if err := validateHTTPSURL(label, raw); err != nil {
+	if err := validateHTTPSURL(label, concrete); err != nil {
 		return err
 	}
 	return nil
+}
+
+// Token, device, and authorization URLs may keep a {name} that is a
+// registered runtime template var. Unregistered braces still fail
+// validation. Substitution happens at request time on the same path as
+// server URLs, so the placeholder is not dialed as a literal host.
+func (s *APISpec) AuthURLUsesEndpointTemplateVar(raw string) bool {
+	if s == nil {
+		return false
+	}
+	return authURLUsesRegisteredPlaceholder(raw, s.EndpointTemplateVars)
+}
+
+func authURLUsesRegisteredPlaceholder(raw string, registered []string) bool {
+	if !strings.Contains(raw, "{") || len(registered) == 0 {
+		return false
+	}
+	allowed := registeredAuthPlaceholderSet(registered)
+	for _, match := range pathParamRe.FindAllStringSubmatch(raw, -1) {
+		if len(match) < 2 {
+			continue
+		}
+		if _, ok := allowed[match[1]]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func substituteRegisteredAuthPlaceholders(raw string, registered []string) string {
+	if !strings.Contains(raw, "{") || len(registered) == 0 {
+		return raw
+	}
+	allowed := registeredAuthPlaceholderSet(registered)
+	return pathParamRe.ReplaceAllStringFunc(raw, func(match string) string {
+		name := match[1 : len(match)-1]
+		if _, ok := allowed[name]; ok {
+			return "x"
+		}
+		return match
+	})
+}
+
+func registeredAuthPlaceholderSet(registered []string) map[string]struct{} {
+	allowed := make(map[string]struct{}, len(registered))
+	for _, name := range registered {
+		if name != "" {
+			allowed[name] = struct{}{}
+		}
+	}
+	return allowed
 }
 
 // validateOAuth2Grant ensures OAuth2Grant is empty or one of the supported
@@ -1620,14 +1966,18 @@ func validateAuthPrefix(c AuthConfig) error {
 }
 
 // validateAuthSubtype rejects unrecognized auth.subtype values so authoring
-// typos fail fast rather than silently bypassing the runtime emission. Only
-// auth0_spa_in_memory is recognized today; the field is otherwise expected to
-// be empty.
+// typos fail fast rather than silently bypassing the runtime emission.
 func validateAuthSubtype(c AuthConfig) error {
 	if c.Subtype == "" {
 		return nil
 	}
 	switch c.Subtype {
+	case AuthSubtypeGoogleServiceAccount:
+		if c.Type != "" && c.Type != "bearer_token" {
+			return fmt.Errorf("auth.subtype %q requires auth.type %q (got %q)",
+				c.Subtype, "bearer_token", c.Type)
+		}
+		return nil
 	case AuthSubtypeAuth0SPAInMemory:
 		// Subtype refines bearer_token; reject the combination if the
 		// underlying type doesn't fit. Auth0 SPA tokens are always
@@ -1638,23 +1988,172 @@ func validateAuthSubtype(c AuthConfig) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("auth.subtype %q is not recognized (valid: %q)",
-			c.Subtype, AuthSubtypeAuth0SPAInMemory)
+		return fmt.Errorf("auth.subtype %q is not recognized (valid: %q, %q)",
+			c.Subtype, AuthSubtypeGoogleServiceAccount, AuthSubtypeAuth0SPAInMemory)
 	}
+}
+
+func validateAuthConfig(context string, auth AuthConfig) error {
+	switch strings.ToLower(strings.TrimSpace(auth.Type)) {
+	case "cookie":
+		if !auth.HasCookies() {
+			if len(auth.Cookies) != 0 || !isHeaderCarriedCookieAuth(auth) {
+				return fmt.Errorf("%s.type is %q but %s.cookies is empty; the generated client would never send cookies", context, auth.Type, context)
+			}
+		}
+		for _, name := range auth.Cookies {
+			if strings.TrimSpace(name) == "" {
+				return fmt.Errorf("%s.cookies contains an empty cookie name", context)
+			}
+		}
+	case "composed":
+		if !auth.HasCookies() {
+			return fmt.Errorf("%s.type is %q but %s.cookies is empty; the generated client would never send cookies", context, auth.Type, context)
+		}
+		for _, name := range auth.Cookies {
+			if strings.TrimSpace(name) == "" {
+				return fmt.Errorf("%s.cookies contains an empty cookie name", context)
+			}
+		}
+	}
+	return validateAuthFormat(context, auth)
+}
+
+func isHeaderCarriedCookieAuth(auth AuthConfig) bool {
+	header := strings.TrimSpace(auth.Header)
+	if !strings.EqualFold(strings.TrimSpace(auth.In), "header") ||
+		header == "" ||
+		strings.EqualFold(header, "Cookie") ||
+		strings.TrimSpace(auth.Format) == "" {
+		return false
+	}
+	for _, envVar := range auth.EnvVarSpecs {
+		if strings.TrimSpace(envVar.Name) != "" && envVar.IsRequestCredential() {
+			return true
+		}
+	}
+	if len(auth.EnvVarSpecs) != 0 {
+		return false
+	}
+	for _, envVar := range auth.EnvVars {
+		if strings.TrimSpace(envVar) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAuthFormat(context string, auth AuthConfig) error {
+	if auth.Format == "" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(auth.Type)) {
+	case "api_key", "bearer_token", "oauth2", "oauth2_refresh":
+	case "cookie":
+		if !isHeaderCarriedCookieAuth(auth) {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	matches := authFormatPlaceholderRe.FindAllStringSubmatch(auth.Format, -1)
+	if len(matches) == 0 {
+		return fmt.Errorf("%s.format must contain a placeholder like {token} (got %q)", context, auth.Format)
+	}
+	if remaining := authFormatPlaceholderRe.ReplaceAllString(auth.Format, ""); strings.Contains(remaining, "{") {
+		return fmt.Errorf("%s.format contains invalid placeholder syntax (got %q)", context, auth.Format)
+	}
+
+	allowed := authFormatPlaceholderSet(auth)
+	if len(allowed) == 0 {
+		return fmt.Errorf("%s.format placeholder %q has no env_var mapping; declare an auth env-var credential", context, matches[0][0])
+	}
+	expected := make([]string, 0, len(allowed))
+	for placeholder := range allowed {
+		expected = append(expected, placeholder)
+	}
+	slices.Sort(expected)
+	for _, match := range matches {
+		if _, ok := allowed[match[1]]; !ok {
+			return fmt.Errorf("%s.format placeholder %q has no env_var mapping; expected one of: {%s}",
+				context, match[0], strings.Join(expected, ", "))
+		}
+	}
+	return nil
+}
+
+func authFormatPlaceholderSet(auth AuthConfig) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	authType := strings.ToLower(strings.TrimSpace(auth.Type))
+
+	requestEnvVars := make([]AuthEnvVar, 0, len(auth.EnvVarSpecs))
+	for _, envVar := range auth.EnvVarSpecs {
+		if envVar.IsRequestCredential() {
+			requestEnvVars = append(requestEnvVars, envVar)
+		}
+	}
+	if len(requestEnvVars) == 0 && len(auth.EnvVarSpecs) == 0 {
+		for _, name := range auth.EnvVars {
+			requestEnvVars = append(requestEnvVars, AuthEnvVar{Name: name})
+		}
+	}
+
+	if authType != "api_key" || len(requestEnvVars) > 0 {
+		allowed["token"] = struct{}{}
+	}
+	basicAuth := authType == "api_key" && strings.Contains(strings.ToLower(auth.Format), "basic ")
+	if authType == "oauth2" || authType == "oauth2_refresh" || authType == "bearer_token" || authType == "cookie" {
+		allowed["access_token"] = struct{}{}
+	}
+	if auth.IsAuthEnvVarORCase() && !basicAuth && len(requestEnvVars) > 1 {
+		return allowed
+	}
+	if authType == "bearer_token" && len(requestEnvVars) > 1 {
+		return allowed
+	}
+	if basicAuth {
+		if len(requestEnvVars) > 2 {
+			requestEnvVars = requestEnvVars[:2]
+		}
+		switch len(requestEnvVars) {
+		case 1:
+			allowed["access_token"] = struct{}{}
+		default:
+			if len(requestEnvVars) > 0 {
+				allowed["username"] = struct{}{}
+				allowed["user"] = struct{}{}
+			}
+			if len(requestEnvVars) > 1 {
+				allowed["password"] = struct{}{}
+				allowed["secret"] = struct{}{}
+				allowed["access_token"] = struct{}{}
+			}
+		}
+	}
+	for _, envVar := range requestEnvVars {
+		name := strings.TrimSpace(envVar.Name)
+		if name == "" {
+			continue
+		}
+		allowed[name] = struct{}{}
+		allowed[naming.EnvVarPlaceholder(name)] = struct{}{}
+	}
+	return allowed
 }
 
 // AuthConfig.Type is intentionally skipped: the field is ignored for
 // non-oauth2 types, matching how SessionTTLHours and similar fields behave.
-func validateOAuth2Grant(c AuthConfig) error {
+func validateOAuth2Grant(c AuthConfig, registered []string) error {
 	switch c.OAuth2Grant {
 	case "", OAuth2GrantAuthorizationCode, OAuth2GrantClientCredentials, OAuth2GrantDeviceCode:
 		if (c.OAuth2Grant == "" || c.OAuth2Grant == OAuth2GrantAuthorizationCode) && strings.TrimSpace(c.TokenURL) != "" {
-			if err := validateAuthURL("auth.token_url", c.TokenURL); err != nil {
+			if err := validateAuthURL("auth.token_url", c.TokenURL, registered); err != nil {
 				return err
 			}
 		}
 		if c.OAuth2Grant == OAuth2GrantClientCredentials && strings.TrimSpace(c.TokenURL) != "" {
-			if err := validateAuthURL("auth.token_url", c.TokenURL); err != nil {
+			if err := validateAuthURL("auth.token_url", c.TokenURL, registered); err != nil {
 				return err
 			}
 		}
@@ -1665,10 +2164,10 @@ func validateOAuth2Grant(c AuthConfig) error {
 			if strings.TrimSpace(c.TokenURL) == "" {
 				return fmt.Errorf("auth.token_url is required when auth.oauth2_grant is %q", OAuth2GrantDeviceCode)
 			}
-			if err := validateAuthURL("auth.device_authorization_url", c.DeviceAuthorizationURL); err != nil {
+			if err := validateAuthURL("auth.device_authorization_url", c.DeviceAuthorizationURL, registered); err != nil {
 				return err
 			}
-			if err := validateAuthURL("auth.token_url", c.TokenURL); err != nil {
+			if err := validateAuthURL("auth.token_url", c.TokenURL, registered); err != nil {
 				return err
 			}
 		}
@@ -1679,14 +2178,14 @@ func validateOAuth2Grant(c AuthConfig) error {
 	}
 }
 
-func validateOAuth2Refresh(c AuthConfig) error {
+func validateOAuth2Refresh(c AuthConfig, registered []string) error {
 	if c.Type != AuthTypeOAuth2Refresh {
 		return nil
 	}
 	if strings.TrimSpace(c.TokenURL) == "" {
 		return fmt.Errorf("auth.token_url is required when auth.type is %q", AuthTypeOAuth2Refresh)
 	}
-	if err := validateAuthURL("auth.token_url", c.TokenURL); err != nil {
+	if err := validateAuthURL("auth.token_url", c.TokenURL, registered); err != nil {
 		return err
 	}
 	return nil
@@ -1715,9 +2214,43 @@ func validateSessionHandshake(c AuthConfig) error {
 	}
 }
 
+// ConfigFormatTOML is filled in when a spec omits config.format.
+// Templates treat a zero Format as JSON, so the omission has to be filled
+// before render.
+const ConfigFormatTOML = "toml"
+
 type ConfigSpec struct {
-	Format string `yaml:"format" json:"format"` // toml, yaml
+	Format string `yaml:"format" json:"format"` // toml, yaml, or json; empty selects ConfigFormatTOML
 	Path   string `yaml:"path" json:"path"`
+}
+
+// ApplyOmittedConfigDefaults fills a missing config format and path.
+// Any format other than toml is rendered with encoding/json, so a zero
+// Format would emit config.json. A path this function synthesized is
+// refreshed when Name changes; an author-supplied path is kept.
+func (s *APISpec) ApplyOmittedConfigDefaults() {
+	if s == nil {
+		return
+	}
+	format := strings.TrimSpace(s.Config.Format)
+	if format == "" {
+		format = ConfigFormatTOML
+	}
+	s.Config.Format = format
+	path := strings.TrimSpace(s.Config.Path)
+	if path != "" && path != s.omittedConfigPath {
+		s.Config.Path = path
+		s.omittedConfigPath = ""
+		return
+	}
+	name := strings.TrimSpace(s.Name)
+	if name == "" {
+		s.Config.Path = ""
+		s.omittedConfigPath = ""
+		return
+	}
+	s.Config.Path = fmt.Sprintf("~/.config/%s-pp-cli/config.%s", name, format)
+	s.omittedConfigPath = s.Config.Path
 }
 
 // CacheConfig gates the auto-refresh machinery emitted into a printed CLI.
@@ -1753,7 +2286,7 @@ type CacheCommand struct {
 type ShareConfig struct {
 	Enabled        bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`                 // master switch; when false, the share package and command are not emitted
 	SnapshotTables []string `yaml:"snapshot_tables,omitempty" json:"snapshot_tables,omitempty"` // explicit allowlist of SQLite tables included in the snapshot. Required when Enabled. Names matching denylisted patterns (*_cache, *_secrets, auth_*) are rejected at parse time.
-	DefaultRepo    string   `yaml:"default_repo,omitempty" json:"default_repo,omitempty"`       // optional default git remote (e.g., "git@github.com:acme/linear-snapshots.git"); command-line --repo flag always wins
+	DefaultRepo    string   `yaml:"default_repo,omitempty" json:"default_repo,omitempty"`       // optional git remote (e.g., "git@github.com:acme/linear-snapshots.git"); share publish and subscribe always use it and take no remote flag. Must be a URL or an absolute path; blank means local-only publish and no subscribe
 	DefaultBranch  string   `yaml:"default_branch,omitempty" json:"default_branch,omitempty"`   // optional default branch for push/pull; blank means "main"
 }
 
@@ -1769,7 +2302,10 @@ type ShareConfig struct {
 // recognize resource identifiers in free-text queries (e.g., Kalshi
 // `KXTICKER-...` codes). Each pattern is validated at spec load via
 // regexp.Compile so authoring typos surface at parse time rather than at
-// end-user runtime.
+// end-user runtime. Patterns are also checked against the generator's
+// seeded playbook query_family_examples: a pattern that classifies every
+// remaining content token as a ticker makes QueryFamily empty and skips
+// every seeded playbook as unreachable, so validation fails closed.
 //
 // Stopwords are domain-specific tokens stripped from queries before the
 // recall path matches against learned templates. The generated CLI merges
@@ -1781,10 +2317,38 @@ type ShareConfig struct {
 // outer map key (e.g., "country", "team"); each value is an ordered list
 // of canonical entities and their aliases.
 type LearnConfig struct {
-	Enabled           bool                    `yaml:"enabled,omitempty" json:"enabled,omitempty"`                         // master switch; when false, the loop's commands and pre-seeding hook are not emitted
-	TickerPatterns    []string                `yaml:"ticker_patterns,omitempty" json:"ticker_patterns,omitempty"`         // Go regexp patterns the recall path uses to recognize resource identifiers in free-text. Each value must compile via regexp.Compile.
+	Enabled           bool                    `yaml:"enabled" json:"enabled,omitempty"`                                   // master switch; when false, the loop's commands and pre-seeding hook are not emitted
+	Disabled          bool                    `yaml:"disabled,omitempty" json:"disabled,omitempty"`                       // generation-time opt-out. A plain Enabled bool cannot distinguish "explicitly off" from "absent" once the generator defaults the loop on, so this is the authoritative off switch. Contradicts an explicit enabled: true and is rejected at parse time.
+	EnabledSet        bool                    `yaml:"-" json:"-"`                                                         // internal presence bit: legacy specs with learn.enabled: false remain opted out when the default-on pass runs.
+	TickerPatterns    []string                `yaml:"ticker_patterns,omitempty" json:"ticker_patterns,omitempty"`         // Go regexp patterns the recall path uses to recognize resource identifiers in free-text. Each value must compile via regexp.Compile and must not empty QueryFamily for seeded playbook examples.
 	Stopwords         []string                `yaml:"stopwords,omitempty" json:"stopwords,omitempty"`                     // domain-specific stopwords stripped from queries before recall match; merged with a built-in default set. Whitespace-only entries are dropped at parse time.
+	Synonyms          map[string]string       `yaml:"synonyms,omitempty" json:"synonyms,omitempty"`                       // per-CLI variant -> canonical query-phrasing folds (e.g., "last night" -> "yesterday") applied symmetrically at write and read so same-referent phrasings share one query family. Keys and values must be lowercase; chains are rejected so folding is a single hop.
 	EntityLookupSeeds map[string][]LookupSeed `yaml:"entity_lookup_seeds,omitempty" json:"entity_lookup_seeds,omitempty"` // canonical-name + aliases table keyed by seed kind (e.g., "country"). Used by the recall path to substitute one entity for another and generalize learned templates.
+}
+
+func (c *LearnConfig) UnmarshalYAML(value *yaml.Node) error {
+	type learnConfigAlias LearnConfig
+	var out learnConfigAlias
+	if err := value.Decode(&out); err != nil {
+		return err
+	}
+	*c = LearnConfig(out)
+	c.EnabledSet = yamlMappingHasKey(value, "enabled")
+	return nil
+}
+
+func (c *LearnConfig) UnmarshalJSON(data []byte) error {
+	type learnConfigAlias LearnConfig
+	var out learnConfigAlias
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	*c = LearnConfig(out)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err == nil {
+		_, c.EnabledSet = raw["enabled"]
+	}
+	return nil
 }
 
 // LookupSeed is one canonical entity plus optional aliases inside a
@@ -1807,6 +2371,11 @@ type LookupSeed struct {
 //
 // Opting http into Transport adds a --transport flag (stdio|http) and, for http,
 // an --addr flag so the same binary can also serve an HTTP streamable transport.
+// The HTTP listener requires a per-CLI bearer env var and refuses non-loopback
+// binds without --tls-cert/--tls-key; named hosts including localhost are
+// loopback only when every resolved address is loopback, and the listener
+// is then pinned to that IP. Loopback plaintext still requires the caller
+// Authorization header.
 //
 // Rationale: stdio-only servers can only reach clients that share a filesystem
 // and can spawn a subprocess. Cloud-hosted agents (hosted Claude Code sessions,
@@ -1822,10 +2391,10 @@ type LookupSeed struct {
 // prevents silent drift when new transports are introduced.
 type MCPConfig struct {
 	Transport              []string `yaml:"transport,omitempty" json:"transport,omitempty"`                             // allowed transports the generated binary compiles support for; empty resolves via APISpec.EffectiveMCPTransports for small APIs and via the large-surface generator default when code orchestration is auto-applied. Runtime transport is chosen via the --transport flag and PP_MCP_TRANSPORT env.
-	Addr                   string   `yaml:"addr,omitempty" json:"addr,omitempty"`                                       // default bind address for the http transport (e.g., ":7777"). Blank means runtime default (":7777"). Ignored unless http is in Transport.
+	Addr                   string   `yaml:"addr,omitempty" json:"addr,omitempty"`                                       // default bind address for the http transport (e.g., "127.0.0.1:7777"). Blank means runtime default ("127.0.0.1:7777"). Empty-host forms like ":7777" bind every interface and require TLS. Ignored unless http is in Transport.
 	Intents                []Intent `yaml:"intents,omitempty" json:"intents,omitempty"`                                 // higher-level MCP tools that compose multiple endpoint calls. The agent sees one intent tool; the generator emits a handler that fans out to the declared endpoints sequentially. Anti-pattern to fight: one-tool-per-endpoint mirrors that force agents to stitch primitives.
 	EndpointTools          string   `yaml:"endpoint_tools,omitempty" json:"endpoint_tools,omitempty"`                   // "visible" (default) keeps the per-endpoint MCP tools; "hidden" suppresses them so only intents + generator-emitted tools appear. Use "hidden" when intents fully cover the surface and raw endpoints would be noise.
-	Orchestration          string   `yaml:"orchestration,omitempty" json:"orchestration,omitempty"`                     // "endpoint-mirror" (default), "intent", or "code". Code-orchestration emits a thin <api>_search + <api>_execute pair covering the full surface in ~1K tokens; used for very large APIs where even intent-grouped tools would overflow context. Mutually exclusive with endpoint-mirror at emission time.
+	Orchestration          string   `yaml:"orchestration,omitempty" json:"orchestration,omitempty"`                     // "endpoint-mirror" (default), "intent", or "code". Code-orchestration emits <api>_search, <api>_get, <api>_read for reads, and <api>_execute for state-changing calls (preview until confirm is boolean true; omitted when the spec has none). Mutually exclusive with endpoint-mirror at emission time.
 	OrchestrationThreshold int      `yaml:"orchestration_threshold,omitempty" json:"orchestration_threshold,omitempty"` // endpoint count above which the generator auto-applies code orchestration when Orchestration is unset. Zero means use the built-in default (50).
 }
 
@@ -1859,6 +2428,7 @@ type IntentParam struct {
 	Name        string `yaml:"name" json:"name"`
 	Type        string `yaml:"type" json:"type"` // one of: string, integer, boolean
 	Required    bool   `yaml:"required,omitempty" json:"required,omitempty"`
+	Default     string `yaml:"default,omitempty" json:"default,omitempty"`
 	Description string `yaml:"description" json:"description"`
 }
 
@@ -1906,10 +2476,40 @@ type Resource struct {
 	// endpoints. Fixed at generation time. Incompatible with the
 	// proxy-envelope client pattern, which POSTs every request to a
 	// single URL.
-	BaseURL      string              `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	Tier         string              `yaml:"tier,omitempty" json:"tier,omitempty"`
+	BaseURL string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	Tier    string `yaml:"tier,omitempty" json:"tier,omitempty"`
+	// List endpoints on one resource share a primary key authors declare once.
+	// Endpoint-only id_field left that key unknown, so the store never learned it.
+	IDField string `yaml:"id_field,omitempty" json:"id_field,omitempty"`
+	// Authors drop a whole resource from default sync and auto-refresh while
+	// leaving it callable by name. False must stay distinct from an omitted key.
+	Syncable     *bool               `yaml:"syncable,omitempty" json:"syncable,omitempty"`
 	Endpoints    map[string]Endpoint `yaml:"endpoints" json:"endpoints"`
 	SubResources map[string]Resource `yaml:"sub_resources,omitempty" json:"sub_resources,omitempty"`
+}
+
+// Profiler and store classification must agree on one identity; inlined
+// precedence let the store treat a declared key as parameter-keyed.
+func EffectiveIDField(resource Resource, endpoint Endpoint) string {
+	if id := strings.TrimSpace(endpoint.IDField); id != "" {
+		return id
+	}
+	return strings.TrimSpace(resource.IDField)
+}
+
+// Default-sync membership and auto-refresh opt-out must stay one decision.
+// Endpoint syncable only opts in; opt-out is an inherited resource-level false.
+func EffectiveSyncMembership(resource Resource, endpoint Endpoint) (optIn, optOut bool) {
+	if endpoint.SyncableSet || endpoint.Syncable {
+		return endpoint.Syncable, false
+	}
+	if resource.Syncable == nil {
+		return false, false
+	}
+	if *resource.Syncable {
+		return true, false
+	}
+	return false, true
 }
 
 // DefaultResourceDescription returns the parser fallback description for a
@@ -1968,14 +2568,39 @@ func absoluteRequestPathTemplateSource(path string) string {
 }
 
 type Endpoint struct {
-	Method      string `yaml:"method" json:"method"`
-	Path        string `yaml:"path" json:"path"`
+	Method string `yaml:"method" json:"method"`
+	Path   string `yaml:"path" json:"path"`
+	// Mutation is the optional explicit read/write override. nil means
+	// unset (classify from verb, operation name, and body shape). true
+	// marks a GET action as state-changing; false marks a POST (or other
+	// non-GET) endpoint as a read so generated commands print the body.
+	Mutation *bool `yaml:"mutation,omitempty" json:"mutation,omitempty"`
+	// Destructive is the optional MCP destructiveHint for a write that
+	// stays a write. nil means DELETE advertises destructive and every
+	// other write leaves the hint unset, so hosts treat it as possibly
+	// destructive. false marks an additive write without making the
+	// command read-only. Reads ignore this field.
+	Destructive *bool `yaml:"destructive,omitempty" json:"destructive,omitempty"`
+	// ReplaySafe is the optional explicit replay override for a mutating
+	// request. nil means unset (the generator treats file-upload endpoints
+	// as replay-safe and every other POST/PATCH as unsafe). true lets the
+	// generated client retry the request after a transport error or 5xx;
+	// false forbids it even for an upload. Set false for any endpoint that
+	// starts billable work, even when it carries a file.
+	ReplaySafe  *bool  `yaml:"replay_safe,omitempty" json:"replay_safe,omitempty"`
 	BaseURL     string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	Description string `yaml:"description" json:"description"`
+	// Deprecated is OpenAPI `deprecated: true`. Keep the command visible;
+	// cobra.Command.Deprecated would hide it from help.
+	Deprecated bool `yaml:"deprecated,omitempty" json:"deprecated,omitempty"`
 	// Example is an optional Cobra Example string for this endpoint command.
-	// When empty, the generator synthesizes an example from command path and
-	// required inputs.
+	// When empty, the generator synthesizes one from the command path,
+	// parameter examples, or request-body examples.
 	Example string `yaml:"example,omitempty" json:"example,omitempty"`
+	// RequestBodyExample is the requestBody media-type example, or the first
+	// named examples value. Example synthesis reads it when the operation has
+	// no parameter examples. It is not serialized and does not feed pp:happy-args.
+	RequestBodyExample any `yaml:"-" json:"-"`
 	// DescriptionSynthesized marks descriptions generated by parser fallback
 	// when both summary and description are absent in the source operation.
 	// Internal-only provenance: never serialized.
@@ -2006,7 +2631,7 @@ type Endpoint struct {
 	BodyIsArray        bool        `yaml:"body_is_array,omitempty" json:"body_is_array,omitempty"`
 	RequestContentType string      `yaml:"request_content_type,omitempty" json:"request_content_type,omitempty"`
 	Response           ResponseDef `yaml:"response" json:"response"`
-	ResponseFormat     string      `yaml:"response_format,omitempty" json:"response_format,omitempty"` // json (default), csv, html, or binary
+	ResponseFormat     string      `yaml:"response_format,omitempty" json:"response_format,omitempty"` // json (default), csv, html, xml, binary, or text
 	// DataSourceStrategy declares how this endpoint's generated read command
 	// should interpret --data-source. Empty inherits the resource strategy,
 	// then defaults to "auto".
@@ -2019,6 +2644,10 @@ type Endpoint struct {
 	// conditional input contract. The runtime consumes it from the generated
 	// Cobra annotation `pp:happy-args`.
 	HappyArgs string `yaml:"happy_args,omitempty" json:"happy_args,omitempty"`
+	// HappyStdin declares a JSON request-body fixture for live dogfood probes
+	// of commands whose input is read from stdin. The generator emits it as
+	// the `pp:happy-stdin` Cobra annotation.
+	HappyStdin string `yaml:"happy_stdin,omitempty" json:"happy_stdin,omitempty"`
 	// LiveDogfoodRequiresTier declares the runner credential tier required
 	// before live dogfood should probe this endpoint. It is dogfood-only and
 	// does not select an upstream auth route; the runtime consumes it from the
@@ -2035,6 +2664,10 @@ type Endpoint struct {
 	Meta                      map[string]string          `yaml:"meta,omitempty" json:"meta,omitempty"`                         // per-endpoint metadata (e.g., source_tier, source_count from crowd-sniff)
 	HeaderOverrides           []RequiredHeader           `yaml:"header_overrides,omitempty" json:"header_overrides,omitempty"` // per-endpoint header overrides (e.g., different api-version)
 	NoAuth                    bool                       `yaml:"no_auth,omitempty" json:"no_auth,omitempty"`                   // true when the endpoint does not require authentication
+	// Empty keeps the primary credential plus AND-group siblings. A sole
+	// scheme name selects that credential and suppresses the others, which
+	// is required when the operation rejects every other scheme.
+	AuthScheme string `yaml:"auth_scheme,omitempty" json:"auth_scheme,omitempty"`
 	// ObservedAuth lists the lowercased request header names observed on this
 	// endpoint during browser-sniff capture that match common auth surfaces
 	// (Authorization, Cookie, X-API-Key, etc.). Observation-only — header
@@ -2051,9 +2684,10 @@ type Endpoint struct {
 	// IDField is the resolved primary-key field name for items returned by this
 	// endpoint, populated either by a path-item-level `x-resource-id` extension,
 	// a resource member path parameter that also appears in the response item,
-	// or, for OpenAPI specs, by walking the response schema. Empty when no key
-	// could be resolved; templates fall back to runtime list scanning. Internal
-	// YAML specs may set this directly.
+	// or, for OpenAPI specs, by walking the response schema. May be a dotted
+	// path (`entityInfo.entityId`); generated LookupFieldValue walks it.
+	// Empty when no key could be resolved; templates fall back to runtime list
+	// scanning. Internal YAML specs may set this directly.
 	IDField string `yaml:"id_field,omitempty" json:"id_field,omitempty"`
 	// TenantScopeColumn is the tenant discriminator column declared by the
 	// path-item-level `x-pp-tenant-scope-column` extension (e.g. "workspace").
@@ -2061,6 +2695,14 @@ type Endpoint struct {
 	// Consumed by tenant-scoped dependent fan-out (parent tables) and flat
 	// tenant-scoped reconcile (the swept table). Empty when unannotated.
 	TenantScopeColumn string `yaml:"tenant_scope_column,omitempty" json:"tenant_scope_column,omitempty"`
+	// MembershipField is a boolean field in this collection's own row payload
+	// (declared by the path-item-level `x-pp-membership-field` extension, e.g.
+	// "is_member") indicating whether the authenticated user is a member of the
+	// resource. Dependent fan-out over this parent table skips rows whose field
+	// is false — their sub-resources would 403 — reporting one clear "not a
+	// member" summary instead of a 403 per (sub-resource, parent). Empty when
+	// unannotated.
+	MembershipField string `yaml:"membership_field,omitempty" json:"membership_field,omitempty"`
 	// IDFieldFromPathParam is parser-only provenance used by the profiler to
 	// promote member-path primary-key hints onto same-resource list endpoints
 	// without re-inferring how IDField was resolved. It is intentionally not
@@ -2075,7 +2717,10 @@ type Endpoint struct {
 	// the profiler's safety heuristic would otherwise exclude it for required
 	// path/query params. Use only when the spec supplies those inputs through
 	// defaults, template vars, or another generated runtime mechanism.
-	Syncable bool `yaml:"syncable,omitempty" json:"syncable,omitempty"`
+	// When set, it overrides Resource.Syncable. SyncableSet distinguishes an
+	// explicit false from an omitted key; the bool alone cannot.
+	Syncable    bool `yaml:"syncable,omitempty" json:"syncable,omitempty"`
+	SyncableSet bool `yaml:"-" json:"-"`
 	// Walker, when present, declares this endpoint as a hierarchical child
 	// resource fetched by iterating a named parent. Used when the generator's
 	// path-param dependent-resource auto-detection would miss the link — for
@@ -2085,7 +2730,14 @@ type Endpoint struct {
 	// OpenAPI emits it as `x-pp-sync-walker` on the operation. See
 	// docs/SPEC-EXTENSIONS.md for the canonical schema.
 	Walker *WalkerConfig `yaml:"walker,omitempty" json:"walker,omitempty"`
-	Alias  string        `yaml:"-" json:"-"` // computed, not from YAML
+	// SyncParams are query parameters applied only during generated sync.
+	// Internal YAML emits them as `sync_params:`; OpenAPI emits them as
+	// `x-sync-params` on the operation. They overlay spec `default:` values
+	// and the history-hiding widen (status/state=open -> all/any) so a list
+	// command can keep the API's documented filter while sync mirrors the
+	// complete resource. User --param flags still win at runtime.
+	SyncParams map[string]string `yaml:"sync_params,omitempty" json:"sync_params,omitempty"`
+	Alias      string            `yaml:"-" json:"-"` // computed, not from YAML
 	// BodySet reports whether the source spec declared a `body:` key on this
 	// endpoint, distinct from an absent key. Populated by the custom
 	// UnmarshalYAML / UnmarshalJSON below. The params→body promotion pass
@@ -2106,11 +2758,11 @@ type WalkerConfig struct {
 	// (primary key) when empty. Use this when the child path needs a parent
 	// field that is not the parent's primary key.
 	KeyField string `yaml:"key_field,omitempty" json:"key_field,omitempty"`
-	// KeyParam is the placeholder name in the child path that receives the
-	// extracted key value. Defaults to the first {placeholder} found in the
-	// child's Path when empty. Set this explicitly when the child path has
-	// multiple placeholders or when the placeholder name does not match the
-	// auto-detection convention.
+	// KeyParam is the child request slot that receives the extracted key
+	// value: a {placeholder} in the path, or a query parameter name when
+	// the child path has no matching placeholder. Defaults to the first
+	// {placeholder} found in the child's Path when empty. Set this
+	// explicitly when the child path has zero or multiple placeholders.
 	KeyParam string `yaml:"key_param,omitempty" json:"key_param,omitempty"`
 }
 
@@ -2133,7 +2785,23 @@ func (e *Endpoint) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*e = Endpoint(out)
 	e.BodySet = bodyNode != nil
+	e.SyncableSet = yamlMappingValue(value, "syncable") != nil
 	return nil
+}
+
+// MarshalYAML keeps an explicit syncable: false. The bool field is omitempty,
+// and SyncableSet is not serialized, so a plain struct marshal would drop the
+// key and let a resource-level syncable win after the spec is parsed again.
+func (e Endpoint) MarshalYAML() (any, error) {
+	type endpointAlias Endpoint
+	var node yaml.Node
+	if err := node.Encode(endpointAlias(e)); err != nil {
+		return nil, err
+	}
+	if e.SyncableSet && !e.Syncable {
+		appendYAMLBool(&node, "syncable", false)
+	}
+	return &node, nil
 }
 
 func (e *Endpoint) UnmarshalJSON(data []byte) error {
@@ -2169,7 +2837,45 @@ func (e *Endpoint) UnmarshalJSON(data []byte) error {
 	}
 	*e = Endpoint(out)
 	e.BodySet = bodySet
+	_, e.SyncableSet = raw["syncable"]
 	return nil
+}
+
+// MarshalJSON keeps an explicit syncable: false. See MarshalYAML.
+func (e Endpoint) MarshalJSON() ([]byte, error) {
+	type endpointAlias Endpoint
+	data, err := json.Marshal(endpointAlias(e))
+	if err != nil {
+		return nil, err
+	}
+	if !e.SyncableSet || e.Syncable {
+		return data, nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	raw["syncable"] = []byte("false")
+	return json.Marshal(raw)
+}
+
+// MutationOverride reports the explicit mutation flag. set is false when
+// the spec omitted mutation, so callers can distinguish unset from false.
+func (e Endpoint) MutationOverride() (value, set bool) {
+	if e.Mutation == nil {
+		return false, false
+	}
+	return *e.Mutation, true
+}
+
+// An omitted flag must stay distinguishable from false: unset lets the
+// generator infer replay safety for free uploads, while an explicit false
+// is the spec author's guarantee that a file-carrying request is billed.
+func (e Endpoint) ReplaySafeOverride() (value, set bool) {
+	if e.ReplaySafe == nil {
+		return false, false
+	}
+	return *e.ReplaySafe, true
 }
 
 func (e Endpoint) EffectiveResponseFormat() string {
@@ -2201,14 +2907,96 @@ func (e Endpoint) UsesBinaryResponse() bool {
 	return e.EffectiveResponseFormat() == ResponseFormatBinary
 }
 
+func (e Endpoint) UsesTextResponse() bool {
+	return e.EffectiveResponseFormat() == ResponseFormatText
+}
+
+// LacksJSONSyncEnumeration reports whether a response_format cannot populate
+// the JSON store via generated sync. csv and xml convert to JSON; html, binary,
+// and text do not.
+func LacksJSONSyncEnumeration(format string) bool {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case ResponseFormatHTML, ResponseFormatBinary, ResponseFormatText:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e Endpoint) LacksJSONSyncEnumeration() bool {
+	return LacksJSONSyncEnumeration(e.EffectiveResponseFormat())
+}
+
+func (e Endpoint) UsesRawRequestBody() bool {
+	contentType := strings.ToLower(strings.TrimSpace(e.RequestContentType))
+	if i := strings.Index(contentType, ";"); i >= 0 {
+		contentType = strings.TrimSpace(contentType[:i])
+	}
+	if contentType == "" ||
+		contentType == "application/json" ||
+		contentType == "text/json" ||
+		(strings.HasPrefix(contentType, "application/") && strings.HasSuffix(contentType, "+json")) {
+		return false
+	}
+	return contentType != "multipart/form-data" && contentType != "application/x-www-form-urlencoded"
+}
+
 func (e Endpoint) UsesCSVResponse() bool {
 	return e.EffectiveResponseFormat() == ResponseFormatCSV
+}
+
+func (e Endpoint) UsesXMLResponse() bool {
+	return e.EffectiveResponseFormat() == ResponseFormatXML
+}
+
+// xmlAcceptHeader is the Accept value pinned on XML endpoints that do not
+// already name Accept. The generated client treats this media type as an XML
+// request and normalizes the success body.
+const xmlAcceptHeader = "application/xml"
+
+// EnsureXMLAcceptHeaders pins Accept on every response_format: xml endpoint
+// that does not already override Accept. An explicit Accept value is left as
+// written so a feed-specific type (application/rss+xml, application/atom+xml)
+// still goes on the wire. Idempotent.
+func (s *APISpec) EnsureXMLAcceptHeaders() {
+	if s == nil {
+		return
+	}
+	for name, resource := range s.Resources {
+		s.Resources[name] = ensureResourceXMLAccept(resource)
+	}
+}
+
+func ensureResourceXMLAccept(resource Resource) Resource {
+	for name, endpoint := range resource.Endpoints {
+		if !endpoint.UsesXMLResponse() || hasHeaderOverride(endpoint.HeaderOverrides, "Accept") {
+			continue
+		}
+		endpoint.HeaderOverrides = append(endpoint.HeaderOverrides, RequiredHeader{
+			Name:  "Accept",
+			Value: xmlAcceptHeader,
+		})
+		resource.Endpoints[name] = endpoint
+	}
+	for name, sub := range resource.SubResources {
+		resource.SubResources[name] = ensureResourceXMLAccept(sub)
+	}
+	return resource
+}
+
+func hasHeaderOverride(headers []RequiredHeader, name string) bool {
+	for _, header := range headers {
+		if strings.EqualFold(strings.TrimSpace(header.Name), name) {
+			return true
+		}
+	}
+	return false
 }
 
 type HTMLExtract struct {
 	Mode         string   `yaml:"mode,omitempty" json:"mode,omitempty"`                   // page (default), links, or embedded-json
 	LinkPrefixes []string `yaml:"link_prefixes,omitempty" json:"link_prefixes,omitempty"` // path-segment prefixes to keep when extracting links (mode: links)
-	Limit        int      `yaml:"limit,omitempty" json:"limit,omitempty"`                 // max links to return; defaults at runtime (mode: links)
+	Limit        int      `yaml:"limit,omitempty" json:"limit,omitempty"`                 // max links or table rows to return; 0 disables the table-row cap and uses the runtime default for links
 	// ScriptSelector identifies the <script> tag containing serialized
 	// page state when mode is embedded-json. Defaults to
 	// DefaultEmbeddedJSONScriptSelector ("script#__NEXT_DATA__") when
@@ -2244,6 +3032,7 @@ func (h *HTMLExtract) EffectiveScriptSelector() string {
 
 type Param struct {
 	Name        string   `yaml:"name" json:"name"`
+	In          string   `yaml:"in,omitempty" json:"in,omitempty"` // parameter location: path, query, or header
 	FlagName    string   `yaml:"flag_name,omitempty" json:"flag_name,omitempty"`
 	URLName     string   `yaml:"url_name,omitempty" json:"url_name,omitempty"`   // optional override for URL query-key emission (e.g., "$limit" for Socrata while keeping --limit flag)
 	BodyName    string   `yaml:"body_name,omitempty" json:"body_name,omitempty"` // optional override for request-body field emission while keeping the public name
@@ -2254,11 +3043,38 @@ type Param struct {
 	PathParam   bool     `yaml:"path_param,omitempty" json:"path_param,omitempty"` // true for path params rendered as flags (e.g., pagination)
 	GlobalScope bool     `yaml:"global_scope,omitempty" json:"global_scope,omitempty"`
 	Default     any      `yaml:"default" json:"default"`
-	Example     any      `yaml:"example,omitempty" json:"example,omitempty"`
-	Description string   `yaml:"description" json:"description"`
-	Fields      []Param  `yaml:"fields" json:"fields"`                     // for nested objects
-	Enum        []string `yaml:"enum,omitempty" json:"enum,omitempty"`     // enum constraints for the parameter
-	Format      string   `yaml:"format,omitempty" json:"format,omitempty"` // OpenAPI format hints (date-time, email, uri, etc.)
+	// ServerDefault marks an OpenAPI schema default on an optional non-path
+	// parameter: the server assumes that value when the parameter is absent.
+	// Help text still shows it. CLI flags and MCP bindings do not send it
+	// unless the caller sets the value. Native spec defaults leave this false
+	// and are still sent.
+	ServerDefault bool     `yaml:"server_default,omitempty" json:"server_default,omitempty"`
+	Example       any      `yaml:"example,omitempty" json:"example,omitempty"`
+	Description   string   `yaml:"description" json:"description"`
+	Fields        []Param  `yaml:"fields" json:"fields"`                     // for nested objects
+	Enum          []string `yaml:"enum,omitempty" json:"enum,omitempty"`     // enum constraints for the parameter
+	Format        string   `yaml:"format,omitempty" json:"format,omitempty"` // OpenAPI format hints (date-time, email, uri, etc.)
+	QueryStyle    string   `yaml:"query_style,omitempty" json:"query_style,omitempty"`
+	QueryExplode  *bool    `yaml:"query_explode,omitempty" json:"query_explode,omitempty"`
+	// An empty Enum skips the generated allowed-value check. Persist the marker
+	// so a merged-spec JSON or YAML archive still rejects every value after reload.
+	EnumUnsatisfiable bool `yaml:"enum_unsatisfiable,omitempty" json:"enum_unsatisfiable,omitempty"`
+	// Maximum captures an inclusive numeric `maximum` schema constraint on the
+	// parameter. Sync uses it to clamp the page size it requests so a generated
+	// CLI never sends a page size the API rejects (e.g. a page_size param with
+	// maximum: 30).
+	Maximum *float64 `yaml:"maximum,omitempty" json:"maximum,omitempty"`
+	// ExclusiveMaximum captures an *exclusive* upper bound: the largest legal
+	// value is strictly below it. It normalizes both OpenAPI styles —
+	// 3.1's numeric `exclusiveMaximum: N`, and 3.0's `maximum: N` +
+	// `exclusiveMaximum: true` (which makes `maximum` exclusive). In OpenAPI
+	// 3.1 `maximum` and `exclusiveMaximum` are independent assertions, so both
+	// this and Maximum can be set; consumers take the most restrictive.
+	ExclusiveMaximum *float64 `yaml:"exclusive_maximum,omitempty" json:"exclusive_maximum,omitempty"`
+	// Minimum is the inclusive lower bound after integer exclusiveMinimum
+	// normalization. Sync uses it as the first offset or page when that
+	// parameter is required and the spec declares no default.
+	Minimum *float64 `yaml:"minimum,omitempty" json:"minimum,omitempty"`
 	// DispatchParam marks a fixed discriminator such as type=domain_rank.
 	// Generated runnable examples keep its default instead of substituting
 	// synthetic dogfood values that would address a different upstream route.
@@ -2303,6 +3119,17 @@ func (p Param) WireName() string {
 	return p.Name
 }
 
+// HasDateFormat reports whether this param is a calendar value. Cursor
+// inference skips those so a date window is not reused as a page token.
+func (p Param) HasDateFormat() bool {
+	switch strings.ToLower(strings.TrimSpace(p.Format)) {
+	case "date", "date-time":
+		return true
+	default:
+		return false
+	}
+}
+
 // BodyWireName returns the request-body key for this param when emitted in a
 // generated HTTP request body. BodyName takes precedence when set; otherwise
 // Name is used.
@@ -2313,6 +3140,52 @@ func (p Param) BodyWireName() string {
 	return p.Name
 }
 
+// MCPPropertyKeyPattern is the grammar Anthropic's Messages API enforces on
+// tool input_schema property keys. A generated MCP tool whose schema carries a
+// key outside this pattern bricks the calling agent session at schema load:
+// every subsequent turn fails with a 400 pattern-mismatch because the poisoned
+// tool definition rides along in every request (HelpFlow/aos-build#165).
+const MCPPropertyKeyPattern = `^[a-zA-Z0-9_.-]{1,64}$`
+
+// MCPPropertyKeyRe is the compiled form of MCPPropertyKeyPattern, shared by
+// the sanitizer below and the generator's post-dedup input-name assertion.
+var MCPPropertyKeyRe = regexp.MustCompile(MCPPropertyKeyPattern)
+
+// sanitizePublicInputName makes a wire parameter name safe to expose as a
+// model-facing MCP property key while leaving legal names byte-identical.
+// Each run of illegal characters becomes one "_", the result is trimmed of
+// leading/trailing "_", clamped to 64 chars, and re-trimmed. A name that
+// sanitizes to empty is returned RAW so the generator's post-dedup assertion
+// fails generation loudly instead of shipping an invented public name.
+func sanitizePublicInputName(name string) string {
+	if MCPPropertyKeyRe.MatchString(name) {
+		return name
+	}
+	var b strings.Builder
+	pendingSep := false
+	for _, r := range name {
+		legal := r == '.' || r == '-' || r == '_' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if legal {
+			if pendingSep && b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			pendingSep = false
+			b.WriteRune(r)
+		} else {
+			pendingSep = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if len(out) > 64 {
+		out = strings.Trim(out[:64], "_")
+	}
+	if out == "" {
+		return name
+	}
+	return out
+}
+
 func (p Param) PublicInputName() string {
 	if p.FlagName != "" {
 		return p.FlagName
@@ -2320,7 +3193,7 @@ func (p Param) PublicInputName() string {
 	if p.IdentName != "" {
 		return publicInputNameFromIdent(p.IdentName)
 	}
-	return p.Name
+	return sanitizePublicInputName(p.Name)
 }
 
 func publicInputNameFromIdent(name string) string {
@@ -2669,6 +3542,44 @@ type Pagination struct {
 	HasMoreField   string `yaml:"has_more_field" json:"has_more_field"`     // response field indicating more pages (has_more)
 }
 
+type paginationWire struct {
+	Type           string `yaml:"type" json:"type"`
+	LimitParam     string `yaml:"limit_param" json:"limit_param"`
+	CursorParam    string `yaml:"cursor_param" json:"cursor_param"`
+	NextCursorPath string `yaml:"next_cursor_path" json:"next_cursor_path"`
+	CursorField    string `yaml:"cursor_field" json:"cursor_field"`
+	HasMoreField   string `yaml:"has_more_field" json:"has_more_field"`
+}
+
+func (p *Pagination) UnmarshalYAML(value *yaml.Node) error {
+	var wire paginationWire
+	if err := value.Decode(&wire); err != nil {
+		return err
+	}
+	p.assignPaginationWire(wire)
+	return nil
+}
+
+func (p *Pagination) UnmarshalJSON(data []byte) error {
+	var wire paginationWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	p.assignPaginationWire(wire)
+	return nil
+}
+
+func (p *Pagination) assignPaginationWire(wire paginationWire) {
+	p.Type = wire.Type
+	p.LimitParam = wire.LimitParam
+	p.CursorParam = wire.CursorParam
+	p.NextCursorPath = wire.NextCursorPath
+	if p.NextCursorPath == "" {
+		p.NextCursorPath = wire.CursorField
+	}
+	p.HasMoreField = wire.HasMoreField
+}
+
 // QuerySyncConfig declares the SQL-query-endpoint sync shape: an API where every
 // list resource is read through one shared endpoint with an injected SELECT-style
 // query, results wrapped in an entity-named envelope, and paging carried inside
@@ -2791,6 +3702,7 @@ func ParseBytes(data []byte) (*APISpec, error) {
 	s.PromoteGlobalPathTemplateVars()
 	s.promoteParamsToBodyForWriteEndpoints()
 	s.applyReservedResourceParentPrefixes()
+	s.EnsureXMLAcceptHeaders()
 	if err := s.validateReservedNames(); err != nil {
 		return nil, err
 	}
@@ -2800,6 +3712,7 @@ func ParseBytes(data []byte) (*APISpec, error) {
 	if err := s.Validate(); err != nil {
 		return nil, fmt.Errorf("validation: %w", err)
 	}
+	s.ApplyOmittedConfigDefaults()
 	return &s, nil
 }
 
@@ -2828,6 +3741,28 @@ func validateRawSpecStructure(data []byte) error {
 		return fmt.Errorf("spec structural error: duplicate top-level key(s): %s", strings.Join(topLevelDuplicates, ", "))
 	}
 
+	if auth := mappingValue(root, "auth"); auth != nil {
+		unknown := unknownYAMLFields(auth, reflect.TypeFor[AuthConfig]())
+		if len(unknown) == 1 {
+			return fmt.Errorf("spec structural error: auth contains unknown field %q", unknown[0])
+		}
+		if len(unknown) > 1 {
+			return fmt.Errorf("spec structural error: auth contains unknown fields: %s", strings.Join(unknown, ", "))
+		}
+	}
+
+	if resources := mappingValue(root, "resources"); resources != nil {
+		var problems []string
+		unknownResourceMappingFields(resources, "", &problems)
+		if len(problems) == 1 {
+			return fmt.Errorf("spec structural error: %s", problems[0])
+		}
+		if len(problems) > 1 {
+			slices.Sort(problems)
+			return fmt.Errorf("spec structural error: %s", strings.Join(problems, "; "))
+		}
+	}
+
 	types := mappingValue(root, "types")
 	if types == nil || types.Kind != yaml.MappingNode {
 		return nil
@@ -2847,6 +3782,76 @@ func validateRawSpecStructure(data []byte) error {
 	return nil
 }
 
+func unknownResourceMappingFields(node *yaml.Node, prefix string, problems *[]string) {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		name := node.Content[i].Value
+		if name == "<<" {
+			continue
+		}
+		value := node.Content[i+1]
+		if value.Kind == yaml.AliasNode {
+			value = value.Alias
+		}
+		if value == nil || value.Kind != yaml.MappingNode {
+			continue
+		}
+		path := name
+		if prefix != "" {
+			path = prefix + "." + name
+		}
+		for _, field := range unknownYAMLFields(value, reflect.TypeFor[Resource]()) {
+			*problems = append(*problems, fmt.Sprintf("resource %q contains unknown field %q", path, field))
+		}
+		if subs := mappingValue(value, "sub_resources"); subs != nil {
+			unknownResourceMappingFields(subs, path, problems)
+		}
+	}
+}
+
+func unknownYAMLFields(node *yaml.Node, structType reflect.Type) []string {
+	known := make(map[string]struct{}, structType.NumField())
+	for field := range structType.Fields() {
+		name := strings.Split(field.Tag.Get("yaml"), ",")[0]
+		if name != "" && name != "-" {
+			known[name] = struct{}{}
+		}
+	}
+	var unknown []string
+	collectUnknownYAMLFields(node, known, make(map[*yaml.Node]bool), &unknown)
+	slices.Sort(unknown)
+	return slices.Compact(unknown)
+}
+
+func collectUnknownYAMLFields(node *yaml.Node, known map[string]struct{}, visited map[*yaml.Node]bool, unknown *[]string) {
+	if node == nil || visited[node] {
+		return
+	}
+	visited[node] = true
+
+	switch node.Kind {
+	case yaml.AliasNode:
+		collectUnknownYAMLFields(node.Alias, known, visited, unknown)
+	case yaml.SequenceNode:
+		for _, child := range node.Content {
+			collectUnknownYAMLFields(child, known, visited, unknown)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			name := node.Content[i].Value
+			if name == "<<" {
+				collectUnknownYAMLFields(node.Content[i+1], known, visited, unknown)
+				continue
+			}
+			if _, ok := known[name]; !ok {
+				*unknown = append(*unknown, name)
+			}
+		}
+	}
+}
+
 func yamlDocumentRoot(doc *yaml.Node) *yaml.Node {
 	if doc == nil {
 		return nil
@@ -2858,15 +3863,77 @@ func yamlDocumentRoot(doc *yaml.Node) *yaml.Node {
 }
 
 func mappingValue(node *yaml.Node, key string) *yaml.Node {
-	if node == nil || node.Kind != yaml.MappingNode {
+	return mappingValueVisited(node, key, map[*yaml.Node]bool{})
+}
+
+// mappingValueVisited returns key from a mapping, following YAML merge keys
+// (<<) and aliases. An explicit key wins. For a merge sequence, earlier
+// mappings win over later ones, matching YAML 1.1 merge precedence.
+func mappingValueVisited(node *yaml.Node, key string, seen map[*yaml.Node]bool) *yaml.Node {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode || seen[node] {
 		return nil
 	}
+	seen[node] = true
+	var merges []*yaml.Node
 	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value == key {
-			return node.Content[i+1]
+		name := node.Content[i].Value
+		child := node.Content[i+1]
+		if name == "<<" {
+			merges = append(merges, child)
+			continue
+		}
+		if name == key {
+			return resolveYAMLAlias(child)
+		}
+	}
+	for _, merge := range merges {
+		if found := mappingValueFromMerge(merge, key, seen); found != nil {
+			return found
 		}
 	}
 	return nil
+}
+
+func mappingValueFromMerge(node *yaml.Node, key string, seen map[*yaml.Node]bool) *yaml.Node {
+	node = resolveYAMLAlias(node)
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.SequenceNode {
+		for _, item := range node.Content {
+			if found := mappingValueVisited(item, key, seen); found != nil {
+				return found
+			}
+		}
+		return nil
+	}
+	return mappingValueVisited(node, key, seen)
+}
+
+func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node
+}
+
+func appendYAMLBool(node *yaml.Node, key string, value bool) {
+	mapping := node
+	if node != nil && node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
+		mapping = node.Content[0]
+	}
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return
+	}
+	text := "false"
+	if value {
+		text = "true"
+	}
+	mapping.Content = append(mapping.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: text},
+	)
 }
 
 func pluralSuffix(count int, singular, plural string) string {
@@ -2906,6 +3973,7 @@ var ReservedCLIResourceNames = map[string]struct{}{
 	"helpers":          {},
 	"html_extract":     {},
 	"import":           {},
+	"local_data":       {},
 	"profile":          {},
 	"refresh_bearer":   {},
 	"root":             {},
@@ -2941,6 +4009,7 @@ var ReservedCobraUseNames = map[string]struct{}{
 	"jobs":           {},
 	"learnings":      {},
 	"live":           {},
+	"local-data":     {},
 	"login":          {},
 	"load":           {},
 	"orphans":        {},
@@ -2970,7 +4039,7 @@ var ReservedCobraUseNames = map[string]struct{}{
 // profiling, so parsers must not reject or rename them before the generator
 // knows the actual root command set.
 func (s *APISpec) ParseTimeReservedCobraUseName(name string) bool {
-	kebab := snakeToKebab(name)
+	kebab := NormalizeCobraCommandName(name)
 	if kebab == "auth" {
 		return s.emitsAuthCommand()
 	}
@@ -3026,10 +4095,7 @@ func (s *APISpec) applyReservedResourceParentPrefixes() {
 
 	renames := map[string]string{}
 	for _, name := range keys {
-		if name == "auth" && !s.emitsAuthCommand() {
-			continue
-		}
-		if _, reserved := ReservedCLIResourceNames[name]; !reserved {
+		if !s.ConflictsWithReservedCLIResourceName(name) {
 			continue
 		}
 		candidate := s.uniqueReservedResourceParentPrefix(name, s.Resources[name], taken)
@@ -3140,16 +4206,23 @@ func (s *APISpec) emitsTopLevelOAuthLogin() bool {
 		(s.Auth.EffectiveOAuth2Grant() != OAuth2GrantClientCredentials || s.Auth.TokenURL == "")
 }
 
+// ConflictsWithReservedCLIResourceName reports whether a top-level resource
+// would collide with an emitted reserved Printing Press template.
+func (s *APISpec) ConflictsWithReservedCLIResourceName(name string) bool {
+	if name == "auth" && s != nil && !s.emitsAuthCommand() {
+		return false
+	}
+	_, reserved := ReservedCLIResourceNames[name]
+	return reserved
+}
+
 // validateReservedNames rejects specs whose top-level resource names would
 // collide with reserved Printing Press templates. Sub-resource names are not
 // checked because they emit under a parent prefix (`<parent>_<sub>.go`,
 // `new<Parent><Sub>Cmd`) that does not collide with single-file templates.
 func (s *APISpec) validateReservedNames() error {
 	for name := range s.Resources {
-		if name == "auth" && !s.emitsAuthCommand() {
-			continue
-		}
-		if _, reserved := ReservedCLIResourceNames[name]; reserved {
+		if s.ConflictsWithReservedCLIResourceName(name) {
 			return fmt.Errorf("resource name %q collides with reserved Printing Press template %q (would overwrite internal/cli/%s.go and produce a duplicate `new%sCmd` function). Rename to %q in your spec",
 				name, name, name, SnakeToPascal(name), name+"_resource")
 		}
@@ -3163,7 +4236,7 @@ func (s *APISpec) validateReservedNames() error {
 // root.
 func (s *APISpec) validateFrameworkCobraCollisions() error {
 	for name := range s.Resources {
-		kebab := snakeToKebab(name)
+		kebab := NormalizeCobraCommandName(name)
 		if s.ParseTimeReservedCobraUseName(kebab) {
 			suggestion := name + "_resource"
 			if s.Name != "" {
@@ -3174,6 +4247,30 @@ func (s *APISpec) validateFrameworkCobraCollisions() error {
 		}
 	}
 	return nil
+}
+
+// NormalizeCobraCommandName mirrors the command name emitted by the generator.
+// Sharing the interface-prefix and word-boundary rules keeps every collision
+// check aligned with the public Cobra surface.
+func NormalizeCobraCommandName(s string) string {
+	if len(s) > 1 && s[0] == 'I' && unicode.IsUpper(rune(s[1])) {
+		s = s[1:]
+	}
+	var result strings.Builder
+	for i, r := range s {
+		if r == '_' {
+			result.WriteByte('-')
+			continue
+		}
+		if unicode.IsUpper(r) && i > 0 {
+			previous := rune(s[i-1])
+			if unicode.IsLower(previous) || (unicode.IsUpper(previous) && i+1 < len(s) && unicode.IsLower(rune(s[i+1]))) {
+				result.WriteByte('-')
+			}
+		}
+		result.WriteRune(unicode.ToLower(r))
+	}
+	return result.String()
 }
 
 func snakeToKebab(s string) string {
@@ -3491,6 +4588,9 @@ var reservedRootFlagNames = map[string]struct{}{
 	"dry-run":               {},
 	"no-cache":              {},
 	"no-input":              {},
+	"insecure":              {},
+	"ca-cert":               {},
+	"tls-server-name":       {},
 	"idempotent":            {},
 	"ignore-missing":        {},
 	"yes":                   {},
@@ -3504,7 +4604,11 @@ var reservedRootFlagNames = map[string]struct{}{
 	"max-age":               {},
 	"data-source":           {},
 	"profile":               {},
+	"client-profile":        {},
 	"deliver":               {},
+	"receipt":               {},
+	"receipt-file":          {},
+	"audit-dir":             {},
 	"rate-limit":            {},
 	"throttle-mode":         {},
 	"no-color":              {},
@@ -3512,33 +4616,51 @@ var reservedRootFlagNames = map[string]struct{}{
 }
 
 var reservedRootFlagFieldNames = map[string]struct{}{
-	"asJSON":              {},
-	"compact":             {},
-	"csv":                 {},
-	"plain":               {},
-	"quiet":               {},
-	"dryRun":              {},
-	"noCache":             {},
-	"noInput":             {},
-	"idempotent":          {},
-	"ignoreMissing":       {},
-	"yes":                 {},
-	"agent":               {},
-	"noLearn":             {},
-	"allowPartialFailure": {},
-	"selectFields":        {},
-	"configPath":          {},
-	"homePath":            {},
-	"profileName":         {},
-	"deliverSpec":         {},
-	"timeout":             {},
-	"rateLimit":           {},
-	"maxAge":              {},
-	"dataSource":          {},
-	"freshnessMeta":       {},
-	"throttleMode":        {},
-	"deliverBuf":          {},
-	"deliverSink":         {},
+	"asJSON":                  {},
+	"compact":                 {},
+	"csv":                     {},
+	"plain":                   {},
+	"quiet":                   {},
+	"dryRun":                  {},
+	"noCache":                 {},
+	"noInput":                 {},
+	"insecure":                {},
+	"caCert":                  {},
+	"tlsServerName":           {},
+	"idempotent":              {},
+	"ignoreMissing":           {},
+	"yes":                     {},
+	"agent":                   {},
+	"noLearn":                 {},
+	"allowPartialFailure":     {},
+	"selectFields":            {},
+	"configPath":              {},
+	"homePath":                {},
+	"profileName":             {},
+	"runProfileName":          {},
+	"clientProfileName":       {},
+	"platformGateError":       {},
+	"platformSession":         {},
+	"platformResolver":        {},
+	"platformResolverReady":   {},
+	"platformAnalytics":       {},
+	"platformMetadataWriter":  {},
+	"platformMetadataEmitted": {},
+	"receiptEnabled":          {},
+	"receiptFile":             {},
+	"auditDir":                {},
+	"receiptWriter":           {},
+	"deliverSpec":             {},
+	"timeout":                 {},
+	"timeoutExplicit":         {},
+	"rateLimit":               {},
+	"maxAge":                  {},
+	"dataSource":              {},
+	"agentSource":             {},
+	"freshnessMeta":           {},
+	"throttleMode":            {},
+	"deliverBuf":              {},
+	"deliverSink":             {},
 }
 
 // PathContainsPlaceholder reports whether path contains the literal
@@ -3664,7 +4786,7 @@ func promoteEndpointParamsToBody(e *Endpoint) {
 	keep := make([]Param, 0, len(e.Params))
 	promote := make([]Param, 0, len(e.Params))
 	for _, p := range e.Params {
-		if p.PathParam || p.Positional {
+		if p.PathParam || p.Positional || strings.EqualFold(p.In, "query") || strings.EqualFold(p.In, "header") {
 			keep = append(keep, p)
 			continue
 		}
@@ -3790,6 +4912,7 @@ func singularize(s string) string {
 func (s *APISpec) Validate() error {
 	s.NormalizeAuthEnvVarSpecs()
 	s.NormalizeCookieDomain()
+	s.ResponseEnvelopeKey = strings.TrimSpace(s.ResponseEnvelopeKey)
 	s.InferEndpointTemplateVarsFromBaseURLs()
 	if s.Name == "" {
 		return fmt.Errorf("name is required")
@@ -3829,6 +4952,11 @@ func (s *APISpec) Validate() error {
 	default:
 		return fmt.Errorf("rate_class must be one of: per-second, daily, monthly, unlimited")
 	}
+	if v := strings.TrimSpace(s.DefaultRateLimit); v != "" && !strings.EqualFold(v, "auto") {
+		if f, err := strconv.ParseFloat(v, 64); err != nil || f < 0 {
+			return fmt.Errorf("default_rate_limit must be \"auto\" or a non-negative number")
+		}
+	}
 	if err := validateExtraCommands(s.ExtraCommands); err != nil {
 		return err
 	}
@@ -3853,16 +4981,19 @@ func (s *APISpec) Validate() error {
 	if err := validateBearerRefresh(s); err != nil {
 		return err
 	}
-	if err := validateOAuth2Grant(s.Auth); err != nil {
+	if err := validateOAuth2Grant(s.Auth, s.EndpointTemplateVars); err != nil {
 		return err
 	}
-	if err := validateOAuth2Refresh(s.Auth); err != nil {
+	if err := validateOAuth2Refresh(s.Auth, s.EndpointTemplateVars); err != nil {
 		return err
 	}
 	if err := validateAuthPrefix(s.Auth); err != nil {
 		return err
 	}
 	if err := validateAuthSubtype(s.Auth); err != nil {
+		return err
+	}
+	if err := validateAuthConfig("auth", s.Auth); err != nil {
 		return err
 	}
 	if err := validateSessionHandshake(s.Auth); err != nil {
@@ -3888,6 +5019,9 @@ func (s *APISpec) Validate() error {
 	}
 	if s.ClientPattern == "proxy-envelope" && s.BasePath != "" {
 		return fmt.Errorf("base_path is incompatible with client_pattern=proxy-envelope; the proxy routes via the envelope's Service/Path fields, not a URL-level prefix — fold the prefix into base_url instead")
+	}
+	if s.ClientPattern == "proxy-envelope" && s.HasRawRequest() {
+		return fmt.Errorf("raw request bodies are incompatible with client_pattern=proxy-envelope; the proxy protocol serializes request bodies as JSON and cannot preserve an opaque content stream")
 	}
 	for name, r := range s.Resources {
 		if len(r.Endpoints) == 0 && len(r.SubResources) == 0 {
@@ -3968,6 +5102,11 @@ func (s *APISpec) Validate() error {
 				}
 			}
 		}
+	}
+	// Cursor request parameters are resolved last so a missing method or path
+	// is reported before a pagination error on the same spec.
+	if err := s.ResolveCursorRequestParams(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -4599,9 +5738,9 @@ func validateTierRoutingResource(s *APISpec, resourcePath string, resource Resou
 
 func validateEndpointResponseFormat(e Endpoint) error {
 	switch e.ResponseFormat {
-	case "", ResponseFormatJSON, ResponseFormatCSV, ResponseFormatHTML, ResponseFormatBinary:
+	case "", ResponseFormatJSON, ResponseFormatCSV, ResponseFormatHTML, ResponseFormatXML, ResponseFormatBinary, ResponseFormatText:
 	default:
-		return fmt.Errorf("response_format must be one of: json, csv, html, binary")
+		return fmt.Errorf("response_format must be one of: json, csv, html, xml, binary, text")
 	}
 	if !e.UsesHTMLResponse() {
 		return nil
@@ -4858,7 +5997,35 @@ func validateCacheShare(cache CacheConfig, share ShareConfig, resources map[stri
 		}
 		seen[t] = struct{}{}
 	}
+	if shareRepoIsRelativePath(strings.TrimSpace(share.DefaultRepo)) {
+		return fmt.Errorf("share.default_repo %q is a relative path; the share remote is fixed at generation time, so use a URL or an absolute path", share.DefaultRepo)
+	}
 	return nil
+}
+
+// shareRepoIsRelativePath reports whether git would read repo as a local path
+// that is not absolute. A relative path would resolve against each operator's
+// working directory, so it cannot pin the share remote. URLs ("scheme://"),
+// scp-style "host:path" remotes, and absolute Unix or Windows paths pass.
+func shareRepoIsRelativePath(repo string) bool {
+	if repo == "" || strings.Contains(repo, "://") {
+		return false
+	}
+	if strings.HasPrefix(repo, "/") || strings.HasPrefix(repo, `\\`) {
+		return false
+	}
+	if len(repo) >= 3 && repo[1] == ':' && (repo[2] == '/' || repo[2] == '\\') {
+		c := repo[0] | 0x20
+		if c >= 'a' && c <= 'z' {
+			return false // Windows drive path, e.g. C:\snapshots.git
+		}
+	}
+	if colon := strings.Index(repo, ":"); colon > 0 {
+		if slash := strings.Index(repo, "/"); slash < 0 || colon < slash {
+			return false // scp-style host:path
+		}
+	}
+	return true
 }
 
 // learnSeedKindRe enforces the seed kind naming rules described on
@@ -4869,15 +6036,26 @@ func validateCacheShare(cache CacheConfig, share ShareConfig, resources map[stri
 // time rather than as a silent lookup miss at recall time.
 var learnSeedKindRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
-// validateLearn enforces the LearnConfig shape contract: ticker patterns
-// must compile as Go regexps, seed kinds must be SQLite-safe identifiers,
-// each seed must carry a non-empty Canonical, and canonical values must be
-// unique within a kind. Stopword sanitization (dropping whitespace-only
-// entries) happens here too so the spec's parsed view matches what the
-// generated CLI will actually load at runtime.
+// validateLearn enforces the LearnConfig shape contract: the enabled and
+// disabled switches must not contradict, synonym pairs must be single-hop
+// lowercase folds, ticker patterns must compile as Go regexps and must not
+// empty QueryFamily for seeded playbook examples, seed kinds must be
+// SQLite-safe identifiers, each seed must carry a non-empty Canonical, and
+// canonical values must be unique within a kind. Stopword sanitization
+// (dropping whitespace-only entries) happens here too so the spec's parsed
+// view matches what the generated CLI will actually load at runtime.
 func validateLearn(learn *LearnConfig) error {
 	if learn == nil {
 		return nil
+	}
+	// Both switches set at once is a contradiction, not a precedence
+	// question: silently picking a winner would make the losing field a
+	// lie in the published spec, so the author must resolve it.
+	if learn.Disabled && learn.Enabled {
+		return fmt.Errorf("learn.disabled: true contradicts learn.enabled: true; remove one (disabled is the generation-time opt-out)")
+	}
+	if err := validateLearnSynonyms(learn.Synonyms); err != nil {
+		return err
 	}
 	for i, pattern := range learn.TickerPatterns {
 		if _, err := regexp.Compile(pattern); err != nil {
@@ -4897,7 +6075,43 @@ func validateLearn(learn *LearnConfig) error {
 		}
 		learn.Stopwords = filtered
 	}
-	for kind, seeds := range learn.EntityLookupSeeds {
+	if err := learn.queryFamilyReachabilityError(learnSeededQueryFamilyExamples); err != nil {
+		return err
+	}
+	if err := validateLearnSeeds(learn.EntityLookupSeeds); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateLearnSynonyms enforces the same-referent fold contract on
+// LearnConfig.Synonyms: pairs of non-empty lowercase strings, no
+// self-references, and no chains. Folding must be a single hop applied
+// symmetrically at write and read; a value that is itself a key would make
+// the fold result depend on application order, so chains are rejected
+// outright rather than flattened.
+func validateLearnSynonyms(synonyms map[string]string) error {
+	for variant, canonical := range synonyms {
+		if strings.TrimSpace(variant) == "" || strings.TrimSpace(canonical) == "" {
+			return fmt.Errorf("learn.synonyms: both variant and canonical must be non-empty (got %q -> %q)", variant, canonical)
+		}
+		if variant != strings.ToLower(variant) || canonical != strings.ToLower(canonical) {
+			return fmt.Errorf("learn.synonyms: %q -> %q must be lowercase; query normalization lowercases before folding", variant, canonical)
+		}
+		if variant == canonical {
+			return fmt.Errorf("learn.synonyms: %q maps to itself; a fold must change the phrasing", variant)
+		}
+		if _, isKey := synonyms[canonical]; isKey {
+			return fmt.Errorf("learn.synonyms: %q -> %q forms a chain (%q is also a variant key); map every variant directly to its canonical form", variant, canonical, canonical)
+		}
+	}
+	return nil
+}
+
+// validateLearnSeeds enforces the EntityLookupSeeds contract: SQLite-safe
+// kind names, non-empty canonicals, and canonical uniqueness within a kind.
+func validateLearnSeeds(seedsByKind map[string][]LookupSeed) error {
+	for kind, seeds := range seedsByKind {
 		if !learnSeedKindRe.MatchString(kind) {
 			return fmt.Errorf("learn.entity_lookup_seeds: kind %q must be lowercase letters, digits, and underscore only (no whitespace or punctuation other than _)", kind)
 		}
@@ -5032,16 +6246,30 @@ func (s *APISpec) ApplyLargeMCPSurfaceDefault() LargeMCPSurfaceDefaultResult {
 	return result
 }
 
+// ApplyLearnLoopDefault applies the learn-loop default in place: a spec that
+// neither opts out nor already opts in gets
+// learn.enabled=true, with one info line to w naming the opt-out. Explicit
+// states short-circuit silently: learn.disabled and legacy learn.enabled=false
+// are off switches, and an already-enabled spec keeps its config untouched.
+func (s *APISpec) ApplyLearnLoopDefault(w io.Writer) {
+	if s == nil || s.Learn.Disabled || s.Learn.Enabled || s.Learn.EnabledSet {
+		return
+	}
+	s.Learn.Enabled = true
+	fmt.Fprintf(w, "info: learn: defaulting self-learning loop on (opt out with learn.disabled: true)\n")
+}
+
 // IsCodeOrchestration reports whether this MCP config opts into the
-// code-orchestration thin surface. Templates branch on this to emit only
-// <api>_search + <api>_execute instead of the endpoint-mirror.
+// code-orchestration thin surface. Templates branch on this to emit
+// <api>_search, <api>_get, <api>_read, and <api>_execute instead of the
+// endpoint-mirror.
 func (m MCPConfig) IsCodeOrchestration() bool {
 	return m.Orchestration == "code"
 }
 
 // EndpointMirrorsVisible reports whether per-endpoint MCP tools are registered
 // directly. Code orchestration always suppresses endpoint mirrors because
-// <api>_search + <api>_execute cover the endpoint catalog.
+// <api>_search, <api>_read, and <api>_execute cover the endpoint catalog.
 func (m MCPConfig) EndpointMirrorsVisible() bool {
 	if m.IsCodeOrchestration() {
 		return false
@@ -5144,6 +6372,9 @@ func validateIntents(intents []Intent, resources map[string]Resource) error {
 		for pi, p := range intent.Params {
 			if p.Name == "" {
 				return fmt.Errorf("mcp.intents[%d] (%s): params[%d].name is required", i, intent.Name, pi)
+			}
+			if !MCPPropertyKeyRe.MatchString(p.Name) {
+				return fmt.Errorf("mcp.intents[%d] (%s): param name %q must match %s (1-64 chars): it is emitted as an MCP tool property key, and an illegal key bricks the calling agent session", i, intent.Name, p.Name, MCPPropertyKeyPattern)
 			}
 			if _, ok := allowedIntentParamTypes[p.Type]; !ok {
 				return fmt.Errorf("mcp.intents[%d] (%s): params[%d] (%s): type %q must be one of string, integer, boolean", i, intent.Name, pi, p.Name, p.Type)

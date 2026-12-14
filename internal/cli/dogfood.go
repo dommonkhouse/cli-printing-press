@@ -22,9 +22,13 @@ func newDogfoodCmd() *cobra.Command {
 	var level string
 	var timeout time.Duration
 	var writeAcceptance string
+	var writeSkip string
+	var skipReason string
 	var authEnv string
 	var authTier string
 	var allowDestructive bool
+	var reuseLiveHappyPath string
+	var overwriteCommandMirror bool
 
 	cmd := &cobra.Command{
 		Use:   "dogfood",
@@ -34,17 +38,63 @@ func newDogfoodCmd() *cobra.Command {
   cli-printing-press dogfood --dir ./generated/stripe-pp-cli
 
   # Output as JSON for programmatic use
-  cli-printing-press dogfood --dir ./generated/stripe-pp-cli --json`,
+  cli-printing-press dogfood --dir ./generated/stripe-pp-cli --json
+
+  # Record a credential-less Phase 5 skip
+  cli-printing-press dogfood --dir ./generated/example-pp-cli --write-skip ./proofs/phase5-skip.json --reason auth_required_no_credential --auth-env EXAMPLE_API_KEY`,
+		Annotations: map[string]string{
+			"pp:typed-exit-codes": "0",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			canonicalDir, err := pipeline.ResolveTargetDir(dir)
+			if err != nil {
+				return &ExitError{Code: ExitInputError, Err: err}
+			}
+			dir = canonicalDir
+			if writeSkip != "" && live {
+				return &ExitError{Code: ExitInputError, Err: fmt.Errorf("--write-skip cannot be combined with --live")}
+			}
+			if skipReason != "" && writeSkip == "" {
+				return &ExitError{Code: ExitInputError, Err: fmt.Errorf("--reason requires --write-skip")}
+			}
+			if writeSkip != "" && writeAcceptance != "" {
+				return &ExitError{Code: ExitInputError, Err: fmt.Errorf("--write-skip cannot be combined with --write-acceptance")}
+			}
+			if writeSkip != "" {
+				marker, err := pipeline.WritePhase5SkipMarker(pipeline.Phase5SkipWriteOptions{
+					CLIDir:  dir,
+					Path:    writeSkip,
+					Reason:  skipReason,
+					AuthEnv: authEnv,
+				})
+				if err != nil {
+					return &ExitError{Code: ExitInputError, Err: err}
+				}
+				if asJSON {
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					if err := enc.Encode(marker); err != nil {
+						return err
+					}
+				} else {
+					fmt.Printf("Wrote %s\nReason: %s\n", writeSkip, marker.SkipReason)
+				}
+				return nil
+			}
+			if reuseLiveHappyPath != "" && !live {
+				return &ExitError{Code: ExitInputError, Err: fmt.Errorf("--reuse-live-happy-path requires --live")}
+			}
 			if live {
 				report, err := pipeline.RunLiveDogfood(pipeline.LiveDogfoodOptions{
 					CLIDir:              dir,
 					Level:               level,
 					Timeout:             timeout,
+					ResearchDir:         researchDir,
 					WriteAcceptancePath: writeAcceptance,
 					AuthEnv:             authEnv,
 					AuthTier:            authTier,
 					AllowDestructive:    allowDestructive,
+					ReuseLiveHappyPath:  reuseLiveHappyPath,
 				})
 				if err != nil {
 					return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("running live dogfood: %w", err)}
@@ -58,9 +108,16 @@ func newDogfoodCmd() *cobra.Command {
 				} else {
 					printLiveDogfoodReport(report)
 				}
+				if report.NovelFeatureCoverageSkipped {
+					msg := strings.TrimSpace(report.ResearchLoadError)
+					if msg == "" {
+						msg = "novel-feature coverage was skipped because research.json could not be loaded"
+					}
+					return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("live dogfood: %s", msg)}
+				}
 				// Device CLIs report "unverified-device" (manual --live testing is
 				// their real gate); only a hard FAIL is a non-zero exit.
-				if report.Verdict == "FAIL" {
+				if report.Verdict == pipeline.DogfoodVerdictFail {
 					return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("live dogfood failed: %d/%d tests failed", report.Failed, report.MatrixSize)}
 				}
 				return nil
@@ -73,6 +130,9 @@ func newDogfoodCmd() *cobra.Command {
 			if trafficAnalysisPath != "" {
 				opts = append(opts, pipeline.WithTrafficAnalysis(trafficAnalysisPath))
 			}
+			if overwriteCommandMirror {
+				opts = append(opts, pipeline.WithOverwriteCommandMirror())
+			}
 			report, err := pipeline.RunDogfood(dir, specPath, opts...)
 			if err != nil {
 				return &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("running dogfood: %w", err)}
@@ -81,10 +141,15 @@ func newDogfoodCmd() *cobra.Command {
 			if asJSON {
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
-				return enc.Encode(report)
+				if err := enc.Encode(report); err != nil {
+					return err
+				}
+			} else {
+				printDogfoodReport(report)
 			}
-
-			printDogfoodReport(report)
+			if report.Verdict == pipeline.DogfoodVerdictFail {
+				return failClosedAfterReport("dogfood failed")
+			}
 			return nil
 		},
 	}
@@ -98,9 +163,13 @@ func newDogfoodCmd() *cobra.Command {
 	cmd.Flags().StringVar(&level, "level", "full", "Live dogfood depth: quick or full")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Second, "Timeout for each live dogfood test")
 	cmd.Flags().StringVar(&writeAcceptance, "write-acceptance", "", "Write phase5-acceptance.json to this path on every outcome (status:pass on success, status:fail with a failure_summary block on failure)")
-	cmd.Flags().StringVar(&authEnv, "auth-env", "", "Environment variable that proves an API credential was available for the acceptance marker")
+	cmd.Flags().StringVar(&writeSkip, "write-skip", "", "Write a fingerprinted phase5-skip.json to this path and exit without running dogfood. Requires --reason. Refuses a skip the phase5 gate would reject, and refuses a no-credential skip when the credential env var is set")
+	cmd.Flags().StringVar(&skipReason, "reason", "", "Skip reason for --write-skip (auth_required_no_credential, lan-unreachable-from-generation-host, or another reason the phase5 gate accepts for this CLI)")
+	cmd.Flags().StringVar(&authEnv, "auth-env", "", "Environment variable that proves an API credential was available for the acceptance marker. For oauth2_refresh, a refresh-token-shaped env var is copied into a shared sandbox credential file so rotation persists across subprocesses. With --write-skip, the skip is refused when this variable or a manifest credential variable is set. A public OAuth client ID is setup, not a credential")
 	cmd.Flags().StringVar(&authTier, "auth-tier", "", "Credential tier for live dogfood; falls back to PP_AUTH_TIER and skips commands annotated pp:requires-tier on mismatch")
-	cmd.Flags().BoolVar(&allowDestructive, "allow-destructive", false, "Re-enable testing of endpoints classified as destructive-at-auth. Default skips them to prevent runner-credential rotation.")
+	cmd.Flags().BoolVar(&allowDestructive, "allow-destructive", false, "Re-enable destructive-at-auth endpoints and live mutating Example probes that do not advertise --dry-run. Default skips both.")
+	cmd.Flags().StringVar(&reuseLiveHappyPath, "reuse-live-happy-path", "", "Path to a phase5-acceptance.json whose recorded pp:live-happy-path runs cover this exact source; those commands are not run again (with --live; cannot be combined with --allow-destructive)")
+	cmd.Flags().BoolVar(&overwriteCommandMirror, "overwrite-command-mirror", false, "Overwrite a differing command_mirror_capabilities block in internal/mcp/tools.go from research.json")
 	_ = cmd.MarkFlagRequired("dir")
 	return cmd
 }
@@ -112,7 +181,30 @@ func printLiveDogfoodReport(report *pipeline.LiveDogfoodReport) {
 	fmt.Printf("Level:      %s\n", report.Level)
 	fmt.Printf("Verdict:    %s%s\n", report.Verdict, liveDogfoodVerdictQualifier(report))
 	fmt.Printf("Commands:   %d\n", len(report.Commands))
-	fmt.Printf("Tests:      %d passed, %d failed, %d skipped\n", report.Passed, report.Failed, report.Skipped)
+	fmt.Printf("Tests:      %d passed, %d failed, %d skipped (%d unverified)\n", report.Passed, report.Failed, report.Skipped, report.Unverified)
+	fmt.Printf("Pass rate:  %.0f%% of %d evaluated checks\n", report.PassRate, report.MatrixSize)
+	switch {
+	case report.Verdict == "unverified-device":
+		fmt.Println("Coverage:   UNVERIFIED - device CLI requires manual live testing")
+	case report.NovelFeatureCoverageSkipped:
+		reason := strings.TrimSpace(report.ResearchLoadError)
+		if reason == "" {
+			reason = "research.json could not be loaded"
+		}
+		fmt.Printf("Coverage:   SKIPPED - %s\n", reason)
+	case report.CoverageHollow:
+		fmt.Printf("Coverage:   HOLLOW - %d novel feature(s) never executed: %s\n", len(report.HollowFeatures), pipeline.FormatHollowCoverage(report.HollowFeatures, report.HollowReasons))
+		fmt.Printf("            %s\n", pipeline.HollowCoverageRemedy)
+	case report.NovelFeaturesChecked != nil:
+		fmt.Println("Coverage:   headline novel features executed")
+	default:
+		fmt.Println("Coverage:   SKIPPED - novel-feature coverage was not checked")
+	}
+	for _, run := range report.LiveHappyPathRuns {
+		if run.Reused {
+			fmt.Printf("Reused:     %s live happy path from %s (same source)\n", run.Command, run.RanAt.Format(time.RFC3339))
+		}
+	}
 	fmt.Println()
 	for _, result := range report.Tests {
 		status := strings.ToUpper(string(result.Status))
@@ -228,14 +320,23 @@ func printDogfoodReport(report *pipeline.DogfoodReport) {
 	fmt.Println()
 
 	pipelineStatus := "GOOD"
-	if !report.PipelineCheck.SyncCallsDomain || !report.PipelineCheck.SearchCallsDomain || report.PipelineCheck.DomainTables == 0 {
+	if (report.PipelineCheck.SyncFileEmitted && !report.PipelineCheck.SyncCallsDomain) || !report.PipelineCheck.SearchCallsDomain || report.PipelineCheck.DomainTables == 0 {
 		pipelineStatus = "PARTIAL"
 	}
 	fmt.Printf("Data Pipeline:     %s\n", pipelineStatus)
-	if report.PipelineCheck.SyncCallsDomain {
-		fmt.Println("  Sync: calls domain-specific Upsert methods (GOOD)")
+	if report.PipelineCheck.SyncFileEmitted {
+		switch {
+		case report.PipelineCheck.SyncFileReadError:
+			fmt.Println("  Sync: could not read sync.go")
+		case report.PipelineCheck.SyncCallsDomain:
+			fmt.Println("  Sync: calls domain-specific Upsert methods (GOOD)")
+		case report.PipelineCheck.SyncCallsGeneric:
+			fmt.Println("  Sync: uses generic Upsert only")
+		default:
+			fmt.Println("  Sync: Upsert calls not found")
+		}
 	} else {
-		fmt.Println("  Sync: uses generic Upsert only")
+		fmt.Println("  Sync: SKIP (no sync command)")
 	}
 	if report.PipelineCheck.SearchCallsDomain {
 		fmt.Println("  Search: calls domain-specific Search methods (GOOD)")
@@ -301,10 +402,20 @@ func printDogfoodReport(report *pipeline.DogfoodReport) {
 	}
 	fmt.Println()
 
-	fmt.Printf("Verdict: %s\n", report.Verdict)
+	fmt.Printf("Verdict: %s%s\n", report.Verdict, dogfoodVerdictQualifier(report))
 	for _, issue := range report.Issues {
 		fmt.Printf("  - %s\n", issue)
 	}
+}
+
+func dogfoodVerdictQualifier(report *pipeline.DogfoodReport) string {
+	if report == nil || report.Verdict != "PASS" {
+		return ""
+	}
+	if report.SpecSource == pipeline.DogfoodSpecSourceNone || (report.PathCheck.Skipped && report.SpecPath == "") {
+		return " (path/auth checks skipped — no spec)"
+	}
+	return ""
 }
 
 func describeOAuthScopeRequirement(violation pipeline.OAuthScopeCoverageViolation) string {

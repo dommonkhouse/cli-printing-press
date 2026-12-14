@@ -22,6 +22,8 @@ func TestPathsResolverEmitsAndGeneratedCLIBuilds(t *testing.T) {
 	require.Contains(t, pathsSrc, `const envPrefix = "PATHS_EMISSION"`)
 	require.Contains(t, pathsSrc, `return envPrefix + "_" + suffix`)
 	require.Contains(t, pathsSrc, `envPrefix + "_HOME"`)
+	require.Contains(t, pathsSrc, "func resolvedHomeDir() (string, error)")
+	require.Contains(t, pathsSrc, "if override := homeOverride(); override != \"\" {")
 	for _, suffix := range naming.PathKindEnvSuffixes()[1:] {
 		require.Contains(t, pathsSrc, `return "`+suffix+`"`)
 	}
@@ -29,8 +31,20 @@ func TestPathsResolverEmitsAndGeneratedCLIBuilds(t *testing.T) {
 	rootSrc := readGeneratedFile(t, outputDir, "internal", "cli", "root.go")
 	require.Contains(t, rootSrc, `StringVar(&flags.homePath, "home"`)
 	require.Contains(t, rootSrc, "cliutil.SetHomeOverride(flags.homePath)")
+	require.Contains(t, rootSrc, "var novelCommandHooks []func(root *cobra.Command, flags *rootFlags)")
+	require.Contains(t, rootSrc, "func registerNovelCommand(hook func(root *cobra.Command, flags *rootFlags))")
+	require.Contains(t, rootSrc, "novelCommandHooks = append(novelCommandHooks, hook)")
+	require.Contains(t, rootSrc, "for _, hook := range novelCommandHooks {")
+	require.Contains(t, rootSrc, "hook(rootCmd, flags)")
+	require.Contains(t, rootSrc, "var clientHooks []func(*client.Client) error")
+	require.Contains(t, rootSrc, "func registerClientHook(hook func(*client.Client) error)")
+	require.Contains(t, rootSrc, "clientHooks = append(clientHooks, hook)")
+	require.Contains(t, rootSrc, "func ApplyClientHooks(c *client.Client) error")
+	require.Contains(t, rootSrc, "for _, hook := range clientHooks {")
+	require.Contains(t, rootSrc, "if err := ApplyClientHooks(c); err != nil {")
 
 	requireGeneratedCompiles(t, outputDir)
+	runGoCommand(t, outputDir, "test", "./internal/cliutil", "-run", "TestHomeOverrideWinsForDefaultBaseAndTildeExpansion", "-count=1")
 }
 
 func TestPathEnvPrefixDerivationCoversEdgeNames(t *testing.T) {

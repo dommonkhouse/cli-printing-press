@@ -84,8 +84,8 @@ func TestGenerateFormRequestBodyUsesFormClient(t *testing.T) {
 	assert.NotContains(t, endpointSrc, `var stdinBody bool`)
 	assert.NotContains(t, endpointSrc, `c.Post(path, body)`)
 	// Required-flag check should fire at top-level, not inside `if !stdinBody`.
-	assert.Contains(t, endpointSrc, `return fmt.Errorf("required flag \"%s\" not set", "grant-type")`)
-	assert.Contains(t, endpointSrc, `return fmt.Errorf("required flag \"%s\" not set", "client-id")`)
+	assert.Contains(t, endpointSrc, `dryRunValidationErr(cmd, flags, fmt.Errorf("required flag \"%s\" not set", "grant-type"))`)
+	assert.Contains(t, endpointSrc, `dryRunValidationErr(cmd, flags, fmt.Errorf("required flag \"%s\" not set", "client-id"))`)
 
 	// JSON-string body field validates as JSON before sending. Single-endpoint
 	// resource collapses to the promoted form rather than a per-endpoint file.
@@ -109,7 +109,38 @@ func TestGenerateFormRequestBodyUsesFormClient(t *testing.T) {
 	assert.Contains(t, mcpSrc, `formFields.Set(binding.WireName, mcpFormFieldValue(v))`)
 	assert.Regexp(t, `(?s)func mcpFormFieldValue\(v any\) string \{.*?json\.Marshal\(v\)`, mcpSrc)
 
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "mcp", "replay_form_limit_test.go"), []byte(`package mcp
+
+import (
+	"net/url"
+	"testing"
+)
+
+func TestReplayCarriedFormLimit(t *testing.T) {
+	fields := url.Values{}
+	body := map[string]any{}
+	binding := []mcpParamBinding{{PublicName: "per-page", WireName: "per_page", Location: "body"}}
+	replayCarriedPageLimit(binding, map[string]string{}, body, "per_page", 20, true, fields)
+	if fields.Get("per_page") != "20" {
+		t.Fatalf("form limit = %q", fields.Get("per_page"))
+	}
+	if _, ok := body["per_page"]; ok {
+		t.Fatal("form limit was written as JSON")
+	}
+	fields.Set("per_page", "5")
+	replayCarriedPageLimit(binding, map[string]string{}, body, "per_page", 20, true, fields)
+	if fields.Get("per_page") != "5" {
+		t.Fatalf("explicit form limit = %q", fields.Get("per_page"))
+	}
+	jsonBody := map[string]any{}
+	replayCarriedPageLimit(binding, map[string]string{}, jsonBody, "per_page", 20, false, url.Values{})
+	if jsonBody["per_page"] != 20 {
+		t.Fatalf("non-form body limit = %#v", jsonBody["per_page"])
+	}
+}
+`), 0o644))
 	runGoCommand(t, outputDir, "mod", "tidy")
+	runGoCommand(t, outputDir, "test", "./internal/mcp", "-run", "^TestReplayCarriedFormLimit$", "-count=1")
 	runGoCommand(t, outputDir, "build", "./...")
 }
 
@@ -156,22 +187,26 @@ func TestGenerateReadOnlyFormHTMLTableEndpoint(t *testing.T) {
 		},
 	}
 
+	// Post-flip: opt out so this test exercises the non-learn shape it asserts.
+	apiSpec.Learn.Disabled = true
+
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
 	endpointSrc := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_contracts.go")
-	assert.Contains(t, endpointSrc, `c.PostQueryFormWithParams(cmd.Context(), path, params, fields)`)
+	assert.Contains(t, endpointSrc, `c.PostQueryFormWithParamsAndHeaders(cmd.Context(), path, params, fields, headerOverrides)`)
+	assert.Contains(t, endpointSrc, `"X-Printing-Press-HTML-Response": "true"`)
 	assert.Contains(t, endpointSrc, `"mcp:read-only": "true"`)
 	assert.NotContains(t, endpointSrc, `c.PostFormWithParams(cmd.Context(), path, params, fields)`)
 
 	mcpSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
-	assert.Contains(t, mcpSrc, `data, _, err = c.PostQueryFormWithParams(ctx, path, params, formFields)`)
+	assert.Contains(t, mcpSrc, `data, _, err = c.PostQueryFormWithParamsAndHeaders(ctx, path, params, formFields, headers)`)
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	binaryPath := filepath.Join(outputDir, "formhtml-pp-cli")
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/formhtml-pp-cli")
 
-	cmd := exec.Command(binaryPath, "contracts", "list", "--json")
+	cmd := exec.Command(binaryPath, "contracts", "--json")
 	cmd.Env = append(os.Environ(), "PRINTING_PRESS_VERIFY=1", "FORMHTML_BASE_URL="+httpServer.URL)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))

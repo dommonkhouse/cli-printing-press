@@ -1,21 +1,20 @@
 package pipeline
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/canonicalargs"
 )
 
-func discoverCommands(dir string, binaryPath string) []discoveredCommand {
+func discoverCommands(dir string, binaryPath string, env []string) []discoveredCommand {
 	if binaryPath != "" {
-		if cmds := discoverCommandsFromHelp(binaryPath); len(cmds) > 0 {
+		if cmds := discoverCommandsFromHelp(binaryPath, env); len(cmds) > 0 {
 			return enrichCommandAnnotationsFromSource(dir, cmds)
 		}
 	}
@@ -23,13 +22,8 @@ func discoverCommands(dir string, binaryPath string) []discoveredCommand {
 	return enrichCommandAnnotationsFromSource(dir, discoverCommandsFromSource(dir))
 }
 
-func discoverCommandsFromHelp(binaryPath string) []discoveredCommand {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	helpCmd := exec.CommandContext(ctx, binaryPath, "--help")
-	applyDefaultSubprocessEnv(helpCmd)
-	out, err := helpCmd.CombinedOutput()
+func discoverCommandsFromHelp(binaryPath string, env []string) []discoveredCommand {
+	out, err := runCLIWithOutput(binaryPath, []string{"--help"}, env, 10*time.Second)
 	if err != nil {
 		return nil
 	}
@@ -114,24 +108,49 @@ type discoveredCommand struct {
 	Annotations map[string]string
 }
 
-const happyArgsAnnotation = "pp:happy-args"
+const (
+	happyArgsAnnotation  = "pp:happy-args"
+	happyStdinAnnotation = "pp:happy-stdin"
+)
 
 type happyArgs struct {
 	positionals []string
 	flags       []string
 }
 
+func splitHappyArgs(value string) []string {
+	var tokens []string
+	var token strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\\' && i+1 < len(value) && value[i+1] == ';' {
+			token.WriteByte(';')
+			i++
+			continue
+		}
+		if value[i] == ';' {
+			tokens = append(tokens, token.String())
+			token.Reset()
+			continue
+		}
+		token.WriteByte(value[i])
+	}
+	return append(tokens, token.String())
+}
+
 func parseHappyArgsAnnotation(value string) happyArgs {
 	var parsed happyArgs
-	for rawToken := range strings.SplitSeq(value, ";") {
+	for _, rawToken := range splitHappyArgs(value) {
 		token := strings.TrimSpace(rawToken)
 		if token == "" {
 			continue
 		}
 		if strings.HasPrefix(token, "--") {
 			name, value, ok := strings.Cut(token, "=")
-			if !ok || strings.TrimSpace(name) == "--" {
+			if strings.TrimSpace(name) == "--" {
 				continue
+			}
+			if !ok {
+				value = "true"
 			}
 			parsed.flags = append(parsed.flags, strings.TrimSpace(name), strings.TrimSpace(value))
 			continue
@@ -141,10 +160,18 @@ func parseHappyArgsAnnotation(value string) happyArgs {
 			continue
 		}
 		label = strings.TrimSpace(label)
-		if !strings.HasPrefix(label, "<") || !strings.HasSuffix(label, ">") {
+		if label == "" || strings.HasPrefix(label, "-") {
 			continue
 		}
-		parsed.positionals = append(parsed.positionals, strings.TrimSpace(value))
+		if strings.ContainsAny(label, "<>") &&
+			(!strings.HasPrefix(label, "<") || !strings.HasSuffix(label, ">")) {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		parsed.positionals = append(parsed.positionals, value)
 	}
 	return parsed
 }
@@ -156,11 +183,14 @@ func commandHappyArgs(cmd discoveredCommand) happyArgs {
 	return parseHappyArgsAnnotation(cmd.Annotations[happyArgsAnnotation])
 }
 
-func commandInvocationInputs(binary string, cmd discoveredCommand) ([]string, []string) {
+func commandInvocationInputs(binary string, cmd discoveredCommand, env []string, bareProbe bool) ([]string, []string) {
 	happy := commandHappyArgs(cmd)
 	positionals := mergeHappyPositionals(cmd.Args, happy.positionals)
 
-	flags := inferRequiredFlags(binary, cmd.Name)
+	var flags []string
+	if bareProbe {
+		flags = inferRequiredFlags(binary, cmd.Name, env)
+	}
 	if flags == nil {
 		flags = workflowTestFlags(cmd.Name)
 	}
@@ -213,6 +243,122 @@ func mergeHappyFlags(inferred, annotated []string) []string {
 	return merged
 }
 
+func appendRuntimeFlagArgs(args, flags []string) []string {
+	out := slices.Clone(args)
+	for i := 0; i+1 < len(flags); i += 2 {
+		flag, value := flags[i], flags[i+1]
+		if isNegativeNumericArg(value) || isBooleanFlagValue(value) {
+			out = append(out, flag+"="+value)
+			continue
+		}
+		out = append(out, flag, value)
+	}
+	return out
+}
+
+func isBooleanFlagValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNegativeNumericArg(value string) bool {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "-") || strings.HasPrefix(value, "--") {
+		return false
+	}
+	_, err := strconv.ParseFloat(value, 64)
+	return err == nil
+}
+
+var outputModeNames = map[string]struct{}{
+	"agent": {}, "csv": {}, "json": {}, "output": {}, "plain": {}, "quiet": {},
+}
+
+func explicitOutputModes(args []string) []string {
+	var modes []string
+	for i := range len(args) {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "--") {
+			continue
+		}
+		nameValue := strings.TrimPrefix(arg, "--")
+		name, value, hasValue := strings.Cut(nameValue, "=")
+		name = strings.ToLower(name)
+		if _, ok := outputModeNames[name]; ok {
+			if hasValue && (strings.EqualFold(strings.TrimSpace(value), "false") || strings.TrimSpace(value) == "0") {
+				continue
+			}
+			modes = append(modes, name)
+			continue
+		}
+	}
+	return modes
+}
+
+func hasExplicitOutputMode(args []string) bool {
+	return len(explicitOutputModes(args)) > 0
+}
+
+func hasExplicitNonJSONOutputMode(args []string) bool {
+	for _, mode := range explicitOutputModes(args) {
+		if !isJSONCompatibleOutputMode(mode) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeNonJSONOutputModes(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return append(out, args[i:]...)
+		}
+		if !strings.HasPrefix(arg, "--") {
+			out = append(out, arg)
+			continue
+		}
+		nameValue := strings.TrimPrefix(arg, "--")
+		name, value, hasValue := strings.Cut(nameValue, "=")
+		name = strings.ToLower(name)
+		if _, ok := outputModeNames[name]; !ok || isJSONCompatibleOutputMode(name) ||
+			(hasValue && (strings.EqualFold(strings.TrimSpace(value), "false") || strings.TrimSpace(value) == "0")) {
+			out = append(out, arg)
+			continue
+		}
+		if !hasValue && i+1 < len(args) && (name == "output" || isBooleanValue(args[i+1])) && args[i+1] != "--" {
+			i++
+		}
+	}
+	return out
+}
+
+func isBooleanValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "false", "1", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONCompatibleOutputMode(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "agent", "json":
+		return true
+	default:
+		return false
+	}
+}
+
 // inferPositionalArgs runs `<binary> <cmd> --help`, parses the Usage line for
 // positional arg placeholders like <region> or [price], and maps them to
 // synthetic values. On any failure, it falls back to no extra args.
@@ -222,13 +368,8 @@ func mergeHappyFlags(inferred, annotated []string) []string {
 // that name, the default wins over canonicalargs and the per-name switch.
 // This lets specs supply realistic, domain-correct values (e.g., a real
 // recipe slug) without modifying the generator.
-func inferPositionalArgs(binary string, cmd *discoveredCommand, paramDefaults map[string]string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	helpCmd := exec.CommandContext(ctx, binary, cmd.Name, "--help")
-	applyDefaultSubprocessEnv(helpCmd)
-	out, err := helpCmd.CombinedOutput()
+func inferPositionalArgs(binary string, cmd *discoveredCommand, paramDefaults map[string]string, env []string) {
+	out, err := runCLIWithOutput(binary, []string{cmd.Name, "--help"}, env, 10*time.Second)
 	if err != nil {
 		return // fall back to no extra args
 	}
@@ -297,20 +438,43 @@ var positionalPlaceholderRe = regexp.MustCompile(`[<\[]([a-zA-Z][\w-]*(?:\|[a-zA
 //
 // Returns lowercase placeholder names in source order.
 func extractPositionalPlaceholders(usageSuffix string) []string {
+	specs := extractPositionalPlaceholderSpecs(usageSuffix)
+	if len(specs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		names = append(names, spec.name)
+	}
+	return names
+}
+
+// positionalPlaceholder is one Usage positional. Cobra convention writes
+// required positionals as `<name>` and optional ones as `[name]`.
+type positionalPlaceholder struct {
+	name     string
+	optional bool
+}
+
+func extractPositionalPlaceholderSpecs(usageSuffix string) []positionalPlaceholder {
 	scrubbed := flagDescriptorRe.ReplaceAllString(usageSuffix, "")
-	matches := positionalPlaceholderRe.FindAllStringSubmatch(scrubbed, -1)
+	matches := positionalPlaceholderRe.FindAllStringSubmatchIndex(scrubbed, -1)
 	if len(matches) == 0 {
 		return nil
 	}
-	var names []string
+	var specs []positionalPlaceholder
 	for _, match := range matches {
-		name := chooseUsagePlaceholderName(match[1])
+		name := chooseUsagePlaceholderName(scrubbed[match[2]:match[3]])
 		if name == "flags" || name == "command" {
 			continue
 		}
-		names = append(names, name)
+		start, end := match[0], match[1]
+		// `[<name>]` wraps a required-looking placeholder in optional brackets.
+		wrapped := start > 0 && scrubbed[start-1] == '[' && end < len(scrubbed) && scrubbed[end] == ']'
+		optional := scrubbed[start] == '[' || wrapped
+		specs = append(specs, positionalPlaceholder{name: name, optional: optional})
 	}
-	return names
+	return specs
 }
 
 func chooseUsagePlaceholderName(raw string) string {
@@ -411,8 +575,8 @@ var sideEffectGoImports = []string{
 // descriptive help text; the source-tree scan catches commands whose
 // source obviously shells out. False positives are rare and acceptable —
 // the cost is "skipped in mock-mode Execute test", not a failure.
-func isSideEffectCommand(binary string, cmd *discoveredCommand, sourceDir string) bool {
-	if helpScanIndicatesSideEffect(binary, cmd) {
+func isSideEffectCommand(binary string, cmd *discoveredCommand, sourceDir string, env []string) bool {
+	if helpScanIndicatesSideEffect(binary, cmd, env) {
 		return true
 	}
 	if sourceScanIndicatesSideEffect(cmd, sourceDir) {
@@ -421,13 +585,8 @@ func isSideEffectCommand(binary string, cmd *discoveredCommand, sourceDir string
 	return false
 }
 
-func helpScanIndicatesSideEffect(binary string, cmd *discoveredCommand) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	helpCmd := exec.CommandContext(ctx, binary, cmd.Name, "--help")
-	applyDefaultSubprocessEnv(helpCmd)
-	out, err := helpCmd.CombinedOutput()
+func helpScanIndicatesSideEffect(binary string, cmd *discoveredCommand, env []string) bool {
+	out, err := runCLIWithOutput(binary, []string{cmd.Name, "--help"}, env, 5*time.Second)
 	if err != nil {
 		return false
 	}
@@ -514,6 +673,11 @@ func classifyCommandKind(cmd *discoveredCommand, spec *openAPISpec) {
 		return
 	}
 
+	if commandMutates(cmd.Annotations, []string{cmd.Name}) {
+		cmd.Kind = "write"
+		return
+	}
+
 	if spec != nil && len(spec.Paths) > 0 {
 		cmd.Kind = "read"
 		return
@@ -545,13 +709,10 @@ var flagNameRe = regexp.MustCompile(`"([^"]+)"`)
 // "required flag(s) ... not set" error if present, and returns synthetic --flag value
 // pairs the verifier can use to exercise the command. Returns nil when the command
 // has no required flags (or when probing fails — the caller falls back gracefully).
-func inferRequiredFlags(binary, cmdName string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	probe := exec.CommandContext(ctx, binary, cmdName)
-	applyDefaultSubprocessEnv(probe)
-	out, _ := probe.CombinedOutput() // error expected when flags are missing
+// env is the same subprocess environment as the rest of the verify run. A nil env
+// is only the scoped snapshot, which has no mock base URL.
+func inferRequiredFlags(binary, cmdName string, env []string) []string {
+	out, _ := runCLIWithOutput(binary, []string{cmdName}, env, 5*time.Second) // error expected when flags are missing
 
 	m := requiredFlagsRe.FindSubmatch(out)
 	if m == nil {

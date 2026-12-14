@@ -42,8 +42,12 @@ func TestGeneratedPrintJSONFilteredAgentWrapsTypedOutputs(t *testing.T) {
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
+
+	"agent-envelope-pp-cli/internal/store"
 )
 
 func decodeAgentEnvelope(t *testing.T, raw []byte) map[string]json.RawMessage {
@@ -136,13 +140,31 @@ func TestPrintJSONFilteredJSONModeStaysBareObject(t *testing.T) {
 }
 
 func TestGeneratedAnalyticsCommandAgentUsesEnvelope(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	dbPath := filepath.Join(t.TempDir(), "data.db")
+	db, err := store.OpenWithContext(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+	if err := db.Upsert("items", "one", json.RawMessage("{\"id\":\"one\"}")); err != nil {
+		t.Fatalf("seed item: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
 
 	root := RootCmd()
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"analytics", "--type", "items", "--agent"})
+	root.SetArgs([]string{"analytics", "--type", "items", "--agent", "--db", dbPath})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("analytics --agent failed: %v\nstderr=%s", err, stderr.String())
 	}
@@ -244,7 +266,7 @@ func TestGeneratedNoStoreEndpointAgentWrapsFallthroughOutput(t *testing.T) {
 		case "/items":
 			_, _ = w.Write([]byte(`[{"id":"one","name":"Alpha"}]`))
 		case "/widgets":
-			_, _ = w.Write([]byte(`{"meta":{"total":1,"page":1},"results":[{"id":"nested","name":"Nested shape"}]}`))
+			_, _ = w.Write([]byte(`{"meta":{"total":1,"page":1},"results":[{"id":"nested","name":"Nested shape"}],"kind":"widgets"}`))
 		case "/gadgets":
 			_, _ = w.Write([]byte(`{"results":[{"id":"flat","name":"Single-key wrapper"}]}`))
 		default:
@@ -267,6 +289,8 @@ func TestGeneratedNoStoreEndpointAgentWrapsFallthroughOutput(t *testing.T) {
 			"list": {Method: "GET", Path: "/gadgets", Description: "List gadgets"},
 		},
 	}
+	// Post-flip: opt out so this test exercises the non-learn shape it asserts.
+	apiSpec.Learn.Disabled = true
 	outputDir := filepath.Join(t.TempDir(), "agent-endpoint-pp-cli")
 	gen := New(apiSpec, outputDir)
 	gen.VisionSet = VisionTemplateSet{Store: false, Export: true}
@@ -289,7 +313,7 @@ func TestNoStoreEndpointAgentWrapsBareArray(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"items", "list", "--agent"})
+	root.SetArgs([]string{"items", "--agent"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("items list --agent failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -330,7 +354,7 @@ func TestNoStoreEndpointJSONRemainsBareArray(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"items", "list", "--json"})
+	root.SetArgs([]string{"items", "--json"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("items list --json failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -352,7 +376,7 @@ func TestNoStoreEndpointAgentWrapsNaturalMetaResultsObject(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"widgets", "list", "--agent"})
+	root.SetArgs([]string{"widgets", "--agent"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("widgets list --agent failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -391,7 +415,7 @@ func TestNoStoreEndpointAgentFlattensSingleKeyCollectionWrapper(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"gadgets", "list", "--agent"})
+	root.SetArgs([]string{"gadgets", "--agent"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("gadgets list --agent failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}

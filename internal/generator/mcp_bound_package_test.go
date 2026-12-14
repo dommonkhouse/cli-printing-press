@@ -48,6 +48,12 @@ func TestGenerateMCPSharedBoundPackageAndConsumers(t *testing.T) {
 	assert.Contains(t, boundCode, "package bound")
 	assert.Contains(t, boundCode, "MaxBytes = 60000")
 	assert.Contains(t, boundCode, "MaxItems = 50")
+	assert.Contains(t, boundCode, "SQLQueryTimeout = 5 * time.Second")
+	assert.Contains(t, boundCode, "SQLMaxRows = 10000")
+	assert.Contains(t, boundCode, "func WithSQLQueryDeadline(")
+	assert.Contains(t, boundCode, "type SQLScanState struct")
+	assert.Contains(t, boundCode, "func NewSQLScanState(")
+	assert.Contains(t, boundCode, "func (s *SQLScanState) Add(")
 	assert.Contains(t, boundCode, "func EndpointResponse(")
 	assert.Contains(t, boundCode, "func JSON(")
 	assert.Contains(t, boundCode, "func Text(")
@@ -59,7 +65,11 @@ func TestGenerateMCPSharedBoundPackageAndConsumers(t *testing.T) {
 	require.NoError(t, err)
 	toolsCode := stripGoComments(string(toolsSrc))
 	assert.Contains(t, toolsCode, `/internal/mcp/bound"`)
-	assert.Contains(t, toolsCode, "bound.EndpointResponse(method, data)")
+	assert.Contains(t, toolsCode, "bound.EndpointPageResponse(method, data, bound.PageOptions{ReadOnly: readOnly})")
+	assert.Contains(t, toolsCode, "func mcpToolError(message string)")
+	assert.Contains(t, toolsCode, "bound.Text(message)")
+	assert.Contains(t, toolsCode, "return mcpToolError(msg), nil")
+	assert.NotContains(t, toolsCode, "return mcplib.NewToolResultError(msg), nil")
 	assert.Contains(t, toolsCode, "bound.JSON(v)")
 	assert.NotContains(t, toolsCode, "func mcpBoundedListEnvelope(")
 	assert.NotContains(t, toolsCode, "func mcpOversizedPreviewEnvelope(")
@@ -68,10 +78,12 @@ func TestGenerateMCPSharedBoundPackageAndConsumers(t *testing.T) {
 	require.NoError(t, err)
 	shelloutCode := stripGoComments(string(shelloutSrc))
 	assert.Contains(t, shelloutCode, `/internal/mcp/bound"`)
-	assert.Contains(t, shelloutCode, "bound.Text(out)")
+	assert.Contains(t, shelloutCode, "bound.Text(result.Stdout)")
+	assert.Contains(t, shelloutCode, "bound.Text(strings.Join(result.StderrHints")
 	assert.NotContains(t, shelloutCode, "NewToolResultText(out)")
 
 	requireGeneratedCompiles(t, outputDir)
+	runGoCommand(t, outputDir, "test", "./internal/mcp")
 	runGoCommand(t, outputDir, "test", "./internal/mcp/bound")
 	runGoCommand(t, outputDir, "test", "./internal/mcp/cobratree")
 }
@@ -153,10 +165,9 @@ func TestGenerateMCPToolsUseOpaqueCursorForResumableListEndpoints(t *testing.T) 
 						{Name: "after", Type: "string"},
 					},
 					Pagination: &spec.Pagination{
-						Type:           "cursor",
-						LimitParam:     "limit",
-						CursorParam:    "after",
-						NextCursorPath: "next_cursor",
+						Type:        "cursor",
+						LimitParam:  "limit",
+						CursorParam: "after",
 					},
 					Response: spec.ResponseDef{Type: "array", Item: "Group"},
 				},
@@ -184,10 +195,25 @@ func TestGenerateMCPToolsUseOpaqueCursorForResumableListEndpoints(t *testing.T) 
 		"resumable MCP list tools should expose a canonical opaque cursor input")
 	assert.NotContains(t, toolsCode, `mcplib.WithString("after"`,
 		"resumable MCP list tools should not expose the raw upstream cursor parameter")
-	assert.Contains(t, toolsCode, `mcpPageConfig{CursorParam: "after", NextCursorPath: "next_cursor"}`,
-		"generated handler should receive the upstream cursor metadata needed to continue safely")
+	assert.Contains(t, toolsCode, `mcpPageConfig{CursorParam: "after", NextCursorPath: "after"}`,
+		"generated handler should fall back to the cursor parameter as the response lookup path")
 	assert.Contains(t, toolsCode, `bound.EndpointPageResponse(method, data, bound.PageOptions{`,
 		"typed MCP responses should route resumable endpoints through the cursor-aware bound path")
 
 	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestMCPPageConfigDoesNotTreatNumericCursorAsResponsePath(t *testing.T) {
+	for _, paginationType := range []string{"offset", "page"} {
+		t.Run(paginationType, func(t *testing.T) {
+			endpoint := spec.Endpoint{
+				Method: "GET",
+				Pagination: &spec.Pagination{
+					Type:        paginationType,
+					CursorParam: paginationType,
+				},
+			}
+			assert.Equal(t, `mcpPageConfig{CursorParam: "`+paginationType+`", NextCursorPath: "", PaginationType: "`+paginationType+`", LimitParam: ""}`, mcpPageConfig(endpoint))
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,109 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBearerAccessTokenFormatUsesPerCallEnvCredential(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		envVars       []string
+		envVarSpecs   []spec.AuthEnvVar
+		configFields  string
+		wantAuthValue string
+	}{
+		{
+			name: "single request credential",
+			envVarSpecs: []spec.AuthEnvVar{
+				{Name: "BEARER_ALIAS_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+			},
+			configFields:  `BearerAliasToken: "single-token"`,
+			wantAuthValue: "Bearer single-token",
+		},
+		{
+			name: "request credential aliases",
+			envVarSpecs: spec.NewORCaseEnvVarSpecs([]string{
+				"BEARER_ALIAS_PRIMARY",
+				"BEARER_ALIAS_SECONDARY",
+			}),
+			configFields:  `BearerAliasSecondary: "secondary-token"`,
+			wantAuthValue: "Bearer secondary-token",
+		},
+		{
+			name:          "legacy request credential",
+			envVars:       []string{"BEARER_ALIAS_LEGACY"},
+			configFields:  `BearerAliasLegacy: "legacy-token"`,
+			wantAuthValue: "Bearer legacy-token",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			apiSpec := minimalSpec("bearer-access-token-alias")
+			apiSpec.Auth = spec.AuthConfig{
+				Type:        "bearer_token",
+				Header:      "Authorization",
+				Format:      "Bearer {access_token}",
+				EnvVars:     tt.envVars,
+				EnvVarSpecs: tt.envVarSpecs,
+			}
+
+			outputDir := filepath.Join(t.TempDir(), "bearer-access-token-alias-pp-cli")
+			require.NoError(t, New(apiSpec, outputDir).Generate())
+
+			runtimeTest := fmt.Sprintf(`package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestBearerAccessTokenAlias(t *testing.T) {
+	cfg := &Config{%s}
+	got := cfg.AuthHeader()
+	want := %q
+	if got != want {
+		t.Fatalf("AuthHeader() = %%q, want %%q", got, want)
+	}
+	if strings.Contains(got, "{access_token}") {
+		t.Fatalf("AuthHeader() left access_token placeholder unresolved: %%q", got)
+	}
+}
+`, tt.configFields, tt.wantAuthValue)
+			require.NoError(t, os.WriteFile(
+				filepath.Join(outputDir, "internal", "config", "bearer_access_token_alias_test.go"),
+				[]byte(runtimeTest), 0o644))
+			runGoCommand(t, outputDir, "test", "./internal/config", "-run", "^TestBearerAccessTokenAlias$")
+		})
+	}
+}
+
+func TestAuthHeaderAccessTokenEnvCollisionEmitsOneFallback(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("access-token-auth-source")
+	apiSpec.Auth = spec.AuthConfig{
+		Type:   "bearer_token",
+		Header: "Authorization",
+		Format: "Bearer {access_token}",
+		EnvVarSpecs: []spec.AuthEnvVar{
+			{Name: "CANVAS_API_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+			{Name: "CANVAS_ACCESS_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: false, Sensitive: true},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), "access-token-auth-source-pp-cli")
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	configSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
+	require.NoError(t, err)
+	body := authHeaderBody(t, string(configSrc))
+	assert.Equal(t, 1, strings.Count(body, `if c.AccessToken != ""`),
+		"an AccessToken env-var collision must not emit an unreachable duplicate guard")
+	runGoCommand(t, outputDir, "test", "./internal/config")
+}
 
 // TestAuthHeader_ClientCredentialsDoesNotUseSetupEnvVars pins that under
 // OAuth2 client_credentials the setup inputs are never emitted as bearer
@@ -128,6 +232,8 @@ func TestConfigSaveTokensDoesNotPersistEnvSourcedCredentials(t *testing.T) {
 		AuthorizationURL: "https://example.com/oauth/authorize",
 		TokenURL:         "https://example.com/oauth/token",
 		EnvVarSpecs: []spec.AuthEnvVar{
+			{Name: "OAUTHSAVE_CLIENT_ID", Kind: spec.AuthEnvVarKindAuthFlowInput, Required: false, Sensitive: false},
+			{Name: "OAUTHSAVE_CLIENT_SECRET", Kind: spec.AuthEnvVarKindAuthFlowInput, Required: false, Sensitive: true},
 			{Name: "GOOGLE_ADS_ACCESS_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: false, Sensitive: true},
 		},
 	}
@@ -146,12 +252,12 @@ import (
 )
 
 func TestEnvSourcedCredentialsStayOutOfConfigSave(t *testing.T) {
+	t.Setenv("OAUTHSAVE_CLIENT_ID", "env-client-id")
+	t.Setenv("OAUTHSAVE_CLIENT_SECRET", "env-client-secret")
 	t.Setenv("GOOGLE_ADS_ACCESS_TOKEN", "env-access-token")
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")
-	dataDir := filepath.Join(t.TempDir(), "data")
-	t.Setenv("OAUTH_ENV_SAVE_DATA_DIR", dataDir)
-	credentialsPath := filepath.Join(dataDir, "credentials.toml")
+	credentialsPath := filepath.Join(filepath.Dir(configPath), "data", "credentials.toml")
 	initial := strings.Join([]string{
 		"client_id = \"disk-client-id\"",
 		"client_secret = \"disk-client-secret\"",
@@ -167,6 +273,12 @@ func TestEnvSourcedCredentialsStayOutOfConfigSave(t *testing.T) {
 	cfg, err := Load(configPath)
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ClientID != "env-client-id" {
+		t.Fatalf("ClientID after Load() = %q, want env-client-id", cfg.ClientID)
+	}
+	if cfg.ClientSecret != "env-client-secret" {
+		t.Fatalf("ClientSecret after Load() = %q, want env-client-secret", cfg.ClientSecret)
 	}
 	if cfg.GoogleAdsAccessToken != "env-access-token" {
 		t.Fatalf("GoogleAdsAccessToken after Load() = %q, want env-access-token", cfg.GoogleAdsAccessToken)
@@ -204,7 +316,12 @@ func TestEnvSourcedCredentialsStayOutOfConfigSave(t *testing.T) {
 			t.Fatalf("credentials.toml leaked env value %q after SaveTokens:\n%s", leaked, afterTokensText)
 		}
 	}
-	for _, want := range []string{"refreshed-access-token", "refreshed-refresh-token"} {
+	for _, want := range []string{
+		"refreshed-access-token",
+		"refreshed-refresh-token",
+		"token_expiry",
+		"2030-01-02T03:04:05Z",
+	} {
 		if !strings.Contains(afterTokensText, want) {
 			t.Fatalf("credentials.toml missing %q after SaveTokens:\n%s", want, afterTokensText)
 		}
@@ -214,11 +331,32 @@ func TestEnvSourcedCredentialsStayOutOfConfigSave(t *testing.T) {
 			t.Fatalf("credentials.toml kept stale value %q after SaveTokens:\n%s", stale, afterTokensText)
 		}
 	}
+
+	reloaded, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() after SaveTokens error = %v", err)
+	}
+	if !reloaded.TokenExpiry.Equal(expiry) {
+		t.Fatalf("reloaded TokenExpiry = %s, want %s", reloaded.TokenExpiry.Format(time.RFC3339), expiry.Format(time.RFC3339))
+	}
+
+	if err := cfg.SaveTokens(cfg.ClientID, cfg.ClientSecret, "zero-expiry-access-token", "zero-expiry-refresh-token", time.Time{}); err != nil {
+		t.Fatalf("SaveTokens() zero expiry error = %v", err)
+	}
+	zeroExpiryData, err := os.ReadFile(credentialsPath)
+	if err != nil {
+		t.Fatalf("ReadFile(credentials.toml) after zero expiry SaveTokens error = %v", err)
+	}
+	if strings.Contains(string(zeroExpiryData), "token_expiry") {
+		t.Fatalf("credentials.toml wrote token_expiry for zero expiry:\n%s", string(zeroExpiryData))
+	}
 }
 
 func TestConfigSaveRoundTripWithoutEnvIsStable(t *testing.T) {
 	t.Setenv("CLIENT_ID", "")
 	t.Setenv("CLIENT_SECRET", "")
+	t.Setenv("OAUTHSAVE_CLIENT_ID", "")
+	t.Setenv("OAUTHSAVE_CLIENT_SECRET", "")
 	t.Setenv("GOOGLE_ADS_ACCESS_TOKEN", "")
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")
@@ -356,12 +494,12 @@ func TestRefreshedAccessTokenWinsOverStalePerCallToken(t *testing.T) {
 	if text := string(after); strings.Contains(text, "new-refresh-token") || strings.Contains(text, "new-access-token") {
 		t.Fatalf("config file should not retain rotated OAuth secrets after credentials split:\n%s", text)
 	}
-	creds, ok, err := cliutil.LoadCredentials()
+	creds, ok, err := cliutil.LoadCredentialsForConfig(configPath)
 	if err != nil {
-		t.Fatalf("LoadCredentials() error = %v", err)
+		t.Fatalf("LoadCredentialsForConfig() error = %v", err)
 	}
 	if !ok {
-		t.Fatal("LoadCredentials() ok = false, want true")
+		t.Fatal("LoadCredentialsForConfig() ok = false, want true")
 	}
 	if creds.RefreshToken != "new-refresh-token" {
 		t.Fatalf("credentials refresh token = %q, want new-refresh-token", creds.RefreshToken)
@@ -409,9 +547,7 @@ func TestSaveBearerTokenPersistsOverBuiltinEnvOverride(t *testing.T) {
 	t.Setenv("REFRESH_ACCESS_TOKEN", "env-access-token")
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")
-	dataDir := filepath.Join(t.TempDir(), "data")
-	t.Setenv("BEARER_REFRESH_COLLISION_DATA_DIR", dataDir)
-	credentialsPath := filepath.Join(dataDir, "credentials.toml")
+	credentialsPath := filepath.Join(filepath.Dir(configPath), "data", "credentials.toml")
 	if err := os.WriteFile(configPath, []byte("access_token = \"disk-access-token\"\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
@@ -663,9 +799,7 @@ func TestClearTokensClearsBuiltinEnvOverridesOnDisk(t *testing.T) {
 	t.Setenv("CLEAR_CLIENT_ID", "env-client-id")
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")
-	dataDir := filepath.Join(t.TempDir(), "data")
-	t.Setenv("CLEAR_BUILTIN_COLLISION_DATA_DIR", dataDir)
-	credentialsPath := filepath.Join(dataDir, "credentials.toml")
+	credentialsPath := filepath.Join(filepath.Dir(configPath), "data", "credentials.toml")
 	initial := strings.Join([]string{
 		"client_id = \"disk-client-id\"",
 		"client_secret = \"disk-client-secret\"",
@@ -734,6 +868,28 @@ func TestConfigSaveTokensPersistsClientIDBuiltinEnvCollisionWrite(t *testing.T) 
 	outputDir := filepath.Join(t.TempDir(), "oauth-client-id-collision-pp-cli")
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
+	configSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
+	require.NoError(t, err)
+	configText := string(configSrc)
+	require.Contains(t, configText, "func (c *Config) MarkCredentialsExplicit(clientID, clientSecret bool)")
+	saveTokensIdx := strings.Index(configText, "func (c *Config) SaveTokens(")
+	require.NotEqual(t, -1, saveTokensIdx)
+	saveTokensBody := configText[saveTokensIdx:]
+	if next := strings.Index(saveTokensBody[1:], "\nfunc "); next != -1 {
+		saveTokensBody = saveTokensBody[:next+1]
+	}
+	require.NotContains(t, saveTokensBody, `delete(c.envOverrides, "ClientID")`)
+	require.NotContains(t, saveTokensBody, `delete(c.envOverrides, "ClientSecret")`)
+
+	authSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "auth.go"))
+	require.NoError(t, err)
+	authText := string(authSrc)
+	require.Contains(t, authText, "clientIDFromFlag := clientID != \"\"")
+	require.Contains(t, authText, "clientSecretFromFlag := clientSecret != \"\"")
+	require.Less(t, strings.Index(authText, "clientIDFromFlag := clientID != \"\""), strings.Index(authText, `os.Getenv("OAUTH_CLIENT_ID_COLLISION_CLIENT_ID")`))
+	require.Contains(t, authText, "cfg.MarkCredentialsExplicit(clientIDFromFlag, clientSecretFromFlag)")
+	requireGeneratedCompiles(t, outputDir)
+
 	const runtimeTest = `package config
 
 import (
@@ -744,13 +900,11 @@ import (
 	"time"
 )
 
-func TestSaveTokensPersistsClientIDOverBuiltinEnvOverride(t *testing.T) {
+func loadCollisionConfig(t *testing.T) *Config {
+	t.Helper()
 	t.Setenv("SAVE_CLIENT_ID", "env-client-id")
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")
-	dataDir := filepath.Join(t.TempDir(), "data")
-	t.Setenv("OAUTH_CLIENT_ID_COLLISION_DATA_DIR", dataDir)
-	credentialsPath := filepath.Join(dataDir, "credentials.toml")
 	initial := strings.Join([]string{
 		"client_id = \"disk-client-id\"",
 		"client_secret = \"disk-client-secret\"",
@@ -769,16 +923,46 @@ func TestSaveTokensPersistsClientIDOverBuiltinEnvOverride(t *testing.T) {
 	if cfg.ClientID != "env-client-id" {
 		t.Fatalf("ClientID after Load() = %q, want env-client-id", cfg.ClientID)
 	}
+	return cfg
+}
 
+func credentialsText(t *testing.T, configPath string) string {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(configPath), "data", "credentials.toml")
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(credentials.toml) error = %v", err)
+	}
+	return string(after)
+}
+
+func TestSaveTokensKeepsEnvClientIDOutOfCredentials(t *testing.T) {
+	cfg := loadCollisionConfig(t)
 	expiry := time.Date(2033, 4, 5, 6, 7, 8, 0, time.UTC)
 	if err := cfg.SaveTokens("new-client-id", cfg.ClientSecret, "new-access-token", "new-refresh-token", expiry); err != nil {
 		t.Fatalf("SaveTokens() error = %v", err)
 	}
-	after, err := os.ReadFile(credentialsPath)
-	if err != nil {
-		t.Fatalf("ReadFile(credentials.toml) error = %v", err)
+	text := credentialsText(t, cfg.Path)
+	for _, want := range []string{"disk-client-id", "disk-client-secret", "new-access-token", "new-refresh-token"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("credentials.toml missing %q:\n%s", want, text)
+		}
 	}
-	text := string(after)
+	for _, leaked := range []string{"new-client-id", "env-client-id", "disk-access-token", "disk-refresh-token"} {
+		if strings.Contains(text, leaked) {
+			t.Fatalf("credentials.toml leaked or kept stale credential %q:\n%s", leaked, text)
+		}
+	}
+}
+
+func TestSaveTokensPersistsClientIDOverBuiltinEnvOverride(t *testing.T) {
+	cfg := loadCollisionConfig(t)
+	cfg.MarkCredentialsExplicit(true, false)
+	expiry := time.Date(2033, 4, 5, 6, 7, 8, 0, time.UTC)
+	if err := cfg.SaveTokens("new-client-id", cfg.ClientSecret, "new-access-token", "new-refresh-token", expiry); err != nil {
+		t.Fatalf("SaveTokens() error = %v", err)
+	}
+	text := credentialsText(t, cfg.Path)
 	for _, want := range []string{"new-client-id", "disk-client-secret", "new-access-token", "new-refresh-token"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("credentials.toml missing %q:\n%s", want, text)
@@ -790,7 +974,7 @@ func TestSaveTokensPersistsClientIDOverBuiltinEnvOverride(t *testing.T) {
 		}
 	}
 
-	configAfter, err := os.ReadFile(configPath)
+	configAfter, err := os.ReadFile(cfg.Path)
 	if err != nil {
 		t.Fatalf("ReadFile(config.toml) error = %v", err)
 	}
@@ -802,7 +986,7 @@ func TestSaveTokensPersistsClientIDOverBuiltinEnvOverride(t *testing.T) {
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "config", "save_tokens_client_id_collision_test.go"), []byte(runtimeTest), 0o644))
-	runGoCommand(t, outputDir, "test", "./internal/config", "-run", "TestSaveTokensPersistsClientIDOverBuiltinEnvOverride")
+	runGoCommand(t, outputDir, "test", "./internal/config", "-run", "TestSaveTokensKeepsEnvClientIDOutOfCredentials|TestSaveTokensPersistsClientIDOverBuiltinEnvOverride")
 }
 
 func TestClientCredentialsEnvVarsSkipTenantSetupInput(t *testing.T) {
@@ -832,7 +1016,7 @@ func TestClientCredentialsEnvVarsSkipTenantSetupInput(t *testing.T) {
 	require.Contains(t, authContent, `clientSecret = strings.TrimSpace(os.Getenv("ENTRA_CC_CLIENT_SECRET"))`)
 	require.NotContains(t, authContent, `clientID = os.Getenv("ENTRA_CC_TENANT_ID")`)
 	require.Contains(t, authContent, `resolveClientCredentialsTokenURL(tokenURL, cfg.`+resolveEnvVarField("ENTRA_CC_TENANT_ID")+`)`)
-	require.Contains(t, authContent, `os.Getenv("ENTRA_CC_OAUTH_SCOPE")`)
+	require.Contains(t, authContent, `cliutil.EnvOverride("ENTRA_CC_OAUTH_SCOPE")`)
 	require.Contains(t, authContent, `strings.ReplaceAll("api://{client_id}/.default", "{client_id}", clientID)`)
 
 	clientSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
@@ -993,8 +1177,13 @@ func TestAuthLoginTrimsClientCredentialEnvVars(t *testing.T) {
 	}))
 	defer server.Close()
 
+	// 0o600: a token-bearing CLI's config must be owner-only. The read-time
+	// creds-perms guard in config.Load refuses an over-permissive config (the
+	// same file that holds access/refresh tokens after auth login), so a 0o644
+	// config would be a silent miss — token_url would drop and auth login would
+	// fall back to the spec-baked default endpoint instead of this mock server.
 	configPath := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(configPath, []byte("token_url = \""+server.URL+"\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(configPath, []byte("token_url = \""+server.URL+"\"\n"), 0o600); err != nil {
 		t.Fatalf("writing config: %v", err)
 	}
 	t.Setenv("TRIM_CC_CLIENT_ID", " cid.test123 ")

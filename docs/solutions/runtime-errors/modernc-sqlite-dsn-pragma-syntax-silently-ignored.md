@@ -50,11 +50,11 @@ The store template (`internal/generator/templates/store.go.tmpl`, emitted as `in
 Switch both opens to the `_pragma=` form (verify with the pinned driver version, here `modernc.org/sqlite v1.37.0`):
 
 ```go
-// read-only
-sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)")
+// read-only (no immutable=1: a reader must see WAL commits that are not checkpointed yet)
+sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)")
 
 // read-write (adds synchronous)
-sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)")
+sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)")
 ```
 
 Empirical proof with the pinned driver — the mattn-style DSN is byte-for-byte equivalent to passing no parameters:
@@ -65,7 +65,7 @@ Empirical proof with the pinned driver — the mattn-style DSN is byte-for-byte 
 | no params | `delete` | `0` | `0` |
 | `?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&…` | `wal` | `5000` | `1` |
 
-A `mode=ro` open of a WAL file is fine; `journal_mode(WAL)` on a read-only handle is a harmless no-op. The read-write open performs the one-time `delete`→`wal` conversion, and published CLIs convert automatically on their next read-write open.
+A `mode=ro` open of a WAL file is fine; `journal_mode(WAL)` on a read-only handle is a write and is omitted. The primary read-only URI does not set `immutable=1`. That flag skips the `-shm` WAL index and hides commits that are in the WAL but not yet checkpointed into the main file, so a writable directory must stay on the first open. If that open fails because the directory cannot create the WAL index (`SQLITE_CANTOPEN` or `SQLITE_READONLY`, including a read-only mount with a settled WAL and no `-shm`), the WAL profile retries the same DSN with `&immutable=1` and reads the checkpointed main file. Cache-profile rollback journals do not retry: `immutable=1` would skip the shared lock and can return a torn page. `mmap_size(0)` still bounds mmap of the main database file. Readers that can create `-shm` coordinate through it so they see committed WAL rows; uncommitted transactions stay invisible. The read-write open performs the one-time `delete`→`wal` conversion, and published CLIs convert automatically on their next read-write open.
 
 ### Second bug, exposed by the first fix
 
@@ -95,7 +95,7 @@ defer conn.Close()
 
 - **Two SQLite drivers, two DSN dialects.** When the driver is `modernc.org/sqlite`, pragmas are `_pragma=name(value)`. When it is `mattn/go-sqlite3` (CGO), they are `_journal_mode=…` etc. The two are not interchangeable and the wrong one fails silently. Printed CLIs use modernc (pure Go, no CGO) — see `store.go.tmpl`'s import.
 - **A config string that is silently a no-op can mask a latent bug.** The store had concurrency-hardening machinery (`retryOnBusy`, `BEGIN IMMEDIATE`) that only had to cover statement-level contention because WAL was never actually on. Turning WAL on exposed a connect-time conversion race the no-op had hidden. When you fix a setting that was previously inert, re-test the paths that setting touches — the "fix" can reveal bugs the broken state was suppressing.
-- **Verify pragmas by reading them back, never by trusting the DSN or a comment.** `TestOpenAppliesPragmas` (in `store_schema_version_test.go.tmpl`) opens the store, then asserts `PRAGMA journal_mode == wal` and `PRAGMA busy_timeout == 5000` on both the read-write and read-only handles, so the DSN cannot silently regress:
+- **Verify pragmas by reading them back, never by trusting the DSN or a comment.** `TestOpenAppliesPragmas` (in `store_schema_version_test.go.tmpl`) opens the store, then asserts the expected `journal_mode`, `PRAGMA busy_timeout == 5000`, and `PRAGMA mmap_size == 0` on both the read-write and read-only handles, so the DSN cannot silently regress:
 
 ```go
 func requirePragma(t *testing.T, db *sql.DB, name, want string) {
@@ -110,7 +110,7 @@ func requirePragma(t *testing.T, db *sql.DB, name, want string) {
 }
 ```
 
-  (Reading the value as text covers both string pragmas like `journal_mode` and integer pragmas like `busy_timeout`.)
+  (Reading the value as text covers both string pragmas like `journal_mode` and integer pragmas like `busy_timeout` or `mmap_size`.)
 
 ## Related Issues
 

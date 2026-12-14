@@ -1,5 +1,875 @@
 # Changelog
 
+## [4.36.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.1...v4.36.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** accept arrays for variadic MCP positionals ([#5487](https://github.com/mvanhorn/cli-printing-press/issues/5487)) ([8ca2235](https://github.com/mvanhorn/cli-printing-press/commit/8ca223509cf204b3fa3a05c50d9b44880d9ab577))
+* **cli:** classify plain read-only GETs as reads ([#5535](https://github.com/mvanhorn/cli-printing-press/issues/5535)) ([bb7e1fc](https://github.com/mvanhorn/cli-printing-press/commit/bb7e1fc9fc571de305d4da30474b741da8071ac8))
+* **cli:** derive full-run results from validation gates ([#5475](https://github.com/mvanhorn/cli-printing-press/issues/5475)) ([a4acdce](https://github.com/mvanhorn/cli-printing-press/commit/a4acdcebe591642b2fc5b7296c800c442ede81ce))
+* **cli:** drop enetx/surf so clean go install works ([#5522](https://github.com/mvanhorn/cli-printing-press/issues/5522)) ([ab1d230](https://github.com/mvanhorn/cli-printing-press/commit/ab1d2309d22c4d608822fae23638db8d5aab3f2d))
+* **cli:** fail doctor when a bot interstitial blocks reachability ([#5491](https://github.com/mvanhorn/cli-printing-press/issues/5491)) ([52f2786](https://github.com/mvanhorn/cli-printing-press/commit/52f27863d0ea61a9343b252c08afab6172141aaf))
+* **cli:** follow paging.next.after so sync walks past the first page ([#5499](https://github.com/mvanhorn/cli-printing-press/issues/5499)) ([db78ab9](https://github.com/mvanhorn/cli-printing-press/commit/db78ab9fe22cbddda09991f3810909322139e103))
+* **cli:** pin gorilla/websocket past GO-2026-6278 ([#5536](https://github.com/mvanhorn/cli-printing-press/issues/5536)) ([6ebd5f0](https://github.com/mvanhorn/cli-printing-press/commit/6ebd5f0d90038456f4d88593a4e57d22f23f3770))
+* **cli:** rank which against the live command tree ([#5489](https://github.com/mvanhorn/cli-printing-press/issues/5489)) ([d07dac3](https://github.com/mvanhorn/cli-printing-press/commit/d07dac321888c28d4c1983ccec83efa901d5320a))
+* **cli:** refuse local path arguments on read-only MCP mirror tools ([#5481](https://github.com/mvanhorn/cli-printing-press/issues/5481)) ([6ab23d7](https://github.com/mvanhorn/cli-printing-press/commit/6ab23d79cc069aaa79248b03d92ff9e05594e579))
+* **cli:** report has_more when offset or page lists include a total ([#5503](https://github.com/mvanhorn/cli-printing-press/issues/5503)) ([63ab687](https://github.com/mvanhorn/cli-printing-press/commit/63ab6873f21be6c45f1220517913cfe67ac3577a))
+* **cli:** return documented exit codes for arg validation errors and persistent 429s ([#5490](https://github.com/mvanhorn/cli-printing-press/issues/5490)) ([ee15e16](https://github.com/mvanhorn/cli-printing-press/commit/ee15e161bb2b6007810b173a33f43474b34e2ddd))
+* **cli:** share the platform limiter lock across tier client copies ([#5530](https://github.com/mvanhorn/cli-printing-press/issues/5530)) ([b01d495](https://github.com/mvanhorn/cli-printing-press/commit/b01d495a56774586a645731732eb5bd74ec289c6))
+* **cli:** steer printed AGENTS.md to an isolated dev binary ([#5504](https://github.com/mvanhorn/cli-printing-press/issues/5504)) ([b5827ee](https://github.com/mvanhorn/cli-printing-press/commit/b5827ee2d37dd0fd27b025c0c52f70cc66c6abcb))
+* **cli:** stop MCPB manifests requiring scraped OS and optional env vars ([#5525](https://github.com/mvanhorn/cli-printing-press/issues/5525)) ([d958e59](https://github.com/mvanhorn/cli-printing-press/commit/d958e59b39ec679ccd6dba277f0ce4ce8b9b2aac))
+* **cli:** stop read-only learn commands from creating or migrating the store ([#5492](https://github.com/mvanhorn/cli-printing-press/issues/5492)) ([1c47695](https://github.com/mvanhorn/cli-printing-press/commit/1c47695ad167d9ff3000cc98ca8695c663fd92c3))
+* **cli:** stop retrying client-hook transport refusals ([#5477](https://github.com/mvanhorn/cli-printing-press/issues/5477)) ([e08ac29](https://github.com/mvanhorn/cli-printing-press/commit/e08ac290238a22c9cd0a5bf207fd4388b0f31916))
+* **cli:** treat omitted ProtoJSON list fields as empty pages ([#5527](https://github.com/mvanhorn/cli-printing-press/issues/5527)) ([fe1b36a](https://github.com/mvanhorn/cli-printing-press/commit/fe1b36aa19c18261730c759811190c613c782669))
+* **skills:** cache fetch-docs raw and --md results separately ([#5524](https://github.com/mvanhorn/cli-printing-press/issues/5524)) ([09ecc1e](https://github.com/mvanhorn/cli-printing-press/commit/09ecc1efec4b3a03e8c677c6fdb08b8e1efaa8cb))
+
+## [4.36.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.36.0...v4.36.1) (2026-11-23)
+
+
+### Bug Fixes
+
+* **cli:** create regen-merge staging dir exclusively ([#5454](https://github.com/mvanhorn/cli-printing-press/issues/5454)) ([fc52a95](https://github.com/mvanhorn/cli-printing-press/commit/fc52a9580c7d3ff0a2500b86eeb20896e95d5ac3))
+
+## [4.36.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.8...v4.36.0) (2026-11-23)
+
+
+### Features
+
+* **cli:** record researched data sources in the printed CLI manifest ([#5451](https://github.com/mvanhorn/cli-printing-press/issues/5451)) ([bd183e0](https://github.com/mvanhorn/cli-printing-press/commit/bd183e0454dc3bf26bca299cfe051a2dcfa9bc7e))
+
+
+### Bug Fixes
+
+* **cli:** keep review notes, proof samples and SQLite stores out of published manuscripts ([#5448](https://github.com/mvanhorn/cli-printing-press/issues/5448)) ([f8d89d8](https://github.com/mvanhorn/cli-printing-press/commit/f8d89d84caffe556dc0a1ad8559e925903cc8337))
+
+## [4.35.8](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.7...v4.35.8) (2026-11-21)
+
+
+### Bug Fixes
+
+* **cli:** fail live dogfood when novel-feature research does not load ([#5443](https://github.com/mvanhorn/cli-printing-press/issues/5443)) ([ae1517c](https://github.com/mvanhorn/cli-printing-press/commit/ae1517ca78bde36689a2d9d9b139352ca514ab81)), closes [#5442](https://github.com/mvanhorn/cli-printing-press/issues/5442)
+* **cli:** ignore stamped runtime version in the source fingerprint ([#5426](https://github.com/mvanhorn/cli-printing-press/issues/5426)) ([96d2999](https://github.com/mvanhorn/cli-printing-press/commit/96d2999053daa0870c94d36f99bd4af304476369))
+* **cli:** keep generated OAuth fixtures out of the publish secret scan ([#5437](https://github.com/mvanhorn/cli-printing-press/issues/5437)) ([0dc29c5](https://github.com/mvanhorn/cli-printing-press/commit/0dc29c5b6796251b1dbe925db36194d4497b5d78))
+* **cli:** make generated analytics read-only and JSON over MCP ([#5427](https://github.com/mvanhorn/cli-printing-press/issues/5427)) ([8532124](https://github.com/mvanhorn/cli-printing-press/commit/8532124877d28bab7b6c3aa693c5cda564a769b1))
+* **cli:** merge or refuse both-sides function edits in regen-merge ([#5445](https://github.com/mvanhorn/cli-printing-press/issues/5445)) ([9e1a8d4](https://github.com/mvanhorn/cli-printing-press/commit/9e1a8d487f4faa715b26a08df87086431754a337))
+* **cli:** name real store types in analytics examples ([#5438](https://github.com/mvanhorn/cli-printing-press/issues/5438)) ([d850364](https://github.com/mvanhorn/cli-printing-press/commit/d85036480c8c72570d0f66c3cda9756401d6a823))
+* **cli:** preserve const/var kind edits in regen-merge ([#5425](https://github.com/mvanhorn/cli-printing-press/issues/5425)) ([96efc05](https://github.com/mvanhorn/cli-printing-press/commit/96efc05d137f55a2a2c0f80578af4a07871d4f60))
+* **cli:** rank short store searches by content, not ids ([#5424](https://github.com/mvanhorn/cli-printing-press/issues/5424)) ([09f1eed](https://github.com/mvanhorn/cli-printing-press/commit/09f1eed7e97acc4c927454ab5052fc8c6035dc87))
+* **cli:** walk page pagination and keep live list cursors ([#5430](https://github.com/mvanhorn/cli-printing-press/issues/5430)) ([918144e](https://github.com/mvanhorn/cli-printing-press/commit/918144e3f8901d76f74b6a9c1646513b82509e2c))
+
+## [4.35.7](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.6...v4.35.7) (2026-11-18)
+
+
+### Bug Fixes
+
+* **cli:** keep empty sniffed request-body fields optional ([#5405](https://github.com/mvanhorn/cli-printing-press/issues/5405)) ([b59b7bd](https://github.com/mvanhorn/cli-printing-press/commit/b59b7bdb5ff5fc46f9835d09f48de5438874c895))
+* **cli:** keep generated tests isolated from exported auth env vars ([#5415](https://github.com/mvanhorn/cli-printing-press/issues/5415)) ([404c3a3](https://github.com/mvanhorn/cli-printing-press/commit/404c3a3cd7035a63530867bcd41df482db106f27))
+* **cli:** normalize internal-spec XML responses ([#5404](https://github.com/mvanhorn/cli-printing-press/issues/5404)) ([68d28c6](https://github.com/mvanhorn/cli-printing-press/commit/68d28c61f8294b409afdcc6827b995ad1af09d96))
+* **cli:** preserve library git history on path A promote ([#5414](https://github.com/mvanhorn/cli-printing-press/issues/5414)) ([6e16fb3](https://github.com/mvanhorn/cli-printing-press/commit/6e16fb38130b52c73a1633b7cf26bf429104002a))
+* **cli:** turn off rate pacing in printed CLI tests ([#5400](https://github.com/mvanhorn/cli-printing-press/issues/5400)) ([2444d37](https://github.com/mvanhorn/cli-printing-press/commit/2444d373b1ef58daa8d52904498f104a13e5b19e))
+
+## [4.35.6](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.5...v4.35.6) (2026-11-15)
+
+
+### Bug Fixes
+
+* **cli:** keep dry-run off files, stores, and profiles ([#5398](https://github.com/mvanhorn/cli-printing-press/issues/5398)) ([36b5c64](https://github.com/mvanhorn/cli-printing-press/commit/36b5c6441f89b6a69ed2e9d98bfbebe7e75fa0d1))
+* **cli:** page unpaged MCP read lists with a local cursor ([#5396](https://github.com/mvanhorn/cli-printing-press/issues/5396)) ([36e35e7](https://github.com/mvanhorn/cli-printing-press/commit/36e35e7f5f4812b7d8f06b6ec941984a16e6b9d0))
+* **cli:** prove cursor sync ends from a declared row count ([#5393](https://github.com/mvanhorn/cli-printing-press/issues/5393)) ([29d7bcf](https://github.com/mvanhorn/cli-printing-press/commit/29d7bcf1f94e5f251855851f19cc85c81b55ae40))
+
+## [4.35.5](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.4...v4.35.5) (2026-11-12)
+
+
+### Bug Fixes
+
+* **cli:** bump Go toolchain floor to 1.26.11 ([#5385](https://github.com/mvanhorn/cli-printing-press/issues/5385)) ([7d66cb0](https://github.com/mvanhorn/cli-printing-press/commit/7d66cb0668183657c52234e149d3a651df9d5586)), closes [#5381](https://github.com/mvanhorn/cli-printing-press/issues/5381)
+* **cli:** pass verify when a CLI declares no sync resource ([#5384](https://github.com/mvanhorn/cli-printing-press/issues/5384)) ([847b390](https://github.com/mvanhorn/cli-printing-press/commit/847b39013f07d06475c94df5c11c1f0b019f4680)), closes [#5380](https://github.com/mvanhorn/cli-printing-press/issues/5380)
+* **verify-skill:** sync canonical script with library nested-helper walk ([#5377](https://github.com/mvanhorn/cli-printing-press/issues/5377)) ([8e70cce](https://github.com/mvanhorn/cli-printing-press/commit/8e70ccec8180fb8df72ab6e5f2e7072f37f064dc))
+
+## [4.35.4](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.3...v4.35.4) (2026-11-08)
+
+
+### Bug Fixes
+
+* **cli:** don't treat a registered flag's "is required" as a positional-binding failure ([#5372](https://github.com/mvanhorn/cli-printing-press/issues/5372)) ([be4e7a5](https://github.com/mvanhorn/cli-printing-press/commit/be4e7a5b46e4cae2340faae03f8bada2aae2426b))
+* **cli:** serialize concurrent sync event writes ([#5371](https://github.com/mvanhorn/cli-printing-press/issues/5371)) ([3e4630a](https://github.com/mvanhorn/cli-printing-press/commit/3e4630ab9c63b23bb200141552d8e9818d9da7ce))
+* **cli:** skip text annotation values in the novel host check ([#5362](https://github.com/mvanhorn/cli-printing-press/issues/5362)) ([94ce80e](https://github.com/mvanhorn/cli-printing-press/commit/94ce80e35cbc516cbab1b80f54d96ca419958ca0))
+* **cli:** write the auth_required_no_credential phase5 skip marker from the press so lock promote accepts it ([#5375](https://github.com/mvanhorn/cli-printing-press/issues/5375)) ([f903f0e](https://github.com/mvanhorn/cli-printing-press/commit/f903f0e3b1a402c20946c1eecfbcc47ab3087c31))
+
+## [4.35.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.2...v4.35.3) (2026-11-06)
+
+
+### Bug Fixes
+
+* **cli:** count structured non-zero outcomes and skip account-disabled features in live dogfood ([#5354](https://github.com/mvanhorn/cli-printing-press/issues/5354)) ([d10c27c](https://github.com/mvanhorn/cli-printing-press/commit/d10c27c5c6b92ff4b21856ea040a94c4d1ded366))
+* **cli:** emit valid JSON from tail and the learning commands ([#5353](https://github.com/mvanhorn/cli-printing-press/issues/5353)) ([e44bea5](https://github.com/mvanhorn/cli-printing-press/commit/e44bea57c7e61a4d4dceebc7888446050812dca4))
+* **cli:** exclude intentionally omitted examples from dogfood example coverage ([#5348](https://github.com/mvanhorn/cli-printing-press/issues/5348)) ([69bd87e](https://github.com/mvanhorn/cli-printing-press/commit/69bd87e176a99af6e59ea356d9d7c1121ae72c2d))
+* **cli:** hide novel grouping parents from MCP tools ([#5347](https://github.com/mvanhorn/cli-printing-press/issues/5347)) ([69952a5](https://github.com/mvanhorn/cli-printing-press/commit/69952a5bf0fa94f727b07df9d61da230671da50f))
+* **cli:** optional nested object with required children no longer breaks bare invocation ([#5338](https://github.com/mvanhorn/cli-printing-press/issues/5338)) ([513e8e1](https://github.com/mvanhorn/cli-printing-press/commit/513e8e16dc9c81369917f280036cdc914e78cdef))
+* **cli:** sample only cobra command files for terminal UX ([#5343](https://github.com/mvanhorn/cli-printing-press/issues/5343)) ([26d1e3f](https://github.com/mvanhorn/cli-printing-press/commit/26d1e3ffed0e957547b1fe2e90607a9aa4845a6b))
+* **cli:** scope verify data-pipeline sync to one declared resource ([#5364](https://github.com/mvanhorn/cli-printing-press/issues/5364)) ([4e19151](https://github.com/mvanhorn/cli-printing-press/commit/4e19151e5f3168e6a7d73eae276d83b09a004daf))
+* **cli:** score cookie and composed auth by credential attachment ([#5340](https://github.com/mvanhorn/cli-printing-press/issues/5340)) ([d8124e7](https://github.com/mvanhorn/cli-printing-press/commit/d8124e72c60174d7473e144e4c6104c29ce5f2b7))
+* **generator:** render boolean examples with Cobra-safe flags ([#5352](https://github.com/mvanhorn/cli-printing-press/issues/5352)) ([ad52d7a](https://github.com/mvanhorn/cli-printing-press/commit/ad52d7a3b9a67d2140c058277763bc6aedd366e6))
+* **openapi:** preserve after filters during cursor pagination ([#5332](https://github.com/mvanhorn/cli-printing-press/issues/5332)) ([38b74e0](https://github.com/mvanhorn/cli-printing-press/commit/38b74e09b2ea4c6df07a029df263803efe77b92c))
+
+## [4.35.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.1...v4.35.2) (2026-11-03)
+
+
+### Bug Fixes
+
+* **cli:** omit verify --fix after a matching phase5 marker ([#5326](https://github.com/mvanhorn/cli-printing-press/issues/5326)) ([8a97f39](https://github.com/mvanhorn/cli-printing-press/commit/8a97f39820d26af1619ddf4aa7ce51a300dc9a76))
+* **cli:** re-fetch live dogfood writes to catch silent no-ops ([#5334](https://github.com/mvanhorn/cli-printing-press/issues/5334)) ([7f49e40](https://github.com/mvanhorn/cli-printing-press/commit/7f49e4062467b7fd5980fe460708ae934ce62863))
+* **cli:** use the display name in printed root help ([#5327](https://github.com/mvanhorn/cli-printing-press/issues/5327)) ([55c6d77](https://github.com/mvanhorn/cli-printing-press/commit/55c6d772a16ae12ee68544e5f15045896b314f4b))
+
+## [4.35.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.35.0...v4.35.1) (2026-11-02)
+
+
+### Bug Fixes
+
+* **ci:** verify release assets and bound cross-platform builds ([#5317](https://github.com/mvanhorn/cli-printing-press/issues/5317)) ([5c98e76](https://github.com/mvanhorn/cli-printing-press/commit/5c98e769a68562674f69efb333f21154217193ed))
+* **cli:** count function values as live uses ([#5322](https://github.com/mvanhorn/cli-printing-press/issues/5322)) ([70f7163](https://github.com/mvanhorn/cli-printing-press/commit/70f7163ab3985f2998812d94aa6bfc6fe651b6ff))
+* **cli:** lock auth-code OAuth refresh across processes ([#5323](https://github.com/mvanhorn/cli-printing-press/issues/5323)) ([7e8b3be](https://github.com/mvanhorn/cli-printing-press/commit/7e8b3be03b6049f6280ca33a8e9923626ccc2f36))
+* **skills:** require printing press 4.35.0 ([#5319](https://github.com/mvanhorn/cli-printing-press/issues/5319)) ([d0464e2](https://github.com/mvanhorn/cli-printing-press/commit/d0464e206fbdbc7856ed4f0f95d6e268ba865280))
+
+## [4.35.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.34.2...v4.35.0) (2026-10-31)
+
+
+### Features
+
+* **cli:** add --deliver spacefast:&lt;name&gt; sink to publish output as a live page ([#5267](https://github.com/mvanhorn/cli-printing-press/issues/5267)) ([9b69754](https://github.com/mvanhorn/cli-printing-press/commit/9b69754ae2bc86c4a7c6ee9ab05453c8096a7011))
+* **cli:** record the product homepage in the printed CLI manifest ([#5304](https://github.com/mvanhorn/cli-printing-press/issues/5304)) ([38764d8](https://github.com/mvanhorn/cli-printing-press/commit/38764d86297bccb5415066d83432eb52bd267abe))
+
+
+### Bug Fixes
+
+* **cli:** add action to local-data purge JSON output ([#5253](https://github.com/mvanhorn/cli-printing-press/issues/5253)) ([65a8989](https://github.com/mvanhorn/cli-printing-press/commit/65a8989cbed574100eadb09f848700eb761dce27))
+* **cli:** build bundle binaries from a nested Go module dir ([5a462c3](https://github.com/mvanhorn/cli-printing-press/commit/5a462c30752bbf2c19100b4472412e7de57ba0a6))
+* **cli:** build bundle binaries from a nested Go module dir ([042a9e9](https://github.com/mvanhorn/cli-printing-press/commit/042a9e949b3b2ee9709214cf71b7f04df44d8079)), closes [#5273](https://github.com/mvanhorn/cli-printing-press/issues/5273)
+* **cli:** default body fields from same-named positional path params ([#5295](https://github.com/mvanhorn/cli-printing-press/issues/5295)) ([002c4a1](https://github.com/mvanhorn/cli-printing-press/commit/002c4a1e04346e6025e7ca526c3355a54d4c7341))
+* **cli:** drop Example --dry-run when happy-args omit it ([#5268](https://github.com/mvanhorn/cli-printing-press/issues/5268)) ([1938241](https://github.com/mvanhorn/cli-printing-press/commit/1938241fa0d57947440a9ef933fb4a50fdcaed1c))
+* **cli:** flag account identifiers in pii-audit ([#5314](https://github.com/mvanhorn/cli-printing-press/issues/5314)) ([9268bf9](https://github.com/mvanhorn/cli-printing-press/commit/9268bf91cb64955bbb1de649d74b828ae7ba925e))
+* **cli:** ignore research.json written for a different API in generate ([#5309](https://github.com/mvanhorn/cli-printing-press/issues/5309)) ([cbe54e0](https://github.com/mvanhorn/cli-printing-press/commit/cbe54e0a340e5e1d91390e86e47386b5e153eb5e))
+* **cli:** keep backslashes inside double quotes in the example tokenizer ([#5284](https://github.com/mvanhorn/cli-printing-press/issues/5284)) ([902d8c4](https://github.com/mvanhorn/cli-printing-press/commit/902d8c45624fc87e022e8500d01dcaf31b73e7d3))
+* **cli:** make pagination profile deterministic when parameter names tie ([#5252](https://github.com/mvanhorn/cli-printing-press/issues/5252)) ([719b772](https://github.com/mvanhorn/cli-printing-press/commit/719b77265ce947f5a7b0a3b4b7dd297d779034c5))
+* **cli:** merge library verify-skill fixes into the canonical script ([#5298](https://github.com/mvanhorn/cli-printing-press/issues/5298)) ([faa6532](https://github.com/mvanhorn/cli-printing-press/commit/faa6532e9537fd8d54de02d106aa0c5a543d3f1a))
+* **cli:** name hollow coverage fixes in dogfood and gate output ([#5296](https://github.com/mvanhorn/cli-printing-press/issues/5296)) ([9b1f80a](https://github.com/mvanhorn/cli-printing-press/commit/9b1f80a45f210bc2df10fa15a2f2fa6a4bc1acf7)), closes [#4539](https://github.com/mvanhorn/cli-printing-press/issues/4539)
+* **cli:** preserve recorded PATCH seams across mcp-sync ([#5263](https://github.com/mvanhorn/cli-printing-press/issues/5263)) ([02dd419](https://github.com/mvanhorn/cli-printing-press/commit/02dd419f0b1bf4fe4cf2ba274e53d68eac02c12f))
+* **cli:** promote the current run and ignore nested trees ([#5288](https://github.com/mvanhorn/cli-printing-press/issues/5288)) ([449ec18](https://github.com/mvanhorn/cli-printing-press/commit/449ec18c323cff8026cd7ae858cd8a19d1f18e34))
+* **cli:** redact Location header in webhook redirect refusal ([#5282](https://github.com/mvanhorn/cli-printing-press/issues/5282)) ([42fde00](https://github.com/mvanhorn/cli-printing-press/commit/42fde00926b399f7bd1f3211a2ad034f7f6c063d))
+* **cli:** render single-array list envelopes in verify mocks ([#5294](https://github.com/mvanhorn/cli-printing-press/issues/5294)) ([6b62311](https://github.com/mvanhorn/cli-printing-press/commit/6b6231186ab2ce8cfa96933068bca833fc73f5ba))
+* **cli:** report success on a completed dry run ([#5285](https://github.com/mvanhorn/cli-printing-press/issues/5285)) ([e79cc9d](https://github.com/mvanhorn/cli-printing-press/commit/e79cc9daa5a0f73a0763565b3897043fd0bbe7c3))
+* **cli:** reuse the recorded live happy path at publish ([#5300](https://github.com/mvanhorn/cli-printing-press/issues/5300)) ([b59d287](https://github.com/mvanhorn/cli-printing-press/commit/b59d28721deee3b36734b5124b5986e9f09bb519))
+* **cli:** save profile logins beside the profile config ([#5289](https://github.com/mvanhorn/cli-printing-press/issues/5289)) ([77eab66](https://github.com/mvanhorn/cli-printing-press/commit/77eab665135031787494d5df20830a9bc1c55559))
+* **cli:** stop --write-manifest from changing the scorecard total ([#5264](https://github.com/mvanhorn/cli-printing-press/issues/5264)) ([aaca879](https://github.com/mvanhorn/cli-printing-press/commit/aaca8795c986b02e4f7b453f46958a16dd8b3e3c))
+* **cli:** stop verification false positives on website-backed CLIs ([#5256](https://github.com/mvanhorn/cli-printing-press/issues/5256)) ([bfcdf3c](https://github.com/mvanhorn/cli-printing-press/commit/bfcdf3cd7d5c8eb7d6fe75952bf036d33b34df26))
+* **cli:** take verify env-var prefix from the CLI manifest ([#5254](https://github.com/mvanhorn/cli-printing-press/issues/5254)) ([2c6d738](https://github.com/mvanhorn/cli-printing-press/commit/2c6d7387884e3d5dd5211d35f50c8b9ef0f474dc))
+
+## [4.34.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.34.1...v4.34.2) (2026-10-25)
+
+
+### Bug Fixes
+
+* **cli:** honor --ignore-missing on promoted DELETE commands ([#5244](https://github.com/mvanhorn/cli-printing-press/issues/5244)) ([37ea813](https://github.com/mvanhorn/cli-printing-press/commit/37ea81388d4aed35f27052879e3aaf27e3c5ec6e))
+* **cli:** keep --dry-run from opening the store and cut backfillColumns schema probes ([#5246](https://github.com/mvanhorn/cli-printing-press/issues/5246)) ([9252c40](https://github.com/mvanhorn/cli-printing-press/commit/9252c40a5c859d22bd5d060c178c98c0f6c6d52e))
+* **cli:** stop MCP mirrors reporting help as success and resolve the companion CLI once ([#5243](https://github.com/mvanhorn/cli-printing-press/issues/5243)) ([b0859fd](https://github.com/mvanhorn/cli-printing-press/commit/b0859fd28e2c9dadc66e1d8f4daee78c9d5839ff)), closes [#5229](https://github.com/mvanhorn/cli-printing-press/issues/5229) [#5235](https://github.com/mvanhorn/cli-printing-press/issues/5235)
+* **cli:** stop resource-path check false CRITICALs on base_url overrides and local-store dumpers ([#5245](https://github.com/mvanhorn/cli-printing-press/issues/5245)) ([ae51da7](https://github.com/mvanhorn/cli-printing-press/commit/ae51da7e4aa9c0f9390abce0055f8b1ab8417e9c))
+
+## [4.34.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.34.0...v4.34.1) (2026-10-24)
+
+
+### Bug Fixes
+
+* **cli:** count novel hook registrations in scorecard and verify-skill ([#5208](https://github.com/mvanhorn/cli-printing-press/issues/5208)) ([beeda24](https://github.com/mvanhorn/cli-printing-press/commit/beeda247034daa535c808819e0dd8364a76844e2))
+* **cli:** keep a cleared sync checkpoint incomplete ([#5234](https://github.com/mvanhorn/cli-printing-press/issues/5234)) ([63f3423](https://github.com/mvanhorn/cli-printing-press/commit/63f34234c61f105c19c6d63a2b9e1a47ea00907c))
+* **cli:** pin the share remote to the spec's default repo ([#5221](https://github.com/mvanhorn/cli-printing-press/issues/5221)) ([1d92c85](https://github.com/mvanhorn/cli-printing-press/commit/1d92c8574d34b3d10e7fb6830e79494fa338812b))
+* **cli:** preview and confirm typed MCP multipart uploads ([#5222](https://github.com/mvanhorn/cli-printing-press/issues/5222)) ([91a22fe](https://github.com/mvanhorn/cli-printing-press/commit/91a22fe8437a11176c3253715486dad6546eb2b9))
+* **cli:** print Windows-usable environment assignment hints ([#5211](https://github.com/mvanhorn/cli-printing-press/issues/5211)) ([0930ee9](https://github.com/mvanhorn/cli-printing-press/commit/0930ee9470b94f0bbe46cbe63899d0f5f64724d2)), closes [#5152](https://github.com/mvanhorn/cli-printing-press/issues/5152)
+* **cli:** share roundtrip test seeds an allowlisted table ([#5233](https://github.com/mvanhorn/cli-printing-press/issues/5233)) ([0d2d7a5](https://github.com/mvanhorn/cli-printing-press/commit/0d2d7a51e4f1cf7feaacb637370ee1e47eb3d371)), closes [#5220](https://github.com/mvanhorn/cli-printing-press/issues/5220)
+* **cli:** skip live-dogfood help when examples are underivable ([#5232](https://github.com/mvanhorn/cli-printing-press/issues/5232)) ([456f405](https://github.com/mvanhorn/cli-printing-press/commit/456f405cd43f52f88a5bcfc4ce259ad4a8464f8c))
+* **cli:** skip unusable crowd-sniff base URL candidates and query scoped npm packages individually ([#5199](https://github.com/mvanhorn/cli-printing-press/issues/5199)) ([5e3ca12](https://github.com/mvanhorn/cli-printing-press/commit/5e3ca1209738fe90f2069acceb47434a9537c0aa))
+* **cli:** treat action POSTs as possibly destructive and quarantine MCP learn text ([#5209](https://github.com/mvanhorn/cli-printing-press/issues/5209)) ([7b6e627](https://github.com/mvanhorn/cli-printing-press/commit/7b6e627b5c6083731243f53b2efe68a3df26f65d))
+* **cli:** validate MCP HTTP origins, reject short tokens, and hide the token from child CLIs ([#5210](https://github.com/mvanhorn/cli-printing-press/issues/5210)) ([da6cb4c](https://github.com/mvanhorn/cli-printing-press/commit/da6cb4cb9d1e52acea440411a7f2adbe0c1f269b))
+
+## [4.34.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.10...v4.34.0) (2026-10-23)
+
+
+### Features
+
+* **cli:** add local-data purge to erase the store, response cache, and learn journal ([#5190](https://github.com/mvanhorn/cli-printing-press/issues/5190)) ([f8171c6](https://github.com/mvanhorn/cli-printing-press/commit/f8171c64a7e2c1e90533fd319c19ec40129f25b4))
+* **cli:** honor &lt;PREFIX&gt;_NO_LOCAL_DATA and &lt;PREFIX&gt;_DATA_SOURCE env switches ([#5192](https://github.com/mvanhorn/cli-printing-press/issues/5192)) ([fa367f4](https://github.com/mvanhorn/cli-printing-press/commit/fa367f45241f4662418e92e7c4e983552364c59a))
+
+
+### Bug Fixes
+
+* **cli:** block MCP callers from setting rate-limit, throttle-mode and timeout ([#5194](https://github.com/mvanhorn/cli-printing-press/issues/5194)) ([53b9542](https://github.com/mvanhorn/cli-printing-press/commit/53b95427cdf1473c5b8b3a436d1aaf1ee459f811)), closes [#5187](https://github.com/mvanhorn/cli-printing-press/issues/5187)
+* **cli:** classify GETs whose path names an action as writes ([#5195](https://github.com/mvanhorn/cli-printing-press/issues/5195)) ([f961064](https://github.com/mvanhorn/cli-printing-press/commit/f9610647157b8d74f74fe558a76c25aed6ebf199)), closes [#5183](https://github.com/mvanhorn/cli-printing-press/issues/5183)
+* **cli:** disclose local data and remote MCP settings in README, SKILL, and doctor ([#5196](https://github.com/mvanhorn/cli-printing-press/issues/5196)) ([b22c24b](https://github.com/mvanhorn/cli-printing-press/commit/b22c24bc2f209a90f37e0058b890810554257634))
+* **cli:** let generated OAuth login choose its scopes ([#5188](https://github.com/mvanhorn/cli-printing-press/issues/5188)) ([b032ee1](https://github.com/mvanhorn/cli-printing-press/commit/b032ee1e3a29ca3282aa7b70cb70973e8b787f92))
+* **cli:** MCP read-only switch drops every tool not annotated read-only ([#5191](https://github.com/mvanhorn/cli-printing-press/issues/5191)) ([0983519](https://github.com/mvanhorn/cli-printing-press/commit/09835190373eb9b1ffc64fc5483d3e90fa91906b)), closes [#5175](https://github.com/mvanhorn/cli-printing-press/issues/5175)
+* **cli:** sweep expired HTTP response cache entries ([#5189](https://github.com/mvanhorn/cli-printing-press/issues/5189)) ([1eb99ad](https://github.com/mvanhorn/cli-printing-press/commit/1eb99ad8bd0774a2ffa2db65ae8a8258af0b9424))
+* **cli:** tighten an existing store data directory to owner-only ([#5193](https://github.com/mvanhorn/cli-printing-press/issues/5193)) ([11f57dc](https://github.com/mvanhorn/cli-printing-press/commit/11f57dcedc4eba08b6c885d5306ac83ae4fc0b54)), closes [#5180](https://github.com/mvanhorn/cli-printing-press/issues/5180)
+
+## [4.33.10](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.9...v4.33.10) (2026-10-23)
+
+
+### Bug Fixes
+
+* **cli:** bump golang.org/x/net safe floor to v0.60.0 ([#5164](https://github.com/mvanhorn/cli-printing-press/issues/5164)) ([56135da](https://github.com/mvanhorn/cli-printing-press/commit/56135daaf0e98a1cdf891716a58323bdd09f2d80))
+* **cli:** honor profile flags, deliver sinks, and MCP argument schemas ([#5165](https://github.com/mvanhorn/cli-printing-press/issues/5165)) ([9600d4c](https://github.com/mvanhorn/cli-printing-press/commit/9600d4cb5145cedb8c961ad87d810b8b9a11002d))
+* **cli:** isolate the sample-output probe from the CLI store ([#5166](https://github.com/mvanhorn/cli-printing-press/issues/5166)) ([e27db0e](https://github.com/mvanhorn/cli-printing-press/commit/e27db0e25277f72a539939810f77d466b46008cd))
+* **cli:** keep API strings from injecting terminal controls or encoded secrets ([#5169](https://github.com/mvanhorn/cli-printing-press/issues/5169)) ([c601087](https://github.com/mvanhorn/cli-printing-press/commit/c6010879b4bee3bcc40a184ab8e1e1e66c0076a3))
+* **cli:** page code-orchestration MCP list reads with resumable cursors ([#5127](https://github.com/mvanhorn/cli-printing-press/issues/5127)) ([aa11117](https://github.com/mvanhorn/cli-printing-press/commit/aa1111739693f52e5b5d05cf4630dbb84ac59e7b))
+* **cli:** report incomplete sync and fix OData paging, reconcile, and fan-out ([#5170](https://github.com/mvanhorn/cli-printing-press/issues/5170)) ([0db0d66](https://github.com/mvanhorn/cli-printing-press/commit/0db0d66e8a73dfa6f4386a88858e355e16f6e1fc))
+* **cli:** route emitted OAuth mint tests through testenv ([#5116](https://github.com/mvanhorn/cli-printing-press/issues/5116)) ([f04d907](https://github.com/mvanhorn/cli-printing-press/commit/f04d907283ab3bc241026a15818f92de0d6d2856)), closes [#5110](https://github.com/mvanhorn/cli-printing-press/issues/5110)
+* **cli:** send multipart endpoints through code-orchestration MCP as multipart ([#5129](https://github.com/mvanhorn/cli-printing-press/issues/5129)) ([6cbf5e4](https://github.com/mvanhorn/cli-printing-press/commit/6cbf5e49f10b1c31adee016f69c0de42ee9db191))
+* **cli:** stamp binary-response dry-run action and drop dead stamped-output helper ([#5128](https://github.com/mvanhorn/cli-printing-press/issues/5128)) ([a7a16c4](https://github.com/mvanhorn/cli-printing-press/commit/a7a16c4f3da7cb09adbfb7a4b924bf5597382236))
+* **skills:** build polish gosec that loads current Go and fail partial scans ([#5130](https://github.com/mvanhorn/cli-printing-press/issues/5130)) ([d36b290](https://github.com/mvanhorn/cli-printing-press/commit/d36b290a6d103ce0d6530c4a932dc4821547f01e))
+
+## [4.33.9](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.8...v4.33.9) (2026-10-21)
+
+
+### Bug Fixes
+
+* **cli:** bump Go toolchain floor to 1.26.10 ([#5136](https://github.com/mvanhorn/cli-printing-press/issues/5136)) ([0d8317a](https://github.com/mvanhorn/cli-printing-press/commit/0d8317a7192875e4dcceebaf08de3a80e0b8df00))
+* **cli:** default omitted config block to TOML ([#5106](https://github.com/mvanhorn/cli-printing-press/issues/5106)) ([0c43678](https://github.com/mvanhorn/cli-printing-press/commit/0c436784a3e827b69cd4540bc5597bd8a17f4728))
+* **cli:** derive the cursor request param when cursor_param is omitted ([#5134](https://github.com/mvanhorn/cli-printing-press/issues/5134)) ([6906126](https://github.com/mvanhorn/cli-printing-press/commit/6906126e6cb7baac8cbcae3bffc4237860b5c339))
+* **cli:** keep resolvable dogfood skips out of hollow publish failures ([#5132](https://github.com/mvanhorn/cli-printing-press/issues/5132)) ([9690e9d](https://github.com/mvanhorn/cli-printing-press/commit/9690e9dcdf39f9a9bffa89e7af53a3c75f3c2f86))
+* **cli:** opt in to host-only subdomain cookies in press-auth ([#5105](https://github.com/mvanhorn/cli-printing-press/issues/5105)) ([20e39ca](https://github.com/mvanhorn/cli-printing-press/commit/20e39ca7e0e2153dcfb920472c91ac33a7538622))
+* **cli:** rank incremental sync date filters ([#5107](https://github.com/mvanhorn/cli-printing-press/issues/5107)) ([e4d719e](https://github.com/mvanhorn/cli-printing-press/commit/e4d719e904c0aa50baf2d54bd1e839273dc13aaa))
+* **cli:** reduce novel-host false positives for file paths and version strings ([#5051](https://github.com/mvanhorn/cli-printing-press/issues/5051)) ([228b82e](https://github.com/mvanhorn/cli-printing-press/commit/228b82e38fab822523912f38c2e88cb87d2c0a09))
+* **cli:** register auth set-token for oauth2 authorization code ([#5135](https://github.com/mvanhorn/cli-printing-press/issues/5135)) ([5a59a79](https://github.com/mvanhorn/cli-printing-press/commit/5a59a7972ca2c664c173abc95a8c593a4459dc7c))
+* **cli:** run verify probes inside the mock environment ([#5102](https://github.com/mvanhorn/cli-printing-press/issues/5102)) ([10c6496](https://github.com/mvanhorn/cli-printing-press/commit/10c64962fb7b67c545eb6bdbbd95c95737859142))
+* **cli:** skip unbound search paths and honor bracketed query params ([#5133](https://github.com/mvanhorn/cli-printing-press/issues/5133)) ([6aaa642](https://github.com/mvanhorn/cli-printing-press/commit/6aaa6428845e16be62f840ebdcc7a24e3922957f))
+* **cli:** stop dogfood treating quote gaps as config fields ([#5108](https://github.com/mvanhorn/cli-printing-press/issues/5108)) ([46d42b5](https://github.com/mvanhorn/cli-printing-press/commit/46d42b58e5b700c7234a15a7cdf13d5f671d74b0)), closes [#4626](https://github.com/mvanhorn/cli-printing-press/issues/4626)
+* **cli:** trust a private CA and name the TLS server ([#5112](https://github.com/mvanhorn/cli-printing-press/issues/5112)) ([f3448af](https://github.com/mvanhorn/cli-printing-press/commit/f3448af38da796b82d63631501a037ea9f6d4ff4))
+
+## [4.33.8](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.7...v4.33.8) (2026-10-19)
+
+
+### Bug Fixes
+
+* **cli:** drop raw discovery captures from published manuscripts ([#5092](https://github.com/mvanhorn/cli-printing-press/issues/5092)) ([a182672](https://github.com/mvanhorn/cli-printing-press/commit/a182672a6c781b744bb0a4a7cfefbfca25772c8e))
+* **cli:** keep single-array record responses intact ([#5091](https://github.com/mvanhorn/cli-printing-press/issues/5091)) ([48da962](https://github.com/mvanhorn/cli-printing-press/commit/48da962f136e92483fff6e3c1b95526b9b62be19))
+* **cli:** require confirmation before code-orchestration writes ([#5097](https://github.com/mvanhorn/cli-printing-press/issues/5097)) ([fa6b34b](https://github.com/mvanhorn/cli-printing-press/commit/fa6b34bd0b6520b208cfd1f626314e151c6520ce))
+* **cli:** send required offset and page on the first sync request ([#5093](https://github.com/mvanhorn/cli-printing-press/issues/5093)) ([c4aa50b](https://github.com/mvanhorn/cli-printing-press/commit/c4aa50b2790751e41d7553abb29a34d10a16b28c))
+* **cli:** skip narrowed sync prune and isolate tenant checkpoints ([#5095](https://github.com/mvanhorn/cli-printing-press/issues/5095)) ([19f0de8](https://github.com/mvanhorn/cli-printing-press/commit/19f0de843a729a5c7850de8f0b76c4c8dabde20f))
+
+## [4.33.7](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.6...v4.33.7) (2026-10-19)
+
+
+### Bug Fixes
+
+* **cli:** bind printed credentials to the server and file they were saved for ([#5076](https://github.com/mvanhorn/cli-printing-press/issues/5076)) ([17444d5](https://github.com/mvanhorn/cli-printing-press/commit/17444d534747967df7636c8e2a31a0b5d9c98cec))
+* **cli:** bound printed response bodies and idle streaming reads ([#5088](https://github.com/mvanhorn/cli-printing-press/issues/5088)) ([493e977](https://github.com/mvanhorn/cli-printing-press/commit/493e977550e1061f75ba7e0c8bcf760f81e2732b))
+* **cli:** harden deliver file writes, webhook redirects, and CSV cells ([#5085](https://github.com/mvanhorn/cli-printing-press/issues/5085)) ([9830272](https://github.com/mvanhorn/cli-printing-press/commit/9830272dca3940da9581d4e631a8241e84277d90))
+* **cli:** harden printed MCP tail, path flags, HTTP, and search ([#5079](https://github.com/mvanhorn/cli-printing-press/issues/5079)) ([c439a86](https://github.com/mvanhorn/cli-printing-press/commit/c439a86788801b22f2c375c8038a6fa352a15f1a))
+* **cli:** pick async status siblings deterministically ([#5075](https://github.com/mvanhorn/cli-printing-press/issues/5075)) ([fbf39f3](https://github.com/mvanhorn/cli-printing-press/commit/fbf39f3c411dc32d2c1547661b8de3df3a345739))
+* **cli:** refuse plaintext credentials and private redirect dials ([#5077](https://github.com/mvanhorn/cli-printing-press/issues/5077)) ([0e5468a](https://github.com/mvanhorn/cli-printing-press/commit/0e5468a2333613b40fade6afe5f3fc1c07da3532))
+* **cli:** reject darwin ACL grants on private files ([#5086](https://github.com/mvanhorn/cli-printing-press/issues/5086)) ([8b6520b](https://github.com/mvanhorn/cli-printing-press/commit/8b6520b64dd62069507f4024b00b7868f37f48a4))
+* **cli:** report a failed dependent parent query instead of skipping it ([#5072](https://github.com/mvanhorn/cli-printing-press/issues/5072)) ([71c314c](https://github.com/mvanhorn/cli-printing-press/commit/71c314ce38c8d99b7184bd18aed013533b1c8d43))
+
+## [4.33.6](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.5...v4.33.6) (2026-10-17)
+
+
+### Bug Fixes
+
+* **cli:** dependent sync name must not collide with top-level resource ([#5042](https://github.com/mvanhorn/cli-printing-press/issues/5042)) ([24f3f1a](https://github.com/mvanhorn/cli-printing-press/commit/24f3f1a0b7e0e4cb19c0fa8be7dca9425a496758))
+* **cli:** finish press-auth login across tabs and on the completion cookie ([#5068](https://github.com/mvanhorn/cli-printing-press/issues/5068)) ([c37e4fb](https://github.com/mvanhorn/cli-printing-press/commit/c37e4fbdf2f5d316ae56179098fb34e3af277f15))
+* **cli:** GraphQL errors arrays and *Error typenames fail generated commands ([#5024](https://github.com/mvanhorn/cli-printing-press/issues/5024)) ([ba1584f](https://github.com/mvanhorn/cli-printing-press/commit/ba1584f08b2c6f4cd59969569010147533f4132e))
+* **cli:** keep saved base-URL template vars; Windows Admin creds SDDL ([#5041](https://github.com/mvanhorn/cli-printing-press/issues/5041)) ([2e84524](https://github.com/mvanhorn/cli-printing-press/commit/2e8452453c438270b5f6f9715b61ee5185e5b17f))
+* **cli:** lock promote must preserve patched MCP manifests ([#5043](https://github.com/mvanhorn/cli-printing-press/issues/5043)) ([a31b947](https://github.com/mvanhorn/cli-printing-press/commit/a31b947c2870e9f39db7048e6067dcf5db427988))
+* **cli:** MCP stringArray mirror + recipe positional dash-safety ([#5045](https://github.com/mvanhorn/cli-printing-press/issues/5045)) ([93c2c8c](https://github.com/mvanhorn/cli-printing-press/commit/93c2c8c29668b456e51f58dc84b0a4a42f66979b))
+* **cli:** POST create alias, dry-run no side effects, community transport fallback ([#5044](https://github.com/mvanhorn/cli-printing-press/issues/5044)) ([c161665](https://github.com/mvanhorn/cli-printing-press/commit/c16166534ffae0d22d6880493d44cb64a9ad8d22)), closes [#5035](https://github.com/mvanhorn/cli-printing-press/issues/5035) [#5030](https://github.com/mvanhorn/cli-printing-press/issues/5030) [#5037](https://github.com/mvanhorn/cli-printing-press/issues/5037)
+* **cli:** serialize OAuth token mint and header reads on the shared client ([#5069](https://github.com/mvanhorn/cli-printing-press/issues/5069)) ([93a1287](https://github.com/mvanhorn/cli-printing-press/commit/93a12878634a36f400e4feb3d4be8572320d7822))
+* **cli:** show Windows paths in generated READMEs ([#5052](https://github.com/mvanhorn/cli-printing-press/issues/5052)) ([ac73cbd](https://github.com/mvanhorn/cli-printing-press/commit/ac73cbd0ae2985f9b71bd42efb4aad9b64d5b7ba))
+
+## [4.33.5](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.4...v4.33.5) (2026-10-13)
+
+
+### Bug Fixes
+
+* **cli:** clean up publish validate binaries for relative --dir ([#5007](https://github.com/mvanhorn/cli-printing-press/issues/5007)) ([2873999](https://github.com/mvanhorn/cli-printing-press/commit/28739991b48fa09c1f29d423ffeffeeb368c21dd))
+* **cli:** keep description on single-object --agent output ([#5006](https://github.com/mvanhorn/cli-printing-press/issues/5006)) ([ceb70b3](https://github.com/mvanhorn/cli-printing-press/commit/ceb70b328554e04573f8d3980c92c39dbfe480b1))
+* **cli:** keep synced kebab-case store partitions and defer adoption when the Linux lease is refused ([#5017](https://github.com/mvanhorn/cli-printing-press/issues/5017)) ([1010a54](https://github.com/mvanhorn/cli-printing-press/commit/1010a54c9213c46823255b8f6e43cee7ec6035ab))
+* **cli:** make --dry-run enforce required flags and body fields ([#5016](https://github.com/mvanhorn/cli-printing-press/issues/5016)) ([2262c70](https://github.com/mvanhorn/cli-printing-press/commit/2262c70a58704b2f5de9518a948709eaa8621e69))
+* **cli:** record dogfood holds on the archive handoff ([#4990](https://github.com/mvanhorn/cli-printing-press/issues/4990)) ([b1e8dd9](https://github.com/mvanhorn/cli-printing-press/commit/b1e8dd9ac78fdc20a5b8f525357c0fd9444239dc)), closes [#4956](https://github.com/mvanhorn/cli-printing-press/issues/4956)
+* **cli:** stop flattening cyclic request-body schemas ([#5009](https://github.com/mvanhorn/cli-printing-press/issues/5009)) ([7293e5b](https://github.com/mvanhorn/cli-printing-press/commit/7293e5b8d42620805d60d1810b60c6ef46f189bb))
+* **cli:** use real resources in generated tail examples ([#5008](https://github.com/mvanhorn/cli-printing-press/issues/5008)) ([decbb02](https://github.com/mvanhorn/cli-printing-press/commit/decbb028bc07999d6dce39d6b340fedb60f3ee03))
+
+## [4.33.4](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.3...v4.33.4) (2026-10-10)
+
+
+### Bug Fixes
+
+* **cli:** claim legacy store once and error on incomplete dependent syncs ([#4987](https://github.com/mvanhorn/cli-printing-press/issues/4987)) ([2023969](https://github.com/mvanhorn/cli-printing-press/commit/20239691cf9fe302e0c919e120ed764cce0c7762))
+* **cli:** encode query-string spaces as %20 ([#4985](https://github.com/mvanhorn/cli-printing-press/issues/4985)) ([f85d298](https://github.com/mvanhorn/cli-printing-press/commit/f85d298ef5fb016ce2107b5331574ebf9f891ccb))
+* **cli:** honor local read filters, parent scope, and data-source gates ([#4989](https://github.com/mvanhorn/cli-printing-press/issues/4989)) ([e5c30a7](https://github.com/mvanhorn/cli-printing-press/commit/e5c30a7557f4f91f88d8f5f586d7035d265adadb))
+* **cli:** keep --yes off mirrored MCP tools and add a read-only switch ([#4986](https://github.com/mvanhorn/cli-printing-press/issues/4986)) ([c537fe0](https://github.com/mvanhorn/cli-printing-press/commit/c537fe0717e62ad29664f35bad0bf071b8381f4d))
+* **cli:** keep presence-significant keys in --compact output ([#4988](https://github.com/mvanhorn/cli-printing-press/issues/4988)) ([5d0ce9e](https://github.com/mvanhorn/cli-printing-press/commit/5d0ce9e9493fa33f5b5405550d31c57502fd330a))
+* **cli:** omit read-only request body inputs ([#4950](https://github.com/mvanhorn/cli-printing-press/issues/4950)) ([3241e04](https://github.com/mvanhorn/cli-printing-press/commit/3241e044116ba4575059d906e3217216a53c265b))
+* **cli:** serialize captureNovelFeatureStderr callers to fix os.Stderr race ([#4947](https://github.com/mvanhorn/cli-printing-press/issues/4947)) ([8a389ff](https://github.com/mvanhorn/cli-printing-press/commit/8a389ffc22ddbf99a8281f9b1cc7781e1bcdd3cf)), closes [#4341](https://github.com/mvanhorn/cli-printing-press/issues/4341)
+
+## [4.33.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.2...v4.33.3) (2026-10-09)
+
+
+### Bug Fixes
+
+* **ci:** bump Go toolchain floor to 1.26.9 ([#4963](https://github.com/mvanhorn/cli-printing-press/issues/4963)) ([43f0406](https://github.com/mvanhorn/cli-printing-press/commit/43f04061fbb9f233ef5fe4733a045db1f663b014))
+* **cli:** let audited proof files cover state-dependent novel features ([#4958](https://github.com/mvanhorn/cli-printing-press/issues/4958)) ([67bceea](https://github.com/mvanhorn/cli-printing-press/commit/67bceeaaba1c10683ab7b165b89ba005055a8aa1))
+* **cli:** let live dogfood record declared fixture gaps, optional positionals, and preview happy paths ([#4957](https://github.com/mvanhorn/cli-printing-press/issues/4957)) ([848907b](https://github.com/mvanhorn/cli-printing-press/commit/848907b923a63e900591ce64a7ac911311b1eaa5))
+* **cli:** page read-only POST MCP list responses ([#4967](https://github.com/mvanhorn/cli-printing-press/issues/4967)) ([468481d](https://github.com/mvanhorn/cli-printing-press/commit/468481d85e124460fc689b124ca6027c5d10d8fd))
+* **cli:** run live dogfood from a scratch directory ([#4966](https://github.com/mvanhorn/cli-printing-press/issues/4966)) ([472da69](https://github.com/mvanhorn/cli-printing-press/commit/472da692ac49f9a8e5b1a2e66218ba30a8db79a3))
+* **scorer:** accept cli_description as valid root.Short in descriptio… ([#4938](https://github.com/mvanhorn/cli-printing-press/issues/4938)) ([4f0084d](https://github.com/mvanhorn/cli-printing-press/commit/4f0084deadd66d06a65c4d1793149d647f156bd9))
+
+## [4.33.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.1...v4.33.2) (2026-10-08)
+
+
+### Bug Fixes
+
+* **cli:** describe real commands and auth in generated docs ([#4932](https://github.com/mvanhorn/cli-printing-press/issues/4932)) ([a112e6a](https://github.com/mvanhorn/cli-printing-press/commit/a112e6af8d2b50b26227f51dc509b2460ff15d51))
+* **cli:** emit sync lifecycle events for dependent resources ([#4946](https://github.com/mvanhorn/cli-printing-press/issues/4946)) ([d0eebea](https://github.com/mvanhorn/cli-printing-press/commit/d0eebea1d8123dd2e66e73e439ceab3a2810495a))
+* **cli:** exclude generated code from printed CLI lint and drop dead helpers ([#4931](https://github.com/mvanhorn/cli-printing-press/issues/4931)) ([281c6b3](https://github.com/mvanhorn/cli-printing-press/commit/281c6b32838760688e498cd418b9c40b0311fe85))
+* **cli:** give no-store read dry-run JSON an action ([#4929](https://github.com/mvanhorn/cli-printing-press/issues/4929)) ([81c474d](https://github.com/mvanhorn/cli-printing-press/commit/81c474df8ff8175e402f4929f4197cb4e984712a))
+* **cli:** keep live-check probe binaries out of publish ([#4930](https://github.com/mvanhorn/cli-printing-press/issues/4930)) ([a4eb01c](https://github.com/mvanhorn/cli-printing-press/commit/a4eb01c2a83de124e85ccd597cc08ddf821650aa))
+* **cli:** label header params as header in tools-manifest ([#4944](https://github.com/mvanhorn/cli-printing-press/issues/4944)) ([723204d](https://github.com/mvanhorn/cli-printing-press/commit/723204dde4bd70ca01b5899c7419d079e9256644)), closes [#4942](https://github.com/mvanhorn/cli-printing-press/issues/4942)
+* **cli:** rebase absolute endpoint URLs onto an active BASE_URL override ([#4945](https://github.com/mvanhorn/cli-printing-press/issues/4945)) ([b252a8f](https://github.com/mvanhorn/cli-printing-press/commit/b252a8fe48264b8f8153f3fbb788b9f9cb01ada0))
+
+## [4.33.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.33.0...v4.33.1) (2026-10-06)
+
+
+### Bug Fixes
+
+* **cli:** classify no-auth HTTP 403 as refusal or API error ([#4922](https://github.com/mvanhorn/cli-printing-press/issues/4922)) ([14aab33](https://github.com/mvanhorn/cli-printing-press/commit/14aab3320d7c3bbf2453638676ad98c5b18a4359))
+* **cli:** close generator gaps from 4.32.5 reprints ([#4837](https://github.com/mvanhorn/cli-printing-press/issues/4837)) ([d0075e6](https://github.com/mvanhorn/cli-printing-press/commit/d0075e6c6e712b617e8fac20cfd8952794c39d70))
+* **cli:** do not auto-send OpenAPI optional parameter defaults ([#4884](https://github.com/mvanhorn/cli-printing-press/issues/4884)) ([f0acc67](https://github.com/mvanhorn/cli-printing-press/commit/f0acc67b3541deba8b2d3165c906536de0624dfa))
+* **cli:** exclude live search indexes from sync and read-only POSTs from import ([#4920](https://github.com/mvanhorn/cli-printing-press/issues/4920)) ([7f64f0c](https://github.com/mvanhorn/cli-printing-press/commit/7f64f0c01028b49824fd5e7dbad892324f102488))
+* **cli:** harden concurrent store writer test under load ([#4901](https://github.com/mvanhorn/cli-printing-press/issues/4901)) ([639a8b1](https://github.com/mvanhorn/cli-printing-press/commit/639a8b15dff725edd185d7f9b1d8d0b93fe85a95))
+* **cli:** honor per-operation security for split-token APIs ([#4896](https://github.com/mvanhorn/cli-printing-press/issues/4896)) ([63226c7](https://github.com/mvanhorn/cli-printing-press/commit/63226c764ad2c3921d881544d0eccccb2ce7756c))
+* **cli:** keep authored example and happy_args ids ([#4919](https://github.com/mvanhorn/cli-printing-press/issues/4919)) ([d7d3132](https://github.com/mvanhorn/cli-printing-press/commit/d7d31326368ca48ef60e174ef327fcb87d9a2669))
+* **cli:** keep declared JSON types for anyOf nullable body scalars ([#4881](https://github.com/mvanhorn/cli-printing-press/issues/4881)) ([ae34afd](https://github.com/mvanhorn/cli-printing-press/commit/ae34afdfebaccbf638221024b7d2974ae3db9884))
+* **cli:** make DeriveFlagCorrections idempotent across batch replay ([#4880](https://github.com/mvanhorn/cli-printing-press/issues/4880)) ([9acddff](https://github.com/mvanhorn/cli-printing-press/commit/9acddffba5d28fcf86d9a7c25b32ae9430cfeec7))
+* **cli:** omit non-canonical live transcripts and credential-bearing sniff samples ([#4918](https://github.com/mvanhorn/cli-printing-press/issues/4918)) ([4c72a0d](https://github.com/mvanhorn/cli-printing-press/commit/4c72a0dcbf990ea2c68b4d56181d62a72cdf1dce))
+* **cli:** put dry_run at top level on promoted mutation JSON ([#4883](https://github.com/mvanhorn/cli-printing-press/issues/4883)) ([234c04e](https://github.com/mvanhorn/cli-printing-press/commit/234c04eec0370c17a27debc939d3873acc1f98ea))
+* **cli:** sanitize cobratree alternation MCP property names ([#4924](https://github.com/mvanhorn/cli-printing-press/issues/4924)) ([4d76b23](https://github.com/mvanhorn/cli-printing-press/commit/4d76b23b7779b66fcf154ccaf9eb0646d0fd221f))
+* **cli:** send explicit false/0 on non-paginated GET and reject boolean stray positionals ([#4882](https://github.com/mvanhorn/cli-printing-press/issues/4882)) ([46e012d](https://github.com/mvanhorn/cli-printing-press/commit/46e012d3e78d368f4754e5a5d0d41cee944ddbc2))
+* **skills:** enforce min-binary-version before the version-check TTL ([#4894](https://github.com/mvanhorn/cli-printing-press/issues/4894)) ([10cf698](https://github.com/mvanhorn/cli-printing-press/commit/10cf698acaa06f6f4dcd0ae542dda6b40978fd8c))
+
+## [4.33.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.6...v4.33.0) (2026-10-01)
+
+
+### Features
+
+* **cli:** let operators approve one live happy path for paid novel commands ([#4872](https://github.com/mvanhorn/cli-printing-press/issues/4872)) ([4e93d3e](https://github.com/mvanhorn/cli-printing-press/commit/4e93d3e3f71034a95f56d1fee555dec4a38e8529))
+
+
+### Bug Fixes
+
+* **cli:** allow reserved hosts in novel examples ([#4865](https://github.com/mvanhorn/cli-printing-press/issues/4865)) ([bace063](https://github.com/mvanhorn/cli-printing-press/commit/bace063c289702500dc22a8736141d787f57f736))
+* **cli:** format numeric path examples without exponents ([#4861](https://github.com/mvanhorn/cli-printing-press/issues/4861)) ([8e36bba](https://github.com/mvanhorn/cli-printing-press/commit/8e36bbabf359ce256c1a9e0bcaae8b3130a3de0c))
+* **cli:** never replay paid submits, retry uploads, keep async job IDs on wait failure ([#4853](https://github.com/mvanhorn/cli-printing-press/issues/4853)) ([b8c3837](https://github.com/mvanhorn/cli-printing-press/commit/b8c38372abff2d772f062ba1ea98acaa26fe7d59))
+* **cli:** preserve auth preference through publish ([#4860](https://github.com/mvanhorn/cli-printing-press/issues/4860)) ([ba10777](https://github.com/mvanhorn/cli-printing-press/commit/ba10777b23ce775f0a143656e417d832bbf3e604))
+* **cli:** read URL-valued has_more fields as next links ([#4838](https://github.com/mvanhorn/cli-printing-press/issues/4838)) ([f07a6ba](https://github.com/mvanhorn/cli-printing-press/commit/f07a6babaf11b18cd9a6f9c9b8c28a2ad87f0c10))
+
+## [4.32.6](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.5...v4.32.6) (2026-09-28)
+
+
+### Bug Fixes
+
+* **cli:** block MCP write-sink flags outside the fixed name list ([#4821](https://github.com/mvanhorn/cli-printing-press/issues/4821)) ([0fc5409](https://github.com/mvanhorn/cli-printing-press/commit/0fc5409d8a6b78aa193ac3ed455305eb0e328180))
+* **cli:** declare typed-exit-codes on framework parents ([#4832](https://github.com/mvanhorn/cli-printing-press/issues/4832)) ([622e5f5](https://github.com/mvanhorn/cli-printing-press/commit/622e5f51b9486b997d83251db8619dcd9797d951)), closes [#4812](https://github.com/mvanhorn/cli-printing-press/issues/4812)
+* **cli:** migrate legacy parent-key store rows ([#4818](https://github.com/mvanhorn/cli-printing-press/issues/4818)) ([8e36366](https://github.com/mvanhorn/cli-printing-press/commit/8e3636699940d0e8aa2c4d75c0246100415bad65))
+* **cli:** omit live dogfood transcripts from published manuscripts ([#4808](https://github.com/mvanhorn/cli-printing-press/issues/4808)) ([bf63ec1](https://github.com/mvanhorn/cli-printing-press/commit/bf63ec12f97ff0976906c055db7052b1cf381bd4))
+* **cli:** reject novel features with unverified hosts ([#4804](https://github.com/mvanhorn/cli-printing-press/issues/4804)) ([68979a6](https://github.com/mvanhorn/cli-printing-press/commit/68979a6d8f9ea4f161aa1f3a9f6897154dd8e83f))
+* **cli:** stabilize csv, plain, agent, and quiet row output ([#4819](https://github.com/mvanhorn/cli-printing-press/issues/4819)) ([30fd819](https://github.com/mvanhorn/cli-printing-press/commit/30fd8194740f6dd3b8b09fc7139d1f60c71a3de0))
+* **cli:** stop false dogfood warnings for absent sync ([#4829](https://github.com/mvanhorn/cli-printing-press/issues/4829)) ([6fb9820](https://github.com/mvanhorn/cli-printing-press/commit/6fb9820ff556fc20e95ae52fed7b172ac45432f3))
+* **cli:** stop using novel-feature group headings as parent help ([#4820](https://github.com/mvanhorn/cli-printing-press/issues/4820)) ([39f25c3](https://github.com/mvanhorn/cli-printing-press/commit/39f25c31437731c55dd4ed5f452b7b0a19f0ffcc))
+* **cli:** thicken thin platform and teach list Shorts ([#4831](https://github.com/mvanhorn/cli-printing-press/issues/4831)) ([640438a](https://github.com/mvanhorn/cli-printing-press/commit/640438ad27edafebfd78162318190a51c3e73773))
+
+## [4.32.5](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.4...v4.32.5) (2026-09-25)
+
+
+### Bug Fixes
+
+* **cli:** accept templated auth token_url vars ([#4798](https://github.com/mvanhorn/cli-printing-press/issues/4798)) ([c52df32](https://github.com/mvanhorn/cli-printing-press/commit/c52df324644f83cea4007f43f192514ab51439e6))
+* **cli:** decode Accept-Encoding; guard redirects; merge envelopes ([#4789](https://github.com/mvanhorn/cli-printing-press/issues/4789)) ([1227f2a](https://github.com/mvanhorn/cli-printing-press/commit/1227f2aaf9db30013a3b1d69997eb9fc0fe0b978))
+* **cli:** framework commands honor --dry-run ([#4786](https://github.com/mvanhorn/cli-printing-press/issues/4786)) ([817a138](https://github.com/mvanhorn/cli-printing-press/commit/817a1385198b6c8af787bb74d9679790da2b1c07))
+* **cli:** harden cookie-auth doctor and download paths ([#4799](https://github.com/mvanhorn/cli-printing-press/issues/4799)) ([52fa706](https://github.com/mvanhorn/cli-printing-press/commit/52fa706dad50509b3b02b7e3df068397b2322cd2))
+* **cli:** honor resource-level id_field and syncable ([#4803](https://github.com/mvanhorn/cli-printing-press/issues/4803)) ([9268baa](https://github.com/mvanhorn/cli-printing-press/commit/9268baa7c0e30074ebcd5feaa46a81b5b52601e7))
+* **cli:** MCP widgets test sentinel + GOOS/GOARCH CLI lookup ([#4787](https://github.com/mvanhorn/cli-printing-press/issues/4787)) ([f2cb78f](https://github.com/mvanhorn/cli-printing-press/commit/f2cb78f1ac5f99ab796f81020d33f893386ee75b))
+* **cli:** preserve force hand-edits; --select tolerates dry-run ([#4768](https://github.com/mvanhorn/cli-printing-press/issues/4768)) ([737914c](https://github.com/mvanhorn/cli-printing-press/commit/737914c032c27fc94d2ac47c6e5430f9ae82d2ee))
+* **cli:** preserve nested request bodies at depth limit ([#4796](https://github.com/mvanhorn/cli-printing-press/issues/4796)) ([3d0f8e9](https://github.com/mvanhorn/cli-printing-press/commit/3d0f8e92fad15115a91cc9a3f030c334f3a96ff2))
+* **cli:** preserve publish/promote version, MCPB, attribution, and ledger ([#4790](https://github.com/mvanhorn/cli-printing-press/issues/4790)) ([f63d7c6](https://github.com/mvanhorn/cli-printing-press/commit/f63d7c6cc0bf6fe5b3bc8e94b9455961fc37e99b))
+* **cli:** synthesize Examples from requestBody ([#4788](https://github.com/mvanhorn/cli-printing-press/issues/4788)) ([a6fcee4](https://github.com/mvanhorn/cli-printing-press/commit/a6fcee4a80d57fb856e2ae2c5f85e6a30a0951e2))
+* **publish:** preserve packaged proof validation ([#4778](https://github.com/mvanhorn/cli-printing-press/issues/4778)) ([9239548](https://github.com/mvanhorn/cli-printing-press/commit/92395483d295dd06fb5bdc92658c5e1b08e82b97))
+
+## [4.32.4](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.3...v4.32.4) (2026-09-20)
+
+
+### Bug Fixes
+
+* **cli:** honor module_path_base; preserve shipcheck reports on republish ([#4765](https://github.com/mvanhorn/cli-printing-press/issues/4765)) ([6d10f81](https://github.com/mvanhorn/cli-printing-press/commit/6d10f81bca3a7a664c21c66574e64569a3fde866))
+* **cli:** MCP --db block, SQL value cap, recipe positional names ([#4767](https://github.com/mvanhorn/cli-printing-press/issues/4767)) ([86fa89b](https://github.com/mvanhorn/cli-printing-press/commit/86fa89b9ac7d4934fee69925b93225030755d040))
+* **cli:** phase5 marker path; backfill creator/category on publish ([#4769](https://github.com/mvanhorn/cli-printing-press/issues/4769)) ([9bfad36](https://github.com/mvanhorn/cli-printing-press/commit/9bfad3659d976bb0b1e474174c9540f42a35bbd9))
+* **cli:** roll back credentials when SaveTokens config write fails ([#4766](https://github.com/mvanhorn/cli-printing-press/issues/4766)) ([1857664](https://github.com/mvanhorn/cli-printing-press/commit/1857664372b6fba0f8bd9ecd844bb7e83e663bec))
+
+## [4.32.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.2...v4.32.3) (2026-09-19)
+
+
+### Bug Fixes
+
+* **cli:** bound the isolated printing-press GOCACHE so validate cannot ENOSPC ([#4731](https://github.com/mvanhorn/cli-printing-press/issues/4731)) ([0cae737](https://github.com/mvanhorn/cli-printing-press/commit/0cae737ff507b927c4d2e913252e676b487e8b97))
+* **cli:** classify typed rate-limit errors as exit 7 ([#4744](https://github.com/mvanhorn/cli-printing-press/issues/4744)) ([baecf6a](https://github.com/mvanhorn/cli-printing-press/commit/baecf6a0975216ae69fb985fea8c5f9d4b32402e))
+* **cli:** fail closed when dogfood/workflow-verify reports FAIL ([#4732](https://github.com/mvanhorn/cli-printing-press/issues/4732)) ([ebb9840](https://github.com/mvanhorn/cli-printing-press/commit/ebb984080f8a00bd15d412cc548684885c0e57d6))
+* **cli:** harden live-dogfood probing (examples, binary, dry-run JSON) ([#4735](https://github.com/mvanhorn/cli-printing-press/issues/4735)) ([6265a46](https://github.com/mvanhorn/cli-printing-press/commit/6265a467e6ec479685dc19a9df67ec8bf2244592))
+* **cli:** honest zero-coverage dogfood, emit deprecated, drop hollow api ([#4734](https://github.com/mvanhorn/cli-printing-press/issues/4734)) ([4bb9157](https://github.com/mvanhorn/cli-printing-press/commit/4bb91572a6bb446d4c97ed0aff0c9e2901d3e6b7))
+* **cli:** keep endpoint template vars across multi-spec merge ([#4727](https://github.com/mvanhorn/cli-printing-press/issues/4727)) ([df94e99](https://github.com/mvanhorn/cli-printing-press/commit/df94e99af2b2987ffe64b229cd75361539b1950e))
+* **cli:** make teach-family commands pass live dogfood as emitted ([#4733](https://github.com/mvanhorn/cli-printing-press/issues/4733)) ([e04f743](https://github.com/mvanhorn/cli-printing-press/commit/e04f7433fd6ab30ae9a6a6f427e0832262dda671))
+* **cli:** union client-credentials scopes across multi-spec merge ([#4729](https://github.com/mvanhorn/cli-printing-press/issues/4729)) ([a5a8083](https://github.com/mvanhorn/cli-printing-press/commit/a5a8083d468f14efb8b8f50af2fe3203ffb0cbc6)), closes [#4728](https://github.com/mvanhorn/cli-printing-press/issues/4728)
+
+## [4.32.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.1...v4.32.2) (2026-09-16)
+
+
+### Bug Fixes
+
+* **ci:** raise generator shard timeout and cut speculative fan-out ([#4710](https://github.com/mvanhorn/cli-printing-press/issues/4710)) ([5867580](https://github.com/mvanhorn/cli-printing-press/commit/586758043e190b03ddda040e1d2abe012e4c3f9e))
+* **cli:** bump golang.org/x/net safe floor for GO-2026-5942 ([#4663](https://github.com/mvanhorn/cli-printing-press/issues/4663)) ([f20fcff](https://github.com/mvanhorn/cli-printing-press/commit/f20fcff173c7921c861fe282d82aca0fc41acf32))
+* **cli:** chmod store files without dropping SQLite locks ([#4718](https://github.com/mvanhorn/cli-printing-press/issues/4718)) ([bb2346a](https://github.com/mvanhorn/cli-printing-press/commit/bb2346add05f53295ca884fb51682d4ddc92fbcd))
+* **cli:** classify HTML bodies as API errors without auth evidence ([#4719](https://github.com/mvanhorn/cli-printing-press/issues/4719)) ([95e4965](https://github.com/mvanhorn/cli-printing-press/commit/95e4965664d6b335db865ab345ad3af0209852eb))
+* **cli:** drop Surf from printed chrome transports ([#4716](https://github.com/mvanhorn/cli-printing-press/issues/4716)) ([d1ae430](https://github.com/mvanhorn/cli-printing-press/commit/d1ae4301fe77a8f324e36d4322d110d00830243a))
+* **cli:** emit anchored .gitignore and -trimpath builds ([#4631](https://github.com/mvanhorn/cli-printing-press/issues/4631)) ([c124faf](https://github.com/mvanhorn/cli-printing-press/commit/c124faf8d481a86ed674eb8fc76fa826eca8ce64))
+* **cli:** exit non-zero when --select matches nothing ([#4717](https://github.com/mvanhorn/cli-printing-press/issues/4717)) ([e22512b](https://github.com/mvanhorn/cli-printing-press/commit/e22512bd4f2c606f1b5295340ad41e4305b9c2fd))
+* **cli:** fix feedback/teach annotations and doctor gosec name ([#4648](https://github.com/mvanhorn/cli-printing-press/issues/4648)) ([2dde45a](https://github.com/mvanhorn/cli-printing-press/commit/2dde45afa3c08f4409760b74764eacb98723b3ce))
+* **cli:** honest empty csv/plain, which index, doctor HTML, promoted examples ([#4634](https://github.com/mvanhorn/cli-printing-press/issues/4634)) ([4b3847a](https://github.com/mvanhorn/cli-printing-press/commit/4b3847af4d4db02489ac32680c2ee2b0fc87bedf))
+* **cli:** infer browser-sniff requests from traffic, not responses ([#4689](https://github.com/mvanhorn/cli-printing-press/issues/4689)) ([231ad12](https://github.com/mvanhorn/cli-printing-press/commit/231ad12f106ad5f18de6800f51d21a7ff1ad3180))
+* **cli:** isolate generated config permission tests from real credentials ([#4688](https://github.com/mvanhorn/cli-printing-press/issues/4688)) ([5793f74](https://github.com/mvanhorn/cli-printing-press/commit/5793f745fa9876ac78272689196ade1237ff8292))
+* **cli:** keep explicit false/0 query params on paginated GETs ([#4720](https://github.com/mvanhorn/cli-printing-press/issues/4720)) ([c3db56f](https://github.com/mvanhorn/cli-printing-press/commit/c3db56fcb1adead67cc756a8b104bb223e95bd5d))
+* **cli:** keep framework Long help out of MCP catalog ([#4686](https://github.com/mvanhorn/cli-printing-press/issues/4686)) ([98707a5](https://github.com/mvanhorn/cli-printing-press/commit/98707a5ad4d7a3884ab1beffc7e7f693d7f37474))
+* **cli:** key HTML table rows through colspan/rowspan headers ([#4687](https://github.com/mvanhorn/cli-printing-press/issues/4687)) ([2fdddf0](https://github.com/mvanhorn/cli-printing-press/commit/2fdddf0b0df6e1eb93bc3f0f4171785824d0ab1e))
+* **cli:** lock promote runs ValidatePatchRecords ([#4630](https://github.com/mvanhorn/cli-printing-press/issues/4630)) ([8e8b276](https://github.com/mvanhorn/cli-printing-press/commit/8e8b276400d89c0299f0e706c426719accee70cc))
+* **cli:** make go install work on Go 1.27 ([#4649](https://github.com/mvanhorn/cli-printing-press/issues/4649)) ([102578c](https://github.com/mvanhorn/cli-printing-press/commit/102578c08cf1e99b0edf3f6426f37dc57f5f590d))
+* **cli:** omit unscored dimensions from grade caveat ([ac1f11b](https://github.com/mvanhorn/cli-printing-press/commit/ac1f11b8fc02528eec5fb45847cf478f31dd5ae3))
+* **cli:** omit unscored dimensions from scorecard caveats ([8243637](https://github.com/mvanhorn/cli-printing-press/commit/8243637edc59c3fc5ce87c534aa063c56c4a588c))
+* **cli:** preserve .git across generate --force ([#4646](https://github.com/mvanhorn/cli-printing-press/issues/4646)) ([c5cee5e](https://github.com/mvanhorn/cli-printing-press/commit/c5cee5ea3a46620b2d52926c0657d896ac545d05))
+* **cli:** preserve novel features across mcp-sync ([#4666](https://github.com/mvanhorn/cli-printing-press/issues/4666)) ([0878fb0](https://github.com/mvanhorn/cli-printing-press/commit/0878fb0d9e825abdb9f52d206fa3bd94b4a1cc8f))
+* **cli:** rebuild FTS5 with trigram so CJK substrings match ([#4690](https://github.com/mvanhorn/cli-printing-press/issues/4690)) ([a09ce68](https://github.com/mvanhorn/cli-printing-press/commit/a09ce683cb43bdfde3bd97c21df33d41de553ea9))
+* **cli:** regen-merge keep addNovelCommandIfAbsent registrations ([#4632](https://github.com/mvanhorn/cli-printing-press/issues/4632)) ([8a341f4](https://github.com/mvanhorn/cli-printing-press/commit/8a341f4ec4ca88d235bdfa6c6b93473fb10a41bd))
+* **cli:** skip typed non-zero dogfood exits ([#4676](https://github.com/mvanhorn/cli-printing-press/issues/4676)) ([64bf765](https://github.com/mvanhorn/cli-printing-press/commit/64bf7654809a282c72756821a5766218223e99d1))
+* **cli:** stop baking HAR resource ids into generated defaults ([#4667](https://github.com/mvanhorn/cli-printing-press/issues/4667)) ([075d098](https://github.com/mvanhorn/cli-printing-press/commit/075d0986642791db5ff490164fbefe7d112d14a6))
+* **cli:** stop generated test fixtures tripping publish secret scan ([#4664](https://github.com/mvanhorn/cli-printing-press/issues/4664)) ([a475090](https://github.com/mvanhorn/cli-printing-press/commit/a475090e1599f2d06f94ffb8624abbc70606d4f0))
+* **cli:** stop MCP flag smuggling and variadic argv collapse ([#4647](https://github.com/mvanhorn/cli-printing-press/issues/4647)) ([be378ad](https://github.com/mvanhorn/cli-printing-press/commit/be378adf964937cda1310006c44ea265a28003ff))
+* **cli:** stop selecting missing comm_health workflow template ([#4665](https://github.com/mvanhorn/cli-printing-press/issues/4665)) ([ffbde99](https://github.com/mvanhorn/cli-printing-press/commit/ffbde9923f539a8c013cf637d455236dc8a2fa0d))
+* **cli:** synthesize happy-args instead of TODO examples ([#4650](https://github.com/mvanhorn/cli-printing-press/issues/4650)) ([48082db](https://github.com/mvanhorn/cli-printing-press/commit/48082dbd14401cded04f6f8c0a5518e8168b65f4))
+* **cli:** validate learn ticker_patterns against playbook examples ([#4633](https://github.com/mvanhorn/cli-printing-press/issues/4633)) ([536e156](https://github.com/mvanhorn/cli-printing-press/commit/536e15657c68d19a4bc1359567a901bb58f1e980))
+* **generator:** harden resumable pagination checkpoints ([#4675](https://github.com/mvanhorn/cli-printing-press/issues/4675)) ([9372b50](https://github.com/mvanhorn/cli-printing-press/commit/9372b50b7c8f9c624d7afcba2a9f0361673072c0))
+
+## [4.32.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.32.0...v4.32.1) (2026-09-08)
+
+
+### Bug Fixes
+
+* **cli:** honest bearer auth format, novel creds, and JWT exp on status/doctor ([#4618](https://github.com/mvanhorn/cli-printing-press/issues/4618)) ([495350f](https://github.com/mvanhorn/cli-printing-press/commit/495350fef7bb05d32e26cc566cc95bd11af979d5))
+* **cli:** make browser-clearance auth login succeed as generated ([#4615](https://github.com/mvanhorn/cli-printing-press/issues/4615)) ([3215c1e](https://github.com/mvanhorn/cli-printing-press/commit/3215c1e7533bc3dc2da861f3cabb16dc3cc63a95))
+* **cli:** mcpb optional env defaults and honest MCP intent positionals ([#4617](https://github.com/mvanhorn/cli-printing-press/issues/4617)) ([7d05e40](https://github.com/mvanhorn/cli-printing-press/commit/7d05e401daeb4e5096d317e282aad3d287b5b890))
+* **cli:** read-only store opens and stop PreRun RW migration ([#4619](https://github.com/mvanhorn/cli-printing-press/issues/4619)) ([df7d298](https://github.com/mvanhorn/cli-printing-press/commit/df7d298369264f960b5b310a76ed440b37dfaa4b))
+* **cli:** skip sync/auto-refresh when required params unknown ([#4616](https://github.com/mvanhorn/cli-printing-press/issues/4616)) ([c134298](https://github.com/mvanhorn/cli-printing-press/commit/c134298dc1514e4558994ee35d28c635cdf3228d))
+* **skill:** detect installed skill drift after binary upgrades ([#4628](https://github.com/mvanhorn/cli-printing-press/issues/4628)) ([0260d68](https://github.com/mvanhorn/cli-printing-press/commit/0260d68603edcb7b5d5253c497fcfc67ae47ac43))
+
+## [4.32.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.7...v4.32.0) (2026-09-07)
+
+
+### Features
+
+* **skills:** make Printing Press phases progressive and resumable ([#3723](https://github.com/mvanhorn/cli-printing-press/issues/3723)) ([5a429c1](https://github.com/mvanhorn/cli-printing-press/commit/5a429c1da1bdff9e0ec8978cbd093a7b2cfd4743))
+
+
+### Bug Fixes
+
+* **ci:** keep conversation check green on fork review events ([#4599](https://github.com/mvanhorn/cli-printing-press/issues/4599)) ([2b2d2fe](https://github.com/mvanhorn/cli-printing-press/commit/2b2d2fee61b94555189f6834020449b3673906cf))
+* **cli:** accept x-tenant-env-var/x-path-template-env-vars at doc root ([#4573](https://github.com/mvanhorn/cli-printing-press/issues/4573)) ([79b74f2](https://github.com/mvanhorn/cli-printing-press/commit/79b74f2e947a4da78cc10185ff932d67447fc009))
+* **cli:** enable verify live mode from explicit --env-var ([#4606](https://github.com/mvanhorn/cli-printing-press/issues/4606)) ([6b9914b](https://github.com/mvanhorn/cli-printing-press/commit/6b9914bc9c861b4daabdedd7c92191e6b054b6fd))
+* **cli:** kebab-case auto-synthesized command examples ([#4558](https://github.com/mvanhorn/cli-printing-press/issues/4558)) ([6f52212](https://github.com/mvanhorn/cli-printing-press/commit/6f52212b1a349b51882a7a67768a7dff5778b637))
+* **cli:** keep verify --json stdout pure with --fix ([#4593](https://github.com/mvanhorn/cli-printing-press/issues/4593)) ([2546928](https://github.com/mvanhorn/cli-printing-press/commit/254692886ee19f8ebdbbe8a27ad9cd88fe508062)), closes [#4352](https://github.com/mvanhorn/cli-printing-press/issues/4352)
+* **cli:** keep which specificity from zeroing single-token leaves ([#4557](https://github.com/mvanhorn/cli-printing-press/issues/4557)) ([4daed52](https://github.com/mvanhorn/cli-printing-press/commit/4daed52b7ebaf0b413c6cb4545214130e1f76ab8))
+* **cli:** persist rotating refresh tokens across live dogfood ([#4594](https://github.com/mvanhorn/cli-printing-press/issues/4594)) ([92b601d](https://github.com/mvanhorn/cli-printing-press/commit/92b601dcb2c9050d4cca5dd381d661b0eeb2e5ca))
+* **cli:** prefer list response_path for sync resource unwrap ([#4595](https://github.com/mvanhorn/cli-printing-press/issues/4595)) ([032c0a2](https://github.com/mvanhorn/cli-printing-press/commit/032c0a2e2cf2b7581522aadb188c91dd5ad6a4af))
+* **cli:** redact learn query logs and stop shell interpolation ([#4560](https://github.com/mvanhorn/cli-printing-press/issues/4560)) ([160accf](https://github.com/mvanhorn/cli-printing-press/commit/160accf8a2d62392ae7805c767dc2f772c8f2629))
+* **cli:** report live provenance and document exit code 6 ([#4561](https://github.com/mvanhorn/cli-printing-press/issues/4561)) ([2b505d9](https://github.com/mvanhorn/cli-printing-press/commit/2b505d9ccd23196cddadafdd384f77cb5919138b))
+* **cli:** scrub JWT-form GitHub installation tokens ([#4607](https://github.com/mvanhorn/cli-printing-press/issues/4607)) ([d63da1e](https://github.com/mvanhorn/cli-printing-press/commit/d63da1ef71b4271460178bc0ed38b9194befa9cc))
+* **cli:** stop analytics group-by emitting Go nil string ([#4559](https://github.com/mvanhorn/cli-printing-press/issues/4559)) ([36b8063](https://github.com/mvanhorn/cli-printing-press/commit/36b8063069d6d1a133e9ad6f9669894a7dc5fe51))
+
+## [4.31.7](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.6...v4.31.7) (2026-09-04)
+
+
+### Bug Fixes
+
+* **cli:** align local reads, output modes, and which exits ([#4550](https://github.com/mvanhorn/cli-printing-press/issues/4550)) ([bb29246](https://github.com/mvanhorn/cli-printing-press/commit/bb29246f325fc09cecabb6c66d349feed723d756))
+* **cli:** align profiler IDField with store date rejection ([#4549](https://github.com/mvanhorn/cli-printing-press/issues/4549)) ([28fae7a](https://github.com/mvanhorn/cli-printing-press/commit/28fae7a2e399edc65b612978a431ecc4163a4cf6))
+* **cli:** bound MCP SQL execution time and row materialisation ([#4522](https://github.com/mvanhorn/cli-printing-press/issues/4522)) ([f9c3e16](https://github.com/mvanhorn/cli-printing-press/commit/f9c3e16754cede12fd29cb54bbef1398870a7e5c))
+* **cli:** do not silently sync a default-filtered slice as the whole resource ([#4524](https://github.com/mvanhorn/cli-printing-press/issues/4524)) ([2f65ebf](https://github.com/mvanhorn/cli-printing-press/commit/2f65ebfb5b830bdafa30d5344c4ac1f4b91c57b5))
+* **cli:** honor --deliver for binary responses ([#4547](https://github.com/mvanhorn/cli-printing-press/issues/4547)) ([199ae28](https://github.com/mvanhorn/cli-printing-press/commit/199ae286f6c102984245b0bc912d1583d87ea389))
+* **cli:** keep --all and empty --csv results complete ([#4548](https://github.com/mvanhorn/cli-printing-press/issues/4548)) ([9f7e107](https://github.com/mvanhorn/cli-printing-press/commit/9f7e107f45a3d41659a002e84b78b6ed92eaa07c))
+* **cli:** keep non-JSON resources out of default sync ([#4525](https://github.com/mvanhorn/cli-printing-press/issues/4525)) ([17c349e](https://github.com/mvanhorn/cli-printing-press/commit/17c349ecfad4facf996e6e934c3a5620c389ef47))
+* **cli:** reprint from current novel_features, not the last built set ([#4521](https://github.com/mvanhorn/cli-printing-press/issues/4521)) ([32d0c5a](https://github.com/mvanhorn/cli-printing-press/commit/32d0c5acc12f3a2dcfbf5abc5149f8d2e3f00022)), closes [#3532](https://github.com/mvanhorn/cli-printing-press/issues/3532)
+* **cli:** run clientHooks on generated MCP clients ([#4523](https://github.com/mvanhorn/cli-printing-press/issues/4523)) ([eaf73df](https://github.com/mvanhorn/cli-printing-press/commit/eaf73dfd6b6a9bf3d5851c2655bd8bb722fa2747))
+* **cli:** skill dry-run templates match writeDryRun ([#4546](https://github.com/mvanhorn/cli-printing-press/issues/4546)) ([2fec32e](https://github.com/mvanhorn/cli-printing-press/commit/2fec32e34d9f7400722cd59ecb68836dfddb39a8))
+
+## [4.31.6](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.5...v4.31.6) (2026-09-02)
+
+
+### Bug Fixes
+
+* **cli:** keep in-use imports and take fresh bodies on regen-merge ([#4505](https://github.com/mvanhorn/cli-printing-press/issues/4505)) ([042bdd3](https://github.com/mvanhorn/cli-printing-press/commit/042bdd3a6e0e05e54ef7a5c090f4ba298e132a4c))
+* **cli:** preserve hand-authored files on generate --force ([#4509](https://github.com/mvanhorn/cli-printing-press/issues/4509)) ([545122b](https://github.com/mvanhorn/cli-printing-press/commit/545122bc45deaa57b9f25d1edb66b1ccf28bc640))
+* **cli:** preserve hand-authored MCP behavior during mcp-sync ([#4507](https://github.com/mvanhorn/cli-printing-press/issues/4507)) ([ec23ea0](https://github.com/mvanhorn/cli-printing-press/commit/ec23ea0c54aae321f8ae779f01e674b32237990f))
+* **cli:** report lock stale only when the lock is actually stale ([#4506](https://github.com/mvanhorn/cli-printing-press/issues/4506)) ([e416dd4](https://github.com/mvanhorn/cli-printing-press/commit/e416dd45c0a39faebf0d8f5876d988992b374a39)), closes [#4468](https://github.com/mvanhorn/cli-printing-press/issues/4468)
+* **cli:** Windows auth remedy and cookies-file help ([#4508](https://github.com/mvanhorn/cli-printing-press/issues/4508)) ([49fbda4](https://github.com/mvanhorn/cli-printing-press/commit/49fbda4f4b1f4529db85e7e07bafccbafb12db21))
+
+## [4.31.5](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.4...v4.31.5) (2026-09-01)
+
+
+### Bug Fixes
+
+* **cli:** derive sync and auth hints from emitted capabilities ([#4487](https://github.com/mvanhorn/cli-printing-press/issues/4487)) ([93f2c90](https://github.com/mvanhorn/cli-printing-press/commit/93f2c90f1c2415cfcb5c6f6bbde5fb6ea1d50f92))
+* **cli:** honest doctor auth reporting and env advertising ([#4488](https://github.com/mvanhorn/cli-printing-press/issues/4488)) ([b15cae1](https://github.com/mvanhorn/cli-printing-press/commit/b15cae19ec543bef77aaa35caf17af2c950b8f1a))
+* **cli:** pin go directive to a library-safe floor ([#4485](https://github.com/mvanhorn/cli-printing-press/issues/4485)) ([5a1332f](https://github.com/mvanhorn/cli-printing-press/commit/5a1332f6048f3b64e11eef32b20af87e3e096661))
+* **cli:** stop GraphQL false-positives on description prose ([#4486](https://github.com/mvanhorn/cli-printing-press/issues/4486)) ([c6d4848](https://github.com/mvanhorn/cli-printing-press/commit/c6d48489fdfc2326682f9c817a15233264a19715))
+* **cli:** tenant cache key, runnable doctor reads, query-param dependents ([#4489](https://github.com/mvanhorn/cli-printing-press/issues/4489)) ([0282159](https://github.com/mvanhorn/cli-printing-press/commit/0282159de3a65e70b6be3cc4f55d953483b3f48a))
+
+## [4.31.4](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.3...v4.31.4) (2026-08-31)
+
+
+### Bug Fixes
+
+* **cli:** chmod legacy cache files on cache-hit reads ([#4471](https://github.com/mvanhorn/cli-printing-press/issues/4471)) ([2871d6b](https://github.com/mvanhorn/cli-printing-press/commit/2871d6be9e24621b3ba75e0669d85e662551d1bc))
+* **cli:** keep hand-corrected MCP command mirrors during dogfood ([#4439](https://github.com/mvanhorn/cli-printing-press/issues/4439)) ([f9a58df](https://github.com/mvanhorn/cli-printing-press/commit/f9a58df4fa54733678981b00deb1b13686a6bc31))
+* **cli:** keep novel implementations and fix novel hook order ([#4474](https://github.com/mvanhorn/cli-printing-press/issues/4474)) ([c08d3bc](https://github.com/mvanhorn/cli-printing-press/commit/c08d3bc274f95daf005729149a3765d1460e6b19))
+* **cli:** keep store upserts for id-less and detail-rich resources ([#4472](https://github.com/mvanhorn/cli-printing-press/issues/4472)) ([b0fb907](https://github.com/mvanhorn/cli-printing-press/commit/b0fb907fddbd35f4fd038b24bef66c1fff894b3f))
+* **cli:** recall identifier-only teaches and keep journal sessions ([#4443](https://github.com/mvanhorn/cli-printing-press/issues/4443)) ([71c6995](https://github.com/mvanhorn/cli-printing-press/commit/71c6995ff43c6e0a33ad84792dc00c13ac18ecf5))
+* **cli:** required-param guards honor resolved flag values ([#4473](https://github.com/mvanhorn/cli-printing-press/issues/4473)) ([107521a](https://github.com/mvanhorn/cli-printing-press/commit/107521a64cf764c68672c7f87a4a3f14dd7fa8be))
+* **cli:** set multipart file-part Content-Type from extension ([#4440](https://github.com/mvanhorn/cli-printing-press/issues/4440)) ([22bd536](https://github.com/mvanhorn/cli-printing-press/commit/22bd53640a048c62424f25f66665f1d53b02ee0a))
+* **cli:** tolerate vanished entries during --force fresh-tree backup ([#4475](https://github.com/mvanhorn/cli-printing-press/issues/4475)) ([3a397e2](https://github.com/mvanhorn/cli-printing-press/commit/3a397e2d3e1d65e098fdd70f4194f2c8ef1d0398))
+* **cli:** treat zero sync times as never synced ([#4426](https://github.com/mvanhorn/cli-printing-press/issues/4426)) ([d90249c](https://github.com/mvanhorn/cli-printing-press/commit/d90249cf97f53623e5084b7ba564861a499d1b2e))
+* **cli:** truncate on rune boundaries ([#4442](https://github.com/mvanhorn/cli-printing-press/issues/4442)) ([2951760](https://github.com/mvanhorn/cli-printing-press/commit/2951760c970818b689d9a5370c79e07b3b1226eb))
+* **cli:** wait for rate-limit budget instead of failing ([#4441](https://github.com/mvanhorn/cli-printing-press/issues/4441)) ([bdcda55](https://github.com/mvanhorn/cli-printing-press/commit/bdcda558102a9336bc25847a7cae909764c8d690))
+
+## [4.31.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.2...v4.31.3) (2026-08-30)
+
+
+### Bug Fixes
+
+* **cli:** apply --limit after HTML extraction, not on raw markup ([#4432](https://github.com/mvanhorn/cli-printing-press/issues/4432)) ([8719b83](https://github.com/mvanhorn/cli-printing-press/commit/8719b83dde10b3b7580d7ca527ed503d77c2f330))
+* **cli:** chmod rewritten cache files to 0600 and skip multipart file IO on --dry-run ([#4429](https://github.com/mvanhorn/cli-printing-press/issues/4429)) ([c9e942d](https://github.com/mvanhorn/cli-printing-press/commit/c9e942d12d476ec1c2b0f8e3a5c8c58380b82256)), closes [#4428](https://github.com/mvanhorn/cli-printing-press/issues/4428) [#4424](https://github.com/mvanhorn/cli-printing-press/issues/4424)
+* **cli:** derive manifest, MCPB, and SKILL auth env vars from the credentials the binary reads ([#4431](https://github.com/mvanhorn/cli-printing-press/issues/4431)) ([c5bd247](https://github.com/mvanhorn/cli-printing-press/commit/c5bd2474f76516bf09ac7f64e5dac8d16367faf4))
+* **cli:** expose a queryable bare id for parent-keyed typed tables ([#4434](https://github.com/mvanhorn/cli-printing-press/issues/4434)) ([1de9e66](https://github.com/mvanhorn/cli-printing-press/commit/1de9e66a3a3c2a979bd8064492dfba3cd67d2618))
+* **cli:** fail workflow archive when every resource errors ([#4410](https://github.com/mvanhorn/cli-printing-press/issues/4410)) ([28c43fa](https://github.com/mvanhorn/cli-printing-press/commit/28c43fa99ad1b74907a6dfd5c660b40704c52f08))
+* **cli:** normalize hyphenated parent FK for typed-table sync ([#4413](https://github.com/mvanhorn/cli-printing-press/issues/4413)) ([691921b](https://github.com/mvanhorn/cli-printing-press/commit/691921b6da5eceb76c4ba032706300b9901fd2b1))
+* **cli:** recognize camelCase stemUid as resource primary key ([#4412](https://github.com/mvanhorn/cli-printing-press/issues/4412)) ([fb3b43e](https://github.com/mvanhorn/cli-printing-press/commit/fb3b43efa184c69ba118368d05c30fe97dc29b67))
+* **cli:** seed POST-query sync first page with id-walk filter ([#4411](https://github.com/mvanhorn/cli-printing-press/issues/4411)) ([507f207](https://github.com/mvanhorn/cli-printing-press/commit/507f2071da5a96bfdf2ef5b13ecdfb7de093e8f7))
+* **cli:** stop --force reprint from keeping stale generated bodies ([#4430](https://github.com/mvanhorn/cli-printing-press/issues/4430)) ([4e3b7a3](https://github.com/mvanhorn/cli-printing-press/commit/4e3b7a3fc6088e29d51f711273feaa56a83ddc4f))
+* **cli:** use non-ticker alias fixture in learn teach test ([#4409](https://github.com/mvanhorn/cli-printing-press/issues/4409)) ([a3896a2](https://github.com/mvanhorn/cli-printing-press/commit/a3896a2866af7f638a9c600006336070bd85c29e))
+
+## [4.31.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.1...v4.31.2) (2026-08-28)
+
+
+### Bug Fixes
+
+* **auth:** pass Chrome cookie path via argv, not python -c ([#4362](https://github.com/mvanhorn/cli-printing-press/issues/4362)) ([8523d5a](https://github.com/mvanhorn/cli-printing-press/commit/8523d5ac55dbf01ac710060bd0ef95c86082c035)), closes [#4281](https://github.com/mvanhorn/cli-printing-press/issues/4281)
+* **auth:** same-origin redirect policy for OAuth token exchanges ([#4378](https://github.com/mvanhorn/cli-printing-press/issues/4378)) ([f3855b7](https://github.com/mvanhorn/cli-printing-press/commit/f3855b780535680cac89a54b58d955fd0d480dee))
+* **cli:** apply reserved-name gate to novel-feature command names ([#4298](https://github.com/mvanhorn/cli-printing-press/issues/4298)) ([6870e64](https://github.com/mvanhorn/cli-printing-press/commit/6870e640aff53c86e1962fb774a3420f17358f51))
+* **cli:** disambiguate collection vs item command stems ([#4294](https://github.com/mvanhorn/cli-printing-press/issues/4294)) ([62b8950](https://github.com/mvanhorn/cli-printing-press/commit/62b8950778b1c11bda8bd0b061bf7f03085a65b7))
+* **cli:** do not kill streaming transfers with the default timeout ([#4334](https://github.com/mvanhorn/cli-printing-press/issues/4334)) ([50ed53c](https://github.com/mvanhorn/cli-printing-press/commit/50ed53c89a76dbbc2d32cb793e71aa99112a5fe5))
+* **cli:** do not preserve files that reintroduce a fresh-generation build break ([#4300](https://github.com/mvanhorn/cli-printing-press/issues/4300)) ([6c9e737](https://github.com/mvanhorn/cli-printing-press/commit/6c9e7372c695d9b7c67b8595ac49fdc18c5c45dc))
+* **client:** bind cookie credentials to https canonical host for every token source ([#4363](https://github.com/mvanhorn/cli-printing-press/issues/4363)) ([ea85b49](https://github.com/mvanhorn/cli-printing-press/commit/ea85b490e79f850299b6c688efa2fb9e085aa4f9))
+* **client:** treat scheme as part of the origin before replaying auth credentials ([#4292](https://github.com/mvanhorn/cli-printing-press/issues/4292)) ([1eecefc](https://github.com/mvanhorn/cli-printing-press/commit/1eecefc4b9a9d1279e027614b765fefe4a177a63))
+* **cli:** extract items from map-keyed collections ([#4335](https://github.com/mvanhorn/cli-printing-press/issues/4335)) ([81d5a6b](https://github.com/mvanhorn/cli-printing-press/commit/81d5a6b65803d4a011299cb6167ca2f247f19113))
+* **cli:** fail loud when a JSON endpoint returns HTML ([#4391](https://github.com/mvanhorn/cli-printing-press/issues/4391)) ([a1494f3](https://github.com/mvanhorn/cli-printing-press/commit/a1494f36bfca21186943ec1ecec5ab986fb54679))
+* **cli:** keep env OAuth secrets out of config.toml ([#4393](https://github.com/mvanhorn/cli-printing-press/issues/4393)) ([e0e0107](https://github.com/mvanhorn/cli-printing-press/commit/e0e01070f0d1e35563d3a2145d7ffa2c536ef449))
+* **cli:** key response-path unwrap on resource+endpoint identity ([#4301](https://github.com/mvanhorn/cli-printing-press/issues/4301)) ([54360bd](https://github.com/mvanhorn/cli-printing-press/commit/54360bd9714e03b5189d2769e4bdf0324d8beb8c))
+* **cli:** normalize text spec checksums ([#4264](https://github.com/mvanhorn/cli-printing-press/issues/4264)) ([4bfd0ec](https://github.com/mvanhorn/cli-printing-press/commit/4bfd0eccce5cd252d55b5f1e99a305bb6cafc211))
+* **cli:** re-mint client_credentials on 401 and unwrap mutation-output envelopes ([#4392](https://github.com/mvanhorn/cli-printing-press/issues/4392)) ([3c9a017](https://github.com/mvanhorn/cli-printing-press/commit/3c9a017c92d69a0b64189a70c5c641980f2cacf0))
+* **cli:** rewrite go.mod and name tokens on publish rename ([#4333](https://github.com/mvanhorn/cli-printing-press/issues/4333)) ([1a4ece3](https://github.com/mvanhorn/cli-printing-press/commit/1a4ece3c849ba1affa1ad05431500d57acaf8fc4))
+* **cli:** send spec-declared query param defaults from sync ([#4343](https://github.com/mvanhorn/cli-printing-press/issues/4343)) ([2880827](https://github.com/mvanhorn/cli-printing-press/commit/2880827b458df48d9bcb38035930a99c1f3acb8a))
+* **cli:** skip JSON guard on binary response bodies ([#4293](https://github.com/mvanhorn/cli-printing-press/issues/4293)) ([ac1bd4a](https://github.com/mvanhorn/cli-printing-press/commit/ac1bd4abd3ebfbcfe909a2017602ec3df9f42215))
+* **cli:** warn or carry templated hand-edits on cross-spec --force ([#4299](https://github.com/mvanhorn/cli-printing-press/issues/4299)) ([f094593](https://github.com/mvanhorn/cli-printing-press/commit/f0945937066741b0027fba91ddd4da7d271d1c04))
+* **generator:** add missing Example to feedback command template ([#4290](https://github.com/mvanhorn/cli-printing-press/issues/4290)) ([bd9fab0](https://github.com/mvanhorn/cli-printing-press/commit/bd9fab0ab8955a310d73080e3ff2208212f09526))
+* **generator:** fail-closed mcp:read-only for GET RPCs without a mutation signal ([#4361](https://github.com/mvanhorn/cli-printing-press/issues/4361)) ([401a590](https://github.com/mvanhorn/cli-printing-press/commit/401a590827f7fb30dfe2fb724a135f7b985763fb))
+* **generator:** honor patch records across regen ([#4332](https://github.com/mvanhorn/cli-printing-press/issues/4332)) ([54ad99e](https://github.com/mvanhorn/cli-printing-press/commit/54ad99eb68385245f2cff1b3f7c7880813d84472))
+* **mcp,auth:** require HTTP MCP caller auth and stdin set-token ([#4360](https://github.com/mvanhorn/cli-printing-press/issues/4360)) ([f2dc1e5](https://github.com/mvanhorn/cli-printing-press/commit/f2dc1e5213656b47daaeab0e50cce08d588bf5d9))
+* **mcp:** include internal/config env reads in manifest operator declaration ([#4377](https://github.com/mvanhorn/cli-printing-press/issues/4377)) ([56e2e46](https://github.com/mvanhorn/cli-printing-press/commit/56e2e46b8decb11fcca246b7c6f45ec04250fe08))
+* **profiler:** stop using page-size defaults as sync pageSize ([#4380](https://github.com/mvanhorn/cli-printing-press/issues/4380)) ([86c6b3d](https://github.com/mvanhorn/cli-printing-press/commit/86c6b3d76b82705a8f872b4a72bf2166204970b4))
+* **store:** nested/id_/unusable record-ID resolution ([#4379](https://github.com/mvanhorn/cli-printing-press/issues/4379)) ([2c57c2e](https://github.com/mvanhorn/cli-printing-press/commit/2c57c2ed55002e48baae54c094b47e7c609ff09d))
+* **store:** stop concurrent-reader SIGBUS on WAL-index mmap ([#4359](https://github.com/mvanhorn/cli-printing-press/issues/4359)) ([74fea21](https://github.com/mvanhorn/cli-printing-press/commit/74fea21796b9ba76a206ca007133aa0ecf0770c5))
+* **sync:** honor per-endpoint base_url overrides ([#4331](https://github.com/mvanhorn/cli-printing-press/issues/4331)) ([3cd6cba](https://github.com/mvanhorn/cli-printing-press/commit/3cd6cba04899430a1cb2e4911de8d7270875c595))
+
+## [4.31.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.31.0...v4.31.1) (2026-08-19)
+
+
+### Bug Fixes
+
+* **cli:** keep POST read/search/list response bodies ([#4274](https://github.com/mvanhorn/cli-printing-press/issues/4274)) ([2fb6337](https://github.com/mvanhorn/cli-printing-press/commit/2fb6337b595fb39651b1bfbcf2de131dac44dcd6))
+* **cli:** pin golang.org/x/text above GO-2026-5970 ([#4268](https://github.com/mvanhorn/cli-printing-press/issues/4268)) ([993667e](https://github.com/mvanhorn/cli-printing-press/commit/993667e18296f91efab690b555881c10ae297340))
+* **cli:** send x-pp-sync-walker query-param parent keys ([#4271](https://github.com/mvanhorn/cli-printing-press/issues/4271)) ([61dd4bf](https://github.com/mvanhorn/cli-printing-press/commit/61dd4bfd82b5600f8d47c68f114145c0b6b59589)), closes [#3816](https://github.com/mvanhorn/cli-printing-press/issues/3816)
+* **cli:** treat HTTP 200 ok:false envelopes as sync failures ([#4269](https://github.com/mvanhorn/cli-printing-press/issues/4269)) ([8944db4](https://github.com/mvanhorn/cli-printing-press/commit/8944db4a81c1d1a67d99f5e52db9b96ae340e000)), closes [#3956](https://github.com/mvanhorn/cli-printing-press/issues/3956)
+
+## [4.31.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.30.3...v4.31.0) (2026-08-18)
+
+
+### Features
+
+* **skills:** cut retro always-loaded context by 93% ([#3776](https://github.com/mvanhorn/cli-printing-press/issues/3776)) ([625e876](https://github.com/mvanhorn/cli-printing-press/commit/625e876ef83e401de6938eb1fa898152b1a01d17))
+
+
+### Bug Fixes
+
+* **cli:** prune single-tenant mirrors; do not mark truncated walks complete. ([#4247](https://github.com/mvanhorn/cli-printing-press/issues/4247)) ([47bf39b](https://github.com/mvanhorn/cli-printing-press/commit/47bf39b4529c17e42b1ceae68cf50e2c2a341d69))
+* **cli:** skip MCP tools for sub-resource parent groups ([#4245](https://github.com/mvanhorn/cli-printing-press/issues/4245)) ([de5bd88](https://github.com/mvanhorn/cli-printing-press/commit/de5bd88432f4830bd1ba38c22a92c24650c4402e))
+* **cli:** wrap mutation bodies under spec resource root. ([#4246](https://github.com/mvanhorn/cli-printing-press/issues/4246)) ([3ab775b](https://github.com/mvanhorn/cli-printing-press/commit/3ab775be0125416309f705e4670041e321f98d66))
+
+## [4.30.3](https://github.com/mvanhorn/cli-printing-press/compare/v4.30.2...v4.30.3) (2026-08-17)
+
+
+### Bug Fixes
+
+* **cli:** accept object release ledger changes ([#4118](https://github.com/mvanhorn/cli-printing-press/issues/4118)) ([31f2436](https://github.com/mvanhorn/cli-printing-press/commit/31f2436e4b7dcc53e3c719b8669bf469a3d2065d))
+* **cli:** align auth set-token references with command surface ([#4198](https://github.com/mvanhorn/cli-printing-press/issues/4198)) ([6dc0cee](https://github.com/mvanhorn/cli-printing-press/commit/6dc0ceed579f0f6fa42af0ccc1f0313b02e24e6d))
+* **cli:** allow ungated MCP tenant gate ([#4171](https://github.com/mvanhorn/cli-printing-press/issues/4171)) ([9d274a9](https://github.com/mvanhorn/cli-printing-press/commit/9d274a9153c8c0de80657538ca944e46d68256ec))
+* **cli:** bind MCP HTTP to loopback by default ([#4192](https://github.com/mvanhorn/cli-printing-press/issues/4192)) ([142617f](https://github.com/mvanhorn/cli-printing-press/commit/142617fb4a7011f7b9a7947469f9abded1164af9))
+* **cli:** block MCP filesystem destination flags ([#4212](https://github.com/mvanhorn/cli-printing-press/issues/4212)) ([20d5058](https://github.com/mvanhorn/cli-printing-press/commit/20d505805c6de28cca2123207f3e7645662ac7f5))
+* **cli:** bound workflow archive and keep the store crash-safe ([#4206](https://github.com/mvanhorn/cli-printing-press/issues/4206)) ([1515265](https://github.com/mvanhorn/cli-printing-press/commit/151526547a96893232417ef7bd6dcc56989b85c0))
+* **cli:** bump Go floor to 1.26.6 ([#4155](https://github.com/mvanhorn/cli-printing-press/issues/4155)) ([f8b50c9](https://github.com/mvanhorn/cli-printing-press/commit/f8b50c9390b1b43e373264299546395f8344a703))
+* **cli:** clamp MCP code-orch search limit before slice. Closes [#3742](https://github.com/mvanhorn/cli-printing-press/issues/3742). ([#4223](https://github.com/mvanhorn/cli-printing-press/issues/4223)) ([808a986](https://github.com/mvanhorn/cli-printing-press/commit/808a9866424b8955d2c5de12d3afecbc77a5d485))
+* **cli:** collapse html error bodies ([#4183](https://github.com/mvanhorn/cli-printing-press/issues/4183)) ([7389a2f](https://github.com/mvanhorn/cli-printing-press/commit/7389a2f47ce07bf42499badc4dfaa82ac581e06b))
+* **cli:** correct novel scaffold safety hints ([#4172](https://github.com/mvanhorn/cli-printing-press/issues/4172)) ([023beb3](https://github.com/mvanhorn/cli-printing-press/commit/023beb35263bbd6c3899cf363bde7ec8c3293a8b))
+* **cli:** decouple agent mode from yes ([#4182](https://github.com/mvanhorn/cli-printing-press/issues/4182)) ([e20b65e](https://github.com/mvanhorn/cli-printing-press/commit/e20b65e05366981d7bcaa2e8f773e92eef2e8ca4))
+* **cli:** disable sqlite mmap to stop SIGBUS store corruption ([#4191](https://github.com/mvanhorn/cli-printing-press/issues/4191)) ([bd6c65e](https://github.com/mvanhorn/cli-printing-press/commit/bd6c65e6e8460ebd82a66a2d7a740bd619ca2ec8))
+* **cli:** encode path params as single segments ([#4184](https://github.com/mvanhorn/cli-printing-press/issues/4184)) ([d49c457](https://github.com/mvanhorn/cli-printing-press/commit/d49c457592c2f5579ea0c57a24df40bb7f36111e))
+* **cli:** fail sync integrity and hydration aliasing ([#4185](https://github.com/mvanhorn/cli-printing-press/issues/4185)) ([801de21](https://github.com/mvanhorn/cli-printing-press/commit/801de2134513cbceae17ffe277f5522fdf7587bb))
+* **cli:** guard shipcheck live mutations ([#4173](https://github.com/mvanhorn/cli-printing-press/issues/4173)) ([c63890c](https://github.com/mvanhorn/cli-printing-press/commit/c63890ca8603114367f0383bbbc571def8a5e6b0))
+* **cli:** handle auth-none generation metadata ([#4113](https://github.com/mvanhorn/cli-printing-press/issues/4113)) ([91fb730](https://github.com/mvanhorn/cli-printing-press/commit/91fb730a7e8898cfda630cfa793bef58d46efaf4))
+* **cli:** harden generated SQLite concurrency ([#4138](https://github.com/mvanhorn/cli-printing-press/issues/4138)) ([ee01a6e](https://github.com/mvanhorn/cli-printing-press/commit/ee01a6e66556080c0beeaf3243f3cce8a9787865))
+* **cli:** parse SQLite CURRENT_TIMESTAMP in ParseStoredTime ([#4224](https://github.com/mvanhorn/cli-printing-press/issues/4224)) ([813788f](https://github.com/mvanhorn/cli-printing-press/commit/813788f45defa60b0b7643f8a0b9a72517e00696))
+* **cli:** preserve .git on lock promote in-place ([#4194](https://github.com/mvanhorn/cli-printing-press/issues/4194)) ([5568e71](https://github.com/mvanhorn/cli-printing-press/commit/5568e7116f1a47a4cf2f2646241ae2e8052e9605))
+* **cli:** preserve compact and select projection payloads ([#4135](https://github.com/mvanhorn/cli-printing-press/issues/4135)) ([d74ddbf](https://github.com/mvanhorn/cli-printing-press/commit/d74ddbfa96bb205b43be968404e00d407e4ef11e))
+* **cli:** preserve generated pagination contracts ([#4115](https://github.com/mvanhorn/cli-printing-press/issues/4115)) ([fd69e7f](https://github.com/mvanhorn/cli-printing-press/commit/fd69e7f0135bea8889e825b86800d98344de7772))
+* **cli:** preserve mcp-sync intent parity and reject version skew ([#4146](https://github.com/mvanhorn/cli-printing-press/issues/4146)) ([8b2c361](https://github.com/mvanhorn/cli-printing-press/commit/8b2c361e37e50e6688ce21ac3bcdfd10a47c7432)), closes [#4134](https://github.com/mvanhorn/cli-printing-press/issues/4134)
+* **cli:** preserve OAuth bearer auth headers ([#4112](https://github.com/mvanhorn/cli-printing-press/issues/4112)) ([1a5f6ca](https://github.com/mvanhorn/cli-printing-press/commit/1a5f6cac7105fbdbfe722a1af4da72893a15dabf))
+* **cli:** preserve standalone force regen files ([#4174](https://github.com/mvanhorn/cli-printing-press/issues/4174)) ([4b3569f](https://github.com/mvanhorn/cli-printing-press/commit/4b3569f6b47539686a2b4e0cf16f3de890f3cade))
+* **cli:** preserve zero-valued integer query params ([#4143](https://github.com/mvanhorn/cli-printing-press/issues/4143)) ([5e77ac1](https://github.com/mvanhorn/cli-printing-press/commit/5e77ac1b1795ca9154f715f3c84eb1860a5bae6e))
+* **cli:** register novel framework commands and manifest entries ([#4139](https://github.com/mvanhorn/cli-printing-press/issues/4139)) ([a529a81](https://github.com/mvanhorn/cli-printing-press/commit/a529a81f148489005e5b518667ba3d0d93c6d425))
+* **cli:** repair credential load refusal and merge state ([#4205](https://github.com/mvanhorn/cli-printing-press/issues/4205)) ([1e8fe39](https://github.com/mvanhorn/cli-printing-press/commit/1e8fe3934fc3d0dd4f074287004f8d0633818fcb))
+* **cli:** route generated error output and preserve no-op semantics ([#4121](https://github.com/mvanhorn/cli-printing-press/issues/4121)) ([eae5b3d](https://github.com/mvanhorn/cli-printing-press/commit/eae5b3d70bf83038440e07e06b10f7a3d9c34fd9))
+* **cli:** sanitize insights similar FTS queries ([#4213](https://github.com/mvanhorn/cli-printing-press/issues/4213)) ([2b69deb](https://github.com/mvanhorn/cli-printing-press/commit/2b69deb5d2c9d738b7694e50ac7598ae3d37ab5d))
+* **cli:** scope browser credentials by host ([#4107](https://github.com/mvanhorn/cli-printing-press/issues/4107)) ([1a1a65f](https://github.com/mvanhorn/cli-printing-press/commit/1a1a65f1c9dfa71e971422d57ffa7c8b80688f71))
+* **cli:** scope the default store path to the credential ([#4204](https://github.com/mvanhorn/cli-printing-press/issues/4204)) ([c5bc30e](https://github.com/mvanhorn/cli-printing-press/commit/c5bc30e4423c04927cd385d27fbf1115b133f8fc))
+* **cli:** speed up generated Windows shellout tests ([#4119](https://github.com/mvanhorn/cli-printing-press/issues/4119)) ([781a1c7](https://github.com/mvanhorn/cli-printing-press/commit/781a1c77c86f234cecebbd537c6034b625effe85))
+* **cli:** stop name-keying records when a real identifier exists ([#4215](https://github.com/mvanhorn/cli-printing-press/issues/4215)) ([a6eb395](https://github.com/mvanhorn/cli-printing-press/commit/a6eb3950b032c7974f79ea194dc22775300db959))
+* **cli:** stop storing nested objects as sync rows ([#4226](https://github.com/mvanhorn/cli-printing-press/issues/4226)) ([9bac860](https://github.com/mvanhorn/cli-printing-press/commit/9bac8609f270d7a6f8d9ff130d4b6db739bc33ee))
+* **cli:** surface success-path CLI stderr to MCP clients ([#4225](https://github.com/mvanhorn/cli-printing-press/issues/4225)) ([8136196](https://github.com/mvanhorn/cli-printing-press/commit/813619660c7117a75a49ddc8142af488bf130d9e))
+* **cli:** treat unclassified dogfood commands as mutating ([#4193](https://github.com/mvanhorn/cli-printing-press/issues/4193)) ([ca3a6dd](https://github.com/mvanhorn/cli-printing-press/commit/ca3a6dd33ed4c087f319606bab09231bb6716be4))
+* **cli:** validate composed-auth login --chrome sessions ([#4207](https://github.com/mvanhorn/cli-printing-press/issues/4207)) ([6a54174](https://github.com/mvanhorn/cli-printing-press/commit/6a54174c5ea82fc0e34d0065c3d5d0bd5d450d88))
+* **cli:** wire stdin fixtures through verification ([#4136](https://github.com/mvanhorn/cli-printing-press/issues/4136)) ([a6923ce](https://github.com/mvanhorn/cli-printing-press/commit/a6923ceb253d4ee15562baa95b52f6fc462aa86b))
+* **skills:** refuse physical side effects under every harness ([#4203](https://github.com/mvanhorn/cli-printing-press/issues/4203)) ([a5400a4](https://github.com/mvanhorn/cli-printing-press/commit/a5400a4627ceddb15c9057d99c8fa9dcf13d239e))
+* **windows:** generated CLIs could neither build nor test on Windows ([#4106](https://github.com/mvanhorn/cli-printing-press/issues/4106)) ([deb0b07](https://github.com/mvanhorn/cli-printing-press/commit/deb0b070f7672e4a892164d716fa75c850e4f5ee))
+
+## [4.30.2](https://github.com/mvanhorn/cli-printing-press/compare/v4.30.1...v4.30.2) (2026-08-11)
+
+
+### Bug Fixes
+
+* **cli:** align dogfood coverage with Cobra semantics ([#4024](https://github.com/mvanhorn/cli-printing-press/issues/4024)) ([b1b17fd](https://github.com/mvanhorn/cli-printing-press/commit/b1b17fdd74299a100d98275afb2babc10a5103ed))
+* **cli:** bump mark3labs/mcp-go template pin to v0.57.0 ([#4050](https://github.com/mvanhorn/cli-printing-press/issues/4050)) ([904fa58](https://github.com/mvanhorn/cli-printing-press/commit/904fa58511cda3baaecb5496d91ae266f7977c8f))
+* **cli:** count helper-registered novel commands ([#4018](https://github.com/mvanhorn/cli-printing-press/issues/4018)) ([516f870](https://github.com/mvanhorn/cli-printing-press/commit/516f8702a9c9bf44a91f28569c027cf196069a9e))
+* **cli:** derive generated examples from API models ([#4057](https://github.com/mvanhorn/cli-printing-press/issues/4057)) ([fd57db4](https://github.com/mvanhorn/cli-printing-press/commit/fd57db43371ea588f87dd6943e82a547ceaae118))
+* **cli:** emit valid Windows SQLite file URIs ([#4031](https://github.com/mvanhorn/cli-printing-press/issues/4031)) ([86b8ce0](https://github.com/mvanhorn/cli-printing-press/commit/86b8ce0604da3320624d1664679f68ed472524be))
+* **cli:** harden generated credential writes ([#4028](https://github.com/mvanhorn/cli-printing-press/issues/4028)) ([e09c898](https://github.com/mvanhorn/cli-printing-press/commit/e09c898a733418b4418b9d7ba6d591a1a85dd089))
+* **cli:** honor generated sync pagination contracts ([#4062](https://github.com/mvanhorn/cli-printing-press/issues/4062)) ([99d1fb3](https://github.com/mvanhorn/cli-printing-press/commit/99d1fb34883de00e6a9b4a29dedd01e1705a5861))
+* **cli:** make default User-Agent overridable via &lt;ENV_PREFIX&gt;_USER_AGENT ([#4006](https://github.com/mvanhorn/cli-printing-press/issues/4006)) ([c06697a](https://github.com/mvanhorn/cli-printing-press/commit/c06697a890c3730899e04b4a8e2c3e2f3393a470))
+* **cli:** preserve multi-spec merge integrity ([#4059](https://github.com/mvanhorn/cli-printing-press/issues/4059)) ([6230ab6](https://github.com/mvanhorn/cli-printing-press/commit/6230ab6238ae24847c3c486a771ae776c8662406))
+* **cli:** prevent silent pagination truncation ([#4026](https://github.com/mvanhorn/cli-printing-press/issues/4026)) ([b230409](https://github.com/mvanhorn/cli-printing-press/commit/b230409226e32616403048ffad71da9ce34cf22d))
+* **cli:** protect auth-destructive GET dogfood probes ([#4017](https://github.com/mvanhorn/cli-printing-press/issues/4017)) ([7169348](https://github.com/mvanhorn/cli-printing-press/commit/7169348927ca7b35530329047a6468824c4bfae0))
+* **cli:** redact live dogfood auth samples ([#4055](https://github.com/mvanhorn/cli-printing-press/issues/4055)) ([64a1368](https://github.com/mvanhorn/cli-printing-press/commit/64a1368ce1b68d3f63944390dc40410ac03fc315))
+* **cli:** repair generated which scoring ([#4056](https://github.com/mvanhorn/cli-printing-press/issues/4056)) ([c87935a](https://github.com/mvanhorn/cli-printing-press/commit/c87935a56da525442cb1befb096ae7c7ea86bcc1))
+* **cli:** validate go.mod module path and surface Greptile gate contract ([#4049](https://github.com/mvanhorn/cli-printing-press/issues/4049)) ([9be6a75](https://github.com/mvanhorn/cli-printing-press/commit/9be6a750fb1a5af91413c3d9b4211fef7014f8f7))
+* **dogfood:** parse backslash-continuation example blocks as one command ([#4013](https://github.com/mvanhorn/cli-printing-press/issues/4013)) ([da28789](https://github.com/mvanhorn/cli-printing-press/commit/da287893e17b64c4bcfabb1d05c38f911ed5d6e6))
+* **generator:** make internal/platform permission checks portable to Windows ([#3995](https://github.com/mvanhorn/cli-printing-press/issues/3995)) ([d2dc9b4](https://github.com/mvanhorn/cli-printing-press/commit/d2dc9b4fb64190acb348e502703c8712bce241ef))
+* **generator:** pick docs examples by method, not alphabetical order ([#3998](https://github.com/mvanhorn/cli-printing-press/issues/3998)) ([8c112a2](https://github.com/mvanhorn/cli-printing-press/commit/8c112a2ad1c5ed7118f4d968a09b24ab42fdb0ab))
+* **generator:** scope cursor zero-strip exemption to offset pagination ([#4003](https://github.com/mvanhorn/cli-printing-press/issues/4003)) ([eab2f62](https://github.com/mvanhorn/cli-printing-press/commit/eab2f62935c062f6553a5dd5298148594f733541))
+* **openapi:** classify array-root multipart bodies so file upload works ([#3999](https://github.com/mvanhorn/cli-printing-press/issues/3999)) ([f34bed6](https://github.com/mvanhorn/cli-printing-press/commit/f34bed644dc23c1d2fc4d40cceb8254e15c5b20b))
+* **polish:** count _test.go references and compile test binaries before verifying ([#3996](https://github.com/mvanhorn/cli-printing-press/issues/3996)) ([ccfd51d](https://github.com/mvanhorn/cli-printing-press/commit/ccfd51d97bc36f7207a90ed59e665ec49a06134a))
+* **schema:** make phase5-acceptance schema describe what the runner emits ([#3997](https://github.com/mvanhorn/cli-printing-press/issues/3997)) ([c309253](https://github.com/mvanhorn/cli-printing-press/commit/c309253680501b84fbdc53a15e12522089b316d7))
+* **skills:** harden retro artifact upload gates ([#4079](https://github.com/mvanhorn/cli-printing-press/issues/4079)) ([b68142d](https://github.com/mvanhorn/cli-printing-press/commit/b68142db8d9453109ab5151e7dc873ab8c1ee35d))
+
+## [4.30.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.30.0...v4.30.1) (2026-08-02)
+
+
+### Bug Fixes
+
+* **cli:** align generated auth diagnostics ([#3934](https://github.com/mvanhorn/cli-printing-press/issues/3934)) ([748c6dc](https://github.com/mvanhorn/cli-printing-press/commit/748c6dc0c0014331134fb9a6f69ebf969ebf7b53))
+* **cli:** bind scorer proofs to fresh source ([#3928](https://github.com/mvanhorn/cli-printing-press/issues/3928)) ([8f03678](https://github.com/mvanhorn/cli-printing-press/commit/8f0367836ecf29854f11bf3000bfdd1b42ceb6f1))
+* **cli:** classify DNS failures and expose typed rate-limit errors ([#3919](https://github.com/mvanhorn/cli-printing-press/issues/3919)) ([b8a95a8](https://github.com/mvanhorn/cli-printing-press/commit/b8a95a85f5e751931994e1961f39a104a111eb05))
+* **cli:** classify GET mutations safely ([#3929](https://github.com/mvanhorn/cli-printing-press/issues/3929)) ([69bf9bb](https://github.com/mvanhorn/cli-printing-press/commit/69bf9bb58a684315604fe61da6fb498d13a0fe9d))
+* **cli:** handle generated collection envelopes consistently ([#3920](https://github.com/mvanhorn/cli-printing-press/issues/3920)) ([04b9208](https://github.com/mvanhorn/cli-printing-press/commit/04b92085b2b60387b68d58e4524c231b1cb732d6))
+* **cli:** harden happy-path argv handling ([#3926](https://github.com/mvanhorn/cli-printing-press/issues/3926)) ([8887152](https://github.com/mvanhorn/cli-printing-press/commit/8887152487a3e057a09cb3fd75d89fa3fc7205a7))
+* **cli:** preserve sync watermarks across pagination caps ([#3932](https://github.com/mvanhorn/cli-printing-press/issues/3932)) ([23fdeb4](https://github.com/mvanhorn/cli-printing-press/commit/23fdeb445133fc6a79e7f5a99e8825eca1f6c7a7))
+* **cli:** preserve unverified scorer coverage ([#3933](https://github.com/mvanhorn/cli-printing-press/issues/3933)) ([f41c5c8](https://github.com/mvanhorn/cli-printing-press/commit/f41c5c829fb748b1acbb6d16716ad56aa66ff619))
+* **cli:** remove generated 1Password resolver coupling ([#3915](https://github.com/mvanhorn/cli-printing-press/issues/3915)) ([4b2640f](https://github.com/mvanhorn/cli-printing-press/commit/4b2640f26f5a2ad5f38fb78099ddd721863048ab))
+* **cli:** stabilize live-check binary lifecycle ([#3921](https://github.com/mvanhorn/cli-printing-press/issues/3921)) ([7b0461f](https://github.com/mvanhorn/cli-printing-press/commit/7b0461faff64e5bff47528d6fb74bd431c613ab0))
+* **skills:** migrate retro issue taxonomy labels ([#3937](https://github.com/mvanhorn/cli-printing-press/issues/3937)) ([2fab24e](https://github.com/mvanhorn/cli-printing-press/commit/2fab24eb167bc2e8a76467fca9dd1689ba4138ef))
+
+## [4.30.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.29.0...v4.30.0) (2026-08-01)
+
+
+### Features
+
+* **platform:** enforce fleet output semantics ([#3687](https://github.com/mvanhorn/cli-printing-press/issues/3687)) ([0e72412](https://github.com/mvanhorn/cli-printing-press/commit/0e724120277ce6bc52204d7f24014adce0947b4e))
+* **platform:** generate multitenancy runtime core ([#3682](https://github.com/mvanhorn/cli-printing-press/issues/3682)) ([ae1f46b](https://github.com/mvanhorn/cli-printing-press/commit/ae1f46bafca1bc32417c678d4cfc9bab8dced19e))
+
+
+### Bug Fixes
+
+* **cli:** anchor scorer target paths and research discovery ([#3872](https://github.com/mvanhorn/cli-printing-press/issues/3872)) ([4256474](https://github.com/mvanhorn/cli-printing-press/commit/425647444c4dcc894053fd0275eb690a00bf0a8f))
+* **cli:** annotate generated MCP safety metadata ([#3885](https://github.com/mvanhorn/cli-printing-press/issues/3885)) ([45633b0](https://github.com/mvanhorn/cli-printing-press/commit/45633b0adcb5d94c0c9fd5de56b586c447845d1b))
+* **cli:** bound decompressed size in crowd-sniff tarball extraction ([#3787](https://github.com/mvanhorn/cli-printing-press/issues/3787)) ([20dabea](https://github.com/mvanhorn/cli-printing-press/commit/20dabeab4e43261afca175425c120b446fef3b2b))
+* **cli:** classify vendor 401s as credential skips in live dogfood ([#3831](https://github.com/mvanhorn/cli-printing-press/issues/3831)) ([01782e5](https://github.com/mvanhorn/cli-printing-press/commit/01782e52053c166787659013a881e34dced11071))
+* **cli:** complete novel data-source declarations ([#3719](https://github.com/mvanhorn/cli-printing-press/issues/3719)) ([a9b35ee](https://github.com/mvanhorn/cli-printing-press/commit/a9b35eefef99a812ed0c67586047f75cecf5389d))
+* **cli:** correct inaccurate generated help text ([#3811](https://github.com/mvanhorn/cli-printing-press/issues/3811)) ([727f8bf](https://github.com/mvanhorn/cli-printing-press/commit/727f8bf9f1bf23383c75b11701f3df220fc2e86c))
+* **cli:** correct live dogfood evidence and fixture verdicts ([#3878](https://github.com/mvanhorn/cli-printing-press/issues/3878)) ([2c9328c](https://github.com/mvanhorn/cli-printing-press/commit/2c9328cd157a4eeb01614ddb5291e2c3cef5092f))
+* **cli:** disambiguate colliding dependent resources ([#3770](https://github.com/mvanhorn/cli-printing-press/issues/3770)) ([4efaabb](https://github.com/mvanhorn/cli-printing-press/commit/4efaabbf4c77662eadbf9741efa670d022b8d92f))
+* **cli:** emit JSON dry-run envelope from learn-loop commands ([#3832](https://github.com/mvanhorn/cli-printing-press/issues/3832)) ([84f5a52](https://github.com/mvanhorn/cli-printing-press/commit/84f5a52d286239ee06f5b19565671be02fe7d7e0))
+* **cli:** emit runnable command examples ([#3722](https://github.com/mvanhorn/cli-printing-press/issues/3722)) ([dbe6a62](https://github.com/mvanhorn/cli-printing-press/commit/dbe6a624d02269d601d3e75a4e78bd9474f2002c))
+* **cli:** emit sync since-filter in UTC (Z), not a local offset ([#3672](https://github.com/mvanhorn/cli-printing-press/issues/3672)) ([fae90f6](https://github.com/mvanhorn/cli-printing-press/commit/fae90f6f348a8dbe20511c2ce3a3ab6f97c55add))
+* **cli:** generate complete Basic credential tests ([#3724](https://github.com/mvanhorn/cli-printing-press/issues/3724)) ([9a539cb](https://github.com/mvanhorn/cli-printing-press/commit/9a539cb2a624b9a6d6d7323a2fee5d349a275ad4))
+* **cli:** hide credential suffixes in generated redaction ([#3875](https://github.com/mvanhorn/cli-printing-press/issues/3875)) ([c1b6bdb](https://github.com/mvanhorn/cli-printing-press/commit/c1b6bdbb27d8488d15ed38baf0674c4c98d29521))
+* **cli:** honor non-JSON request and response media types ([#3754](https://github.com/mvanhorn/cli-printing-press/issues/3754)) ([ac2ed6d](https://github.com/mvanhorn/cli-printing-press/commit/ac2ed6de07778736c165c2377c64202610ae4001))
+* **cli:** isolate explicit config credentials ([#3771](https://github.com/mvanhorn/cli-printing-press/issues/3771)) ([e3bcfb2](https://github.com/mvanhorn/cli-printing-press/commit/e3bcfb29795faeee030e618845e8e05c1479b305))
+* **cli:** isolate generated tests from real home paths ([#3874](https://github.com/mvanhorn/cli-printing-press/issues/3874)) ([b0ed85d](https://github.com/mvanhorn/cli-printing-press/commit/b0ed85d13424dc77c160c12adc99d2cd879b4e79))
+* **cli:** JSON-string body params send the decoded value, not the raw flag string ([#3812](https://github.com/mvanhorn/cli-printing-press/issues/3812)) ([c4d2fc0](https://github.com/mvanhorn/cli-printing-press/commit/c4d2fc0b0332ffab680fd5f0fe7fdee3d63c1dfb))
+* **cli:** make generated synonym registration race-safe ([#3752](https://github.com/mvanhorn/cli-printing-press/issues/3752)) ([4dfbcab](https://github.com/mvanhorn/cli-printing-press/commit/4dfbcabd4d12ddc88fb3af5a49b9956d0291963d))
+* **cli:** narrow Cloudflare HTML challenge detection ([#3717](https://github.com/mvanhorn/cli-printing-press/issues/3717)) ([1b0611a](https://github.com/mvanhorn/cli-printing-press/commit/1b0611a7d9f1e5c255f31815d06479c9ffd3f9e2))
+* **cli:** normalize response envelopes before pagination ([#3862](https://github.com/mvanhorn/cli-printing-press/issues/3862)) ([aaa2cca](https://github.com/mvanhorn/cli-printing-press/commit/aaa2ccae55e0b2c87761c639362d8dc6202d8386))
+* **cli:** preserve CLI and MCP command reachability ([#3731](https://github.com/mvanhorn/cli-printing-press/issues/3731)) ([1669d17](https://github.com/mvanhorn/cli-printing-press/commit/1669d176e1309c40b813334c5b4412c107368d6a))
+* **cli:** preserve declared request parameters ([#3867](https://github.com/mvanhorn/cli-printing-press/issues/3867)) ([ea20450](https://github.com/mvanhorn/cli-printing-press/commit/ea204500a17f403f63badf7fd8cffd0f094fd6cf))
+* **cli:** preserve deep hierarchy sync identity ([#3729](https://github.com/mvanhorn/cli-printing-press/issues/3729)) ([973d760](https://github.com/mvanhorn/cli-printing-press/commit/973d760cced23bdeadcf8056e0685f7f118a9f79))
+* **cli:** preserve dry-run read provenance and cache boundaries ([#3769](https://github.com/mvanhorn/cli-printing-press/issues/3769)) ([775feb8](https://github.com/mvanhorn/cli-printing-press/commit/775feb8a6c8bcb798ca81a9edc590cac3849d312))
+* **cli:** preserve empty-result output formats ([#3863](https://github.com/mvanhorn/cli-printing-press/issues/3863)) ([8909c21](https://github.com/mvanhorn/cli-printing-press/commit/8909c219efe1bcd60bde18980cbbaa62e29fc7b3))
+* **cli:** preserve generated workflow boundaries ([#3877](https://github.com/mvanhorn/cli-printing-press/issues/3877)) ([5d542c4](https://github.com/mvanhorn/cli-printing-press/commit/5d542c42b1348341f4f6dff08cf6539a7d64a34d))
+* **cli:** preserve lock promote artifacts ([#3887](https://github.com/mvanhorn/cli-printing-press/issues/3887)) ([b09c786](https://github.com/mvanhorn/cli-printing-press/commit/b09c7864f8ec9a401225ea86511f9b50f1432730))
+* **cli:** preserve novel command reachability ([#3886](https://github.com/mvanhorn/cli-printing-press/issues/3886)) ([cf5b57a](https://github.com/mvanhorn/cli-printing-press/commit/cf5b57ae4b941f8dafa86aa0a2b582b4ebdc0532))
+* **cli:** preserve pagination response declarations ([#3890](https://github.com/mvanhorn/cli-printing-press/issues/3890)) ([0371213](https://github.com/mvanhorn/cli-printing-press/commit/03712132717bb98b08f59120ccebaee3f8d09d75))
+* **cli:** prevent derived command surface collisions ([#3757](https://github.com/mvanhorn/cli-printing-press/issues/3757)) ([ecddccf](https://github.com/mvanhorn/cli-printing-press/commit/ecddccf91cd857d6facf340f89dc82435808552b))
+* **cli:** prevent docs-scraper endpoint-name collisions from dropping routes ([#3789](https://github.com/mvanhorn/cli-printing-press/issues/3789)) ([6192b39](https://github.com/mvanhorn/cli-printing-press/commit/6192b397027feec07662fc7a93c3cd40493045b8))
+* **cli:** recognize MongoDB _id as a stable store identifier ([#3895](https://github.com/mvanhorn/cli-printing-press/issues/3895)) ([473ecd5](https://github.com/mvanhorn/cli-printing-press/commit/473ecd51204981f1965986e6bae371fce3b7cc21))
+* **cli:** reject HTTPS-to-HTTP redirects when fetching crowd-sniff tarballs ([#3788](https://github.com/mvanhorn/cli-printing-press/issues/3788)) ([f324f79](https://github.com/mvanhorn/cli-printing-press/commit/f324f7926bac2951d269c898ed75763078064328))
+* **cli:** reject unusable auth declarations ([#3728](https://github.com/mvanhorn/cli-printing-press/issues/3728)) ([471a3c3](https://github.com/mvanhorn/cli-printing-press/commit/471a3c3fb227092ad407e66871592928c4775d13))
+* **cli:** sandbox generated tests and verify the sandbox holds ([#3692](https://github.com/mvanhorn/cli-printing-press/issues/3692)) ([6ac616f](https://github.com/mvanhorn/cli-printing-press/commit/6ac616f02adc5479373e55cad0f72344e66f22fe)), closes [#3690](https://github.com/mvanhorn/cli-printing-press/issues/3690)
+* **cli:** sanitize MCP property keys and emit deepObject query params ([#3825](https://github.com/mvanhorn/cli-printing-press/issues/3825)) ([4790085](https://github.com/mvanhorn/cli-printing-press/commit/4790085a00b7eed904d42c6f3b5c2897c878000a))
+* **cli:** scaffold Google service-account JWT bearer auth ([#3865](https://github.com/mvanhorn/cli-printing-press/issues/3865)) ([ff27ab1](https://github.com/mvanhorn/cli-printing-press/commit/ff27ab187ef797a9a4cc1c3a3f5e4ee3fd17addd))
+* **cli:** stop doctor from reporting an unverifiable credential probe as ok ([#3716](https://github.com/mvanhorn/cli-printing-press/issues/3716)) ([be3a0df](https://github.com/mvanhorn/cli-printing-press/commit/be3a0df1a94e59f2f0c44d80f0afb322fdc865ab))
+* **cli:** tolerate npm download response shapes ([#3883](https://github.com/mvanhorn/cli-printing-press/issues/3883)) ([deb13ad](https://github.com/mvanhorn/cli-printing-press/commit/deb13ada8cb613e0339339cf463fd63f4538b3fe))
+* **cli:** validate generated unit tests ([#3748](https://github.com/mvanhorn/cli-printing-press/issues/3748)) ([9cb9fe6](https://github.com/mvanhorn/cli-printing-press/commit/9cb9fe6940e60153bdbf041f2a4f159cc77d5442))
+* **generator:** owner-only DACL on emitted testenv sandbox for Windows ([#3855](https://github.com/mvanhorn/cli-printing-press/issues/3855)) ([67eb007](https://github.com/mvanhorn/cli-printing-press/commit/67eb007c1845b2ddbdaa568d48008d14b598e594))
+* **generator:** propagate export flush and sync SaveSyncState errors ([#3857](https://github.com/mvanhorn/cli-printing-press/issues/3857)) ([a749125](https://github.com/mvanhorn/cli-printing-press/commit/a7491259a21cf768f98f3cb0ca64f34b13dda84e))
+* **generator:** reject malformed cookie imports ([#3707](https://github.com/mvanhorn/cli-printing-press/issues/3707)) ([7cd1cf6](https://github.com/mvanhorn/cli-printing-press/commit/7cd1cf6fc1b894776ac7495a0f82e9cc0276eeee))
+* **generator:** stat real default DB path in teach isolation test ([#3856](https://github.com/mvanhorn/cli-printing-press/issues/3856)) ([0be6b79](https://github.com/mvanhorn/cli-printing-press/commit/0be6b79528cacb8cbd7b01fec44685f03c9373d2)), closes [#3853](https://github.com/mvanhorn/cli-printing-press/issues/3853)
+* **output-review:** skip when no samples pass ([#3805](https://github.com/mvanhorn/cli-printing-press/issues/3805)) ([de9464e](https://github.com/mvanhorn/cli-printing-press/commit/de9464e6c94587fab32a14472ac9bc1e5ad2c4fb))
+* **skills:** remove positional params from preflight blocks ([#3871](https://github.com/mvanhorn/cli-printing-press/issues/3871)) ([1224726](https://github.com/mvanhorn/cli-printing-press/commit/122472602931a64fb48cde7ff4969bdd1682ad42))
+
+## [4.29.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.28.0...v4.29.0) (2026-07-16)
+
+
+### Features
+
+* **auth:** perms-check persisted token reads in generated config.Load / LoadCredentials ([#3596](https://github.com/mvanhorn/cli-printing-press/issues/3596)) ([63c3dc7](https://github.com/mvanhorn/cli-printing-press/commit/63c3dc748e0d4fcc1d899c167765ebdee98b3049))
+* **generator:** add xml response_format for XML-backed APIs ([#3065](https://github.com/mvanhorn/cli-printing-press/issues/3065)) ([cdf7f4c](https://github.com/mvanhorn/cli-printing-press/commit/cdf7f4cde83353de2d9389b5b2253e57204ebb9a))
+* **peloton:** preserve managed oauth generation ([#3609](https://github.com/mvanhorn/cli-printing-press/issues/3609)) ([3f3c219](https://github.com/mvanhorn/cli-printing-press/commit/3f3c2190706006faff27e75c28c68c153c3bae5e))
+
+
+### Bug Fixes
+
+* **cli:** allow credential-free OAuth login probes ([#3624](https://github.com/mvanhorn/cli-printing-press/issues/3624)) ([57ee95a](https://github.com/mvanhorn/cli-printing-press/commit/57ee95a28772770d60854f42579d7d61273d9d5a))
+* **cli:** avoid reserved store schema collisions ([#3640](https://github.com/mvanhorn/cli-printing-press/issues/3640)) ([e279ac8](https://github.com/mvanhorn/cli-printing-press/commit/e279ac88fe581dd483ed051126c80e83107bdb02))
+* **cli:** continue cursor sync across short pages ([#3617](https://github.com/mvanhorn/cli-printing-press/issues/3617)) ([be192ba](https://github.com/mvanhorn/cli-printing-press/commit/be192ba687b142bf205cdef80aefd17e1f9317b6))
+* **cli:** dedupe responsePathForResource switch cases ([#3530](https://github.com/mvanhorn/cli-printing-press/issues/3530)) ([5a23446](https://github.com/mvanhorn/cli-printing-press/commit/5a2344634f9f26527b21e36028b6995443a581fc))
+* **cli:** drop dangling ": " from APIError.Error() on empty response body ([#3545](https://github.com/mvanhorn/cli-printing-press/issues/3545)) ([a2f518f](https://github.com/mvanhorn/cli-printing-press/commit/a2f518f6825885fc79481c836e433d57318bb557)), closes [#2945](https://github.com/mvanhorn/cli-printing-press/issues/2945)
+* **cli:** exit non-zero on missing positional and unknown subcommand ([#3633](https://github.com/mvanhorn/cli-printing-press/issues/3633)) ([06446fc](https://github.com/mvanhorn/cli-printing-press/commit/06446fc16373dd7573ffe39c8d9619afe73c43b8))
+* **cli:** follow generated pagination cursors safely ([#3601](https://github.com/mvanhorn/cli-printing-press/issues/3601)) ([4c9300f](https://github.com/mvanhorn/cli-printing-press/commit/4c9300f82f6fdef404099949add7adf0ef35eed8))
+* **cli:** gate nested required fields by parent ([#3585](https://github.com/mvanhorn/cli-printing-press/issues/3585)) ([7f7e0c4](https://github.com/mvanhorn/cli-printing-press/commit/7f7e0c4e9bb657877ba4621b11cbb6f5b8870023))
+* **cli:** gate zero-sync data surfaces ([#3659](https://github.com/mvanhorn/cli-printing-press/issues/3659)) ([ecf2493](https://github.com/mvanhorn/cli-printing-press/commit/ecf249395db2d003b7c7642f203411df21fb9fe2))
+* **cli:** handle HAL pagination envelopes and size page parameters ([#3651](https://github.com/mvanhorn/cli-printing-press/issues/3651)) ([6c57441](https://github.com/mvanhorn/cli-printing-press/commit/6c574414e26cae4ab457c23fa6daba2db62b0c68))
+* **cli:** harden generated local-store behavior ([#3658](https://github.com/mvanhorn/cli-printing-press/issues/3658)) ([81b4570](https://github.com/mvanhorn/cli-printing-press/commit/81b457094c714a65238611012b3fa33e2b28ccbc))
+* **cli:** harden generated MCP handlers ([#3586](https://github.com/mvanhorn/cli-printing-press/issues/3586)) ([339fdc6](https://github.com/mvanhorn/cli-printing-press/commit/339fdc6fb245357f8ba492e2fca6e59b2cc4e59a))
+* **cli:** harden generated store file permissions ([#3613](https://github.com/mvanhorn/cli-printing-press/issues/3613)) ([459a867](https://github.com/mvanhorn/cli-printing-press/commit/459a867a6a3ac62cc7bf1e65c448ee6ef556d9d0))
+* **cli:** honor explicit quiet for teach JSON output ([#3648](https://github.com/mvanhorn/cli-printing-press/issues/3648)) ([61041c5](https://github.com/mvanhorn/cli-printing-press/commit/61041c5784e6fd2f4b8304c9d4b737193ee250f3))
+* **cli:** honor paginated HTML responses ([#3627](https://github.com/mvanhorn/cli-printing-press/issues/3627)) ([3713207](https://github.com/mvanhorn/cli-printing-press/commit/3713207fd5ebd749df51481adaa8be787622283e))
+* **cli:** honor pp:typed-exit-codes in live dogfood and complete learn-loop annotations ([#3556](https://github.com/mvanhorn/cli-printing-press/issues/3556)) ([19ffc5d](https://github.com/mvanhorn/cli-printing-press/commit/19ffc5d129054c4d612a11067f4155c7e313e2eb))
+* **cli:** improve which ranking and Google Discovery generation ([#3476](https://github.com/mvanhorn/cli-printing-press/issues/3476)) ([800d893](https://github.com/mvanhorn/cli-printing-press/commit/800d8936129bb9f8f644f32f957e0ba73d6947fc))
+* **cli:** keep browser-http ALPN on HTTP/1.1 ([#3599](https://github.com/mvanhorn/cli-printing-press/issues/3599)) ([3623e16](https://github.com/mvanhorn/cli-printing-press/commit/3623e16ebc7560346cf5b090800e0c2bb5b49ba0))
+* **cli:** normalize brand-named auth env vars ([#3595](https://github.com/mvanhorn/cli-printing-press/issues/3595)) ([91539d1](https://github.com/mvanhorn/cli-printing-press/commit/91539d107808ebe3f0c87f5e957a68d7183e6543))
+* **cli:** package manifest-selected manuscripts safely ([#3582](https://github.com/mvanhorn/cli-printing-press/issues/3582)) ([16b21f6](https://github.com/mvanhorn/cli-printing-press/commit/16b21f66411e9908677acd4a34e99b846bdb0ef3))
+* **cli:** parse protocol-relative server URLs ([#3625](https://github.com/mvanhorn/cli-printing-press/issues/3625)) ([a4c888d](https://github.com/mvanhorn/cli-printing-press/commit/a4c888d81df1acd7df30ce07cefd42161970d013))
+* **cli:** persist OAuth token expiry in generated credentials ([#3533](https://github.com/mvanhorn/cli-printing-press/issues/3533)) ([e73f2f9](https://github.com/mvanhorn/cli-printing-press/commit/e73f2f9fe8d86e640ed72cd15ea1d33131b1c2f1))
+* **cli:** prefer credential URLs in auth inference ([#3641](https://github.com/mvanhorn/cli-printing-press/issues/3641)) ([2a159c2](https://github.com/mvanhorn/cli-printing-press/commit/2a159c271c4d5a8dfc6448d2d3967a0083ea5902))
+* **cli:** preserve generated credential aliases ([#3603](https://github.com/mvanhorn/cli-printing-press/issues/3603)) ([facf37a](https://github.com/mvanhorn/cli-printing-press/commit/facf37a65c6c2303105def21c2f86480f7a71081))
+* **cli:** preserve hierarchical path parameter slashes ([#3654](https://github.com/mvanhorn/cli-printing-press/issues/3654)) ([949c807](https://github.com/mvanhorn/cli-printing-press/commit/949c8072386128ad372278f7aba777253b4794a8))
+* **cli:** prevent unsafe request retries ([#3615](https://github.com/mvanhorn/cli-printing-press/issues/3615)) ([cf0458a](https://github.com/mvanhorn/cli-printing-press/commit/cf0458a835d05caf6bd70e6fb0cad38735576c3f))
+* **cli:** rebuild stale live dogfood binaries ([#3579](https://github.com/mvanhorn/cli-printing-press/issues/3579)) ([7a5b90e](https://github.com/mvanhorn/cli-printing-press/commit/7a5b90e624a302df159e45f4d2ec91a052cd0671))
+* **cli:** redact credential tokens from proof samples ([#3580](https://github.com/mvanhorn/cli-printing-press/issues/3580)) ([3cc7089](https://github.com/mvanhorn/cli-printing-press/commit/3cc708940b522f485503c9f4a987603018cabe6b))
+* **cli:** refresh staged artifacts before promote ([#3612](https://github.com/mvanhorn/cli-printing-press/issues/3612)) ([947b1e9](https://github.com/mvanhorn/cli-printing-press/commit/947b1e97328ecf07a94b68e72c1a9340b83c21eb))
+* **cli:** report generated batch failures ([#3616](https://github.com/mvanhorn/cli-printing-press/issues/3616)) ([065aee4](https://github.com/mvanhorn/cli-printing-press/commit/065aee414805de4601850bbfacc6e3ad35cb09ef))
+* **cli:** require patched Go generator release ([#3610](https://github.com/mvanhorn/cli-printing-press/issues/3610)) ([1f77334](https://github.com/mvanhorn/cli-printing-press/commit/1f77334ddc5a76add34b65e91ce675fe9ccd77df))
+* **cli:** scrub generated terminal output ([#3614](https://github.com/mvanhorn/cli-printing-press/issues/3614)) ([f839f1c](https://github.com/mvanhorn/cli-printing-press/commit/f839f1c2a2f7b398cc5c0e2cfca646d0d20b0dc6))
+* **cli:** scrub generated terminal output ([#3614](https://github.com/mvanhorn/cli-printing-press/issues/3614)) ([c732ccc](https://github.com/mvanhorn/cli-printing-press/commit/c732ccc146a1c2f3bdbb453b12c8a00e4bf4219e))
+* **cli:** serialize OpenAPI array query params ([#3583](https://github.com/mvanhorn/cli-printing-press/issues/3583)) ([e4389b4](https://github.com/mvanhorn/cli-printing-press/commit/e4389b4e2080bc52a5fd71cb7e5c0925dbcbfd48))
+* **cli:** support structured binary response output ([#3628](https://github.com/mvanhorn/cli-printing-press/issues/3628)) ([5ed7dfe](https://github.com/mvanhorn/cli-printing-press/commit/5ed7dfe56aa0237f8ded8bd3058fec2aabb511ce))
+* **cli:** use authoritative resource paths for data commands ([#3661](https://github.com/mvanhorn/cli-printing-press/issues/3661)) ([2621ebc](https://github.com/mvanhorn/cli-printing-press/commit/2621ebcde49b435ee105de7135841c366f699412))
+* **cli:** validate JSON body flag shapes ([#3647](https://github.com/mvanhorn/cli-printing-press/issues/3647)) ([f232a7b](https://github.com/mvanhorn/cli-printing-press/commit/f232a7b6839a879a53e912cae35c460145c58a82))
+* **cli:** verify generated TLS certificates by default ([#3605](https://github.com/mvanhorn/cli-printing-press/issues/3605)) ([18022d9](https://github.com/mvanhorn/cli-printing-press/commit/18022d9e44d4d6eb29de136cd20718875631a0e9))
+* **cli:** warn on unknown --select fields ([#3652](https://github.com/mvanhorn/cli-printing-press/issues/3652)) ([620ea2f](https://github.com/mvanhorn/cli-printing-press/commit/620ea2fb340e7c12a84dfc06a96cf8b029d1a9a8))
+* **skills:** Phase 0 registry lookup uses schema v2 .entries key ([#3608](https://github.com/mvanhorn/cli-printing-press/issues/3608)) ([50521b1](https://github.com/mvanhorn/cli-printing-press/commit/50521b184de7a4a851594a62e69ec4bab6eba9a3))
+* **skills:** preserve runtime version layout on reprints ([#3578](https://github.com/mvanhorn/cli-printing-press/issues/3578)) ([9b81492](https://github.com/mvanhorn/cli-printing-press/commit/9b81492424fb46245fda0310fe39f8cdc515672c))
+
+## [4.28.0](https://github.com/mvanhorn/cli-printing-press/compare/v4.27.1...v4.28.0) (2026-07-09)
+
+
+### Features
+
+* **cli:** add x-pp-example extension to override endpoint help examples ([#3380](https://github.com/mvanhorn/cli-printing-press/issues/3380)) ([2b45036](https://github.com/mvanhorn/cli-printing-press/commit/2b4503631b4fad9f04b069c42915a4cb9d7b2d05))
+* **cli:** self-improving printed CLIs - default-on self-healing learn loop ([#3434](https://github.com/mvanhorn/cli-printing-press/issues/3434)) ([c19a4ee](https://github.com/mvanhorn/cli-printing-press/commit/c19a4ee30059997351dd6d735fe59f8d3a3d3912))
+* **generator:** composite-aware ReconcilePartition seen-set + cascade ([#3376](https://github.com/mvanhorn/cli-printing-press/issues/3376)) ([8d0983b](https://github.com/mvanhorn/cli-printing-press/commit/8d0983b2dc64f374bde30299ae39c13dd988e99c))
+* **generator:** header-driven rate limiter, parallel per-parent fan-out, membership skip, composite path-param fix ([#3429](https://github.com/mvanhorn/cli-printing-press/issues/3429)) ([d4910e6](https://github.com/mvanhorn/cli-printing-press/commit/d4910e603317e91831b282d6eba2700e2060409f))
+* **generator:** surface sub-resources in MCP context taxonomy ([#3478](https://github.com/mvanhorn/cli-printing-press/issues/3478)) ([b7598b3](https://github.com/mvanhorn/cli-printing-press/commit/b7598b3fd75911abf755cdb02edec5b0a3c0d5a1))
+
+
+### Bug Fixes
+
+* **ci:** guard Go toolchain floor drift ([#3512](https://github.com/mvanhorn/cli-printing-press/issues/3512)) ([03bb829](https://github.com/mvanhorn/cli-printing-press/commit/03bb8298ef530c9e8a9814fc89f8440cc48ffd0d))
+* clamp sync page size to pagination param's declared maximum ([#3441](https://github.com/mvanhorn/cli-printing-press/issues/3441)) ([1df157c](https://github.com/mvanhorn/cli-printing-press/commit/1df157c421d71f9eaad24c930365d37f92a323a2)), closes [#3440](https://github.com/mvanhorn/cli-printing-press/issues/3440)
+* **cli:** back off before retrying transient network errors ([#3424](https://github.com/mvanhorn/cli-printing-press/issues/3424)) ([f4118a3](https://github.com/mvanhorn/cli-printing-press/commit/f4118a3737489ae11c8f9618031089f3cd7afefa))
+* **cli:** bump Go toolchain floor to 1.26.5 ([#3506](https://github.com/mvanhorn/cli-printing-press/issues/3506)) ([c48a046](https://github.com/mvanhorn/cli-printing-press/commit/c48a0466e33e1f7ed826a5e64e006e9090384f8c))
+* **cli:** calibrate GraphQL generator checks ([#3413](https://github.com/mvanhorn/cli-printing-press/issues/3413)) ([8601d16](https://github.com/mvanhorn/cli-printing-press/commit/8601d160dbafdc98bcba6ac0bc3314d8169245a6))
+* **cli:** defang full-shape example credentials in secret-scrubbing reference ([#3480](https://github.com/mvanhorn/cli-printing-press/issues/3480)) ([e089073](https://github.com/mvanhorn/cli-printing-press/commit/e089073c6f976f75555ed753925fca92dc9ee6ef))
+* **cli:** gate partial failure helpers by emitted callers ([#3470](https://github.com/mvanhorn/cli-printing-press/issues/3470)) ([f5a4795](https://github.com/mvanhorn/cli-printing-press/commit/f5a4795d7394725ecd675d509429ef7820fc6832))
+* **cli:** harden publish artifact staging ([#3414](https://github.com/mvanhorn/cli-printing-press/issues/3414)) ([4a2b023](https://github.com/mvanhorn/cli-printing-press/commit/4a2b02329e71e64cc7ffe14ff9af569d0dfa3495))
+* **cli:** honor directly-held env bearer in OAuth2 authcode AuthHeader ([#3490](https://github.com/mvanhorn/cli-printing-press/issues/3490)) ([7301f67](https://github.com/mvanhorn/cli-printing-press/commit/7301f67b91723e2d40288bec8d60010bd69c33c2))
+* **cli:** honor plan-mode dry runs ([#3410](https://github.com/mvanhorn/cli-printing-press/issues/3410)) ([93c3442](https://github.com/mvanhorn/cli-printing-press/commit/93c344255fbf63e8943e7d95beb339735fb136c6))
+* **cli:** hydrate scalar-id sync resources ([#3515](https://github.com/mvanhorn/cli-printing-press/issues/3515)) ([72335ba](https://github.com/mvanhorn/cli-printing-press/commit/72335baf69685bb2f5b44780f7b6f831517b1d51))
+* **cli:** implement PKCE for secretless OAuth authorization-code login ([#3460](https://github.com/mvanhorn/cli-printing-press/issues/3460)) ([6e43fd5](https://github.com/mvanhorn/cli-printing-press/commit/6e43fd5d5dc458fa91b910aa9e4ddb4efb1dfacb))
+* **cli:** keep local datastore MCP off HTTP endpoints ([#3411](https://github.com/mvanhorn/cli-printing-press/issues/3411)) ([d9a82a9](https://github.com/mvanhorn/cli-printing-press/commit/d9a82a9433bdb8bb1895c56a1b07e988d505d063))
+* **cli:** order path-param positionals by URL path, not declaration order ([#3390](https://github.com/mvanhorn/cli-printing-press/issues/3390)) ([a64d829](https://github.com/mvanhorn/cli-printing-press/commit/a64d8295b60e9d6cd13bf27c94a9f6687501ae0c)), closes [#3369](https://github.com/mvanhorn/cli-printing-press/issues/3369)
+* **cli:** remove vendor-specific profile wording ([#3430](https://github.com/mvanhorn/cli-printing-press/issues/3430)) ([ea8d6fb](https://github.com/mvanhorn/cli-printing-press/commit/ea8d6fbe8fec8d0c5e658ace31c1f89c6d0168a1))
+* **cli:** route browser cookie auth through jar path ([#3408](https://github.com/mvanhorn/cli-printing-press/issues/3408)) ([d30d066](https://github.com/mvanhorn/cli-printing-press/commit/d30d0662468577cf7f70c7504b1c28e49cc90fc7))
+* **cli:** skip soft lookup error probes ([#3468](https://github.com/mvanhorn/cli-printing-press/issues/3468)) ([6037ad2](https://github.com/mvanhorn/cli-printing-press/commit/6037ad292c4977c4e383d0f96554e3585e9fa9ef))
+* **cli:** support array request bodies from stdin ([#3484](https://github.com/mvanhorn/cli-printing-press/issues/3484)) ([956c095](https://github.com/mvanhorn/cli-printing-press/commit/956c095b9a26ab3fae6ccd4c56da7570c5f29c0c))
+* **cli:** use default page size for bare --all offset pagination ([#3519](https://github.com/mvanhorn/cli-printing-press/issues/3519)) ([d33b276](https://github.com/mvanhorn/cli-printing-press/commit/d33b276d8b9f96a98237a8256644106348749bda))
+* **cli:** use unstamped generated CLI version defaults ([#3524](https://github.com/mvanhorn/cli-printing-press/issues/3524)) ([d09a23b](https://github.com/mvanhorn/cli-printing-press/commit/d09a23b456f372b24a3a34e6a53c79a5216e22f1))
+* **generator:** auto-detect all Chrome channels in auth login --chrome ([#3528](https://github.com/mvanhorn/cli-printing-press/issues/3528)) ([3f11b8d](https://github.com/mvanhorn/cli-printing-press/commit/3f11b8d1fbd9e23ee13978177d603d267c7883cc))
+* **generator:** mark generated security suppressions ([#3485](https://github.com/mvanhorn/cli-printing-press/issues/3485)) ([f05a0fd](https://github.com/mvanhorn/cli-printing-press/commit/f05a0fdf6d03fc1bb346bfd5f758d18bb91cd311))
+* **generator:** stop mid-word truncation of root Short/Long ([#3363](https://github.com/mvanhorn/cli-printing-press/issues/3363)) ([6c4d9c4](https://github.com/mvanhorn/cli-printing-press/commit/6c4d9c43a403f29b07dead04832d3d5db6ec97d2))
+* **skills:** block proposal PR fallback for real artifact work ([#3412](https://github.com/mvanhorn/cli-printing-press/issues/3412)) ([95636bf](https://github.com/mvanhorn/cli-printing-press/commit/95636bff0c83ccfc90f27aa1ec153240a99ac207))
+* **skills:** preflight Go currency and disk space ([#3409](https://github.com/mvanhorn/cli-printing-press/issues/3409)) ([ff9e58e](https://github.com/mvanhorn/cli-printing-press/commit/ff9e58e85b19190ec7905e7c89f017bbbdeaf4d4))
+* **skills:** raise supported version floor ([#3498](https://github.com/mvanhorn/cli-printing-press/issues/3498)) ([3b1f7c3](https://github.com/mvanhorn/cli-printing-press/commit/3b1f7c3f1cf67fa5caf397f1f89eee4d72097577))
+
 ## [4.27.1](https://github.com/mvanhorn/cli-printing-press/compare/v4.27.0...v4.27.1) (2026-06-30)
 
 

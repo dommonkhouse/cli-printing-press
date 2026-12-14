@@ -1,6 +1,8 @@
 // Copyright {{currentYear}} {{copyrightHolder}}. Licensed under Apache-2.0. See LICENSE.
 // Novel command scaffold. Implement the RunE body before shipping.
 // generate --force preserves implemented bodies; untouched TODO scaffolds may refresh.
+// pp:data-source auto
+// Supported strategies: auto, local, live, or computed. Change this default deliberately.
 
 package cli
 
@@ -29,9 +31,12 @@ func newNovel{{.Ident}}Cmd(flags *rootFlags) *cobra.Command {
 {{- if .Example}}
 		Example: {{printf "%q" .Example}},
 {{- end}}
-		Annotations: map[string]string{"mcp:read-only": {{printf "%q" .ReadOnlyString}}},
+		Annotations: map[string]string{"mcp:read-only": {{printf "%q" .ReadOnlyString}}, "pp:data-source": "auto"{{if .Feature}}, "pp:novel-scaffold": "true"{{end}}{{if not .Feature}}, "pp:parent-group": "true", "pp:typed-exit-codes": "0,2"{{end}}},
 {{- if .Feature}}
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if dryRunOK(flags) {
+				return writeDryRun(cmd.OutOrStdout(), flags, {{printf "%q" .CommandPath}})
+			}
 {{- if .HasPositional}}
 			if len(args) == 0 {
 				return cmd.Help()
@@ -39,9 +44,6 @@ func newNovel{{.Ident}}Cmd(flags *rootFlags) *cobra.Command {
 {{- else}}
 			// validate required flags here
 {{- end}}
-			if dryRunOK(flags) {
-				return nil
-			}
 			return fmt.Errorf("TODO: implement novel feature %q", {{printf "%q" .CommandPath}})
 		},
 {{- else}}
@@ -58,7 +60,7 @@ func newNovel{{.Ident}}Cmd(flags *rootFlags) *cobra.Command {
 {{- end}}
 {{- end}}
 {{- range .Children}}
-	cmd.AddCommand(newNovel{{.Ident}}Cmd(flags))
+	addNovelCommandIfAbsent(cmd, newNovel{{.Ident}}Cmd(flags))
 {{- end}}
 	return cmd
 }

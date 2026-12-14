@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/version"
 	"github.com/stretchr/testify/assert"
@@ -69,6 +71,53 @@ func TestWriteCLIManifest(t *testing.T) {
 	assert.Contains(t, string(changelog), "printing-press-library release automation")
 }
 
+func TestReadCLIBinaryNameRejectsPathComponents(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		cliName  string
+		wantName string
+	}{
+		{name: "valid", cliName: "notion-pp-cli", wantName: "notion-pp-cli"},
+		{name: "trims whitespace", cliName: " notion-pp-cli ", wantName: "notion-pp-cli"},
+		{name: "parent traversal", cliName: "../notion-pp-cli"},
+		{name: "absolute path", cliName: "/tmp/notion-pp-cli"},
+		{name: "backslash path", cliName: `..\\notion-pp-cli`},
+		{name: "dot", cliName: "."},
+		{name: "empty", cliName: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data, err := json.Marshal(CLIManifest{CLIName: tc.cliName})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), data, 0o644))
+
+			assert.Equal(t, tc.wantName, ReadCLIBinaryName(dir))
+		})
+	}
+}
+
+func TestWriteCLIManifestPreservesResolvedAuthEnvVarsForPlatformRuntime(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "platform"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "platform", "profile.go"), []byte("package platform\n"), 0o644))
+	require.NoError(t, WriteCLIManifest(dir, CLIManifest{
+		SchemaVersion: CurrentCLIManifestSchemaVersion, APIName: "shopify", CLIName: "shopify-pp-cli",
+		AuthType: "api_key", AuthEnvVars: []string{"SHOPIFY_ACCESS_TOKEN"},
+		AuthEnvVarSpecs: []spec.AuthEnvVar{{Name: "SHOPIFY_ACCESS_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true}},
+	}))
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SHOPIFY_ACCESS_TOKEN"}, got.AuthEnvVars)
+	require.Len(t, got.AuthEnvVarSpecs, 1)
+	assert.Equal(t, "SHOPIFY_ACCESS_TOKEN", got.AuthEnvVarSpecs[0].Name)
+	assert.True(t, got.AuthEnvVarSpecs[0].Required)
+	assert.True(t, got.AuthEnvVarSpecs[0].Sensitive)
+	assert.NotContains(t, got.AuthEnvVars, "PRINTING_PRESS_CLIENT_PROFILE")
+}
+
 func TestWriteCLIManifestPreservesExistingReleaseLedger(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIReleaseManifestFilename), []byte(`{"schema_version":1,"version":"2026.6.2"}`+"\n"), 0o644))
@@ -112,7 +161,8 @@ func TestPersistScorecardToManifestWritesScoreAndBuiltFeatures(t *testing.T) {
 	}, researchDir))
 
 	sc := &Scorecard{
-		OverallGrade: "A",
+		OverallGrade:         "A",
+		UnverifiedDimensions: []string{DimLiveAPIVerification},
 		Steinberger: SteinerScore{
 			Percentage: 96,
 			Total:      96,
@@ -132,6 +182,7 @@ func TestPersistScorecardToManifestWritesScoreAndBuiltFeatures(t *testing.T) {
 	steinberger := scorecard["steinberger"].(map[string]any)
 	assert.Equal(t, float64(96), steinberger["percentage"])
 	assert.Equal(t, "A", steinberger["grade"])
+	assert.Equal(t, []any{DimLiveAPIVerification}, scorecard["unverified_dimensions"])
 	assert.Equal(t, "keep me", raw["description"])
 
 	built := raw["novel_features_built"].([]any)
@@ -144,12 +195,15 @@ func TestPersistVerifyToManifestWritesVerifySummary(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{"schema_version":1,"api_name":"example"}`+"\n"), 0o644))
 
 	changed, err := PersistVerifyToManifest(filepath.Join(dir, CLIManifestFilename), &VerifyReport{
-		Mode:     "live",
-		Total:    8,
-		Passed:   7,
-		Failed:   1,
-		PassRate: 87.5,
-		Verdict:  "WARN",
+		Mode:                   "live",
+		Total:                  8,
+		Passed:                 7,
+		Failed:                 1,
+		PassRate:               87.5,
+		DataPipeline:           true,
+		BrowserSessionRequired: true,
+		BrowserSessionProof:    "valid",
+		Verdict:                "WARN",
 	})
 	require.NoError(t, err)
 	require.True(t, changed)
@@ -164,7 +218,33 @@ func TestPersistVerifyToManifestWritesVerifySummary(t *testing.T) {
 	assert.Equal(t, float64(87.5), verify["pass_rate"])
 	assert.Equal(t, float64(7), verify["passed"])
 	assert.Equal(t, float64(8), verify["total"])
+	assert.Equal(t, true, verify["data_pipeline"])
+	assert.Equal(t, true, verify["browser_session_required"])
+	assert.Equal(t, "valid", verify["browser_session_proof"])
 	assert.Equal(t, "WARN", verify["verdict"])
+
+	loaded, err := LoadVerifyReportFromManifest(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	require.NotNil(t, loaded)
+	assert.Equal(t, "live", loaded.Mode)
+	assert.Equal(t, 87.5, loaded.PassRate)
+	assert.True(t, loaded.DataPipeline)
+	assert.True(t, loaded.BrowserSessionRequired)
+	assert.Equal(t, "valid", loaded.BrowserSessionProof)
+}
+
+func TestLoadVerifyReportFromManifestUsesExactPath(t *testing.T) {
+	dir := t.TempDir()
+	defaultPath := filepath.Join(dir, CLIManifestFilename)
+	customPath := filepath.Join(dir, "custom-manifest.json")
+
+	require.NoError(t, os.WriteFile(defaultPath, []byte(`{"schema_version":1,"verify":{"mode":"default"}}`+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(customPath, []byte(`{"schema_version":1,"verify":{"mode":"custom"}}`+"\n"), 0o644))
+
+	loaded, err := LoadVerifyReportFromManifest(customPath)
+	require.NoError(t, err)
+	require.NotNil(t, loaded)
+	assert.Equal(t, "custom", loaded.Mode)
 }
 
 func TestPersistVerifyToManifestNoopsWhenManifestMissing(t *testing.T) {
@@ -364,6 +444,34 @@ func TestWriteManifestForGenerateEmitsPatchesIndex(t *testing.T) {
 	assert.NoError(t, err, "expected %s/%s to exist after WriteManifestForGenerate", PatchesDirName, PatchesGitKeepName)
 	_, err = os.Stat(filepath.Join(dir, PatchesIndexFilename))
 	assert.True(t, os.IsNotExist(err), "fresh print must not emit the legacy single-array file")
+}
+
+func TestWriteManifestForGenerateRecordsAndClearsValidateGateFailure(t *testing.T) {
+	dir := t.TempDir()
+	params := GenerateManifestParams{
+		APIName:   "test-api",
+		SpecSrcs:  []string{"https://example.com/openapi.json"},
+		OutputDir: dir,
+		RunID:     "20260517-091036",
+	}
+	params.ValidateGateFailure = "govulncheck ./..."
+	require.NoError(t, WriteManifestForGenerate(params))
+
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "govulncheck ./...", got.ValidateGateFailure)
+	raw, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"validate_gate_failure": "govulncheck ./..."`)
+
+	params.ValidateGateFailure = ""
+	require.NoError(t, WriteManifestForGenerate(params))
+	raw, err = os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "validate_gate_failure")
+	got, err = ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Empty(t, got.ValidateGateFailure)
 }
 
 func TestWriteManifestForGeneratePreservesPatchesIndexOnRegen(t *testing.T) {
@@ -642,6 +750,130 @@ func TestPublishWorkingCLIWritesManifestForYAMLSpec(t *testing.T) {
 	assert.Equal(t, expectedChecksum, got.SpecChecksum, "publish must checksum YAML-archived specs")
 }
 
+func TestPublishWorkingCLIPreservesManifestAuthPreference(t *testing.T) {
+	const openAPISpecTemplate = `openapi: 3.0.3
+info:
+  title: Dual Auth
+  version: 1.0.0
+servers:
+  - url: https://api.example.com
+security:
+%s
+components:
+  securitySchemes:
+    accountToken:
+      type: apiKey
+      in: header
+      name: X-Account-Token
+    serverToken:
+      type: apiKey
+      in: header
+      name: X-Server-Token
+paths:
+  /items:
+    get:
+      operationId: listItems
+      responses:
+        "200":
+          description: ok
+`
+
+	cases := []struct {
+		name                 string
+		securityRequirements string
+		preference           string
+		wantScheme           string
+		wantAdditionalScheme string
+		wantAdditionalHeader string
+	}{
+		{
+			name: "non-default preference",
+			securityRequirements: "  - accountToken: []\n" +
+				"  - serverToken: []",
+			preference: "serverToken",
+			wantScheme: "serverToken",
+		},
+		{
+			name: "default preference",
+			securityRequirements: "  - accountToken: []\n" +
+				"  - serverToken: []",
+			wantScheme: "accountToken",
+		},
+		{
+			name: "preference with required companion credential",
+			securityRequirements: "  - accountToken: []\n" +
+				"    serverToken: []",
+			preference:           "serverToken",
+			wantScheme:           "serverToken",
+			wantAdditionalScheme: "accountToken",
+			wantAdditionalHeader: "X-Account-Token",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			openAPISpec := fmt.Sprintf(openAPISpecTemplate, tc.securityRequirements)
+			home := setPressTestEnv(t)
+			workingDir := filepath.Join(home, "working", "dual-auth-pp-cli")
+			researchSpec := filepath.Join(home, "research", "dual-auth.yaml")
+			require.NoError(t, os.MkdirAll(filepath.Dir(researchSpec), 0o755))
+			require.NoError(t, os.WriteFile(researchSpec, []byte(openAPISpec), 0o644))
+			require.NoError(t, os.MkdirAll(workingDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(workingDir, "main.go"), []byte("package main\nfunc main() {}"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(workingDir, "spec.yaml"), []byte(openAPISpec), 0o644))
+
+			parsed, err := openapi.ParseWithOptions([]byte(openAPISpec), openapi.ParseOptions{AuthPreference: tc.preference})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantScheme, parsed.Auth.Scheme)
+			require.NoError(t, WriteManifestForGenerate(GenerateManifestParams{
+				APIName:         parsed.Name,
+				SpecSrcs:        []string{researchSpec},
+				SpecArchiveName: "spec.yaml",
+				OutputDir:       workingDir,
+				Spec:            parsed,
+				AuthPreference:  tc.preference,
+			}))
+
+			state := NewState(parsed.Name, workingDir)
+			state.SpecPath = researchSpec
+			require.NoError(t, os.MkdirAll(filepath.Dir(state.StatePath()), 0o755))
+			require.NoError(t, state.Save())
+
+			finalDir, err := PublishWorkingCLI(state, filepath.Join(home, "library", "dual-auth-pp-cli"))
+			require.NoError(t, err)
+			got := readPublishedManifest(t, finalDir)
+			assert.Equal(t, parsed.Auth.Scheme, got.AuthPreference)
+			assert.Equal(t, parsed.Auth.Type, got.AuthType)
+			assert.Equal(t, parsed.Auth.EnvVars, got.AuthEnvVars)
+			assert.Equal(t, "spec.yaml", got.SpecPath)
+			if tc.wantAdditionalScheme != "" {
+				require.Len(t, got.AuthAdditionalHeaders, 1)
+				assert.Equal(t, tc.wantAdditionalScheme, got.AuthAdditionalHeaders[0].Scheme)
+				assert.Equal(t, tc.wantAdditionalHeader, got.AuthAdditionalHeaders[0].Header)
+			}
+		})
+	}
+}
+
+func TestPublishWorkingCLIRemovesOutputWhenMCPBManifestFails(t *testing.T) {
+	home := setPressTestEnv(t)
+
+	workingDir := filepath.Join(home, "working", "mcpb-fail-pp-cli")
+	require.NoError(t, os.MkdirAll(filepath.Join(workingDir, "internal", "mcp"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(workingDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+
+	state := NewState("mcpb-fail", workingDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(state.StatePath()), 0o755))
+	require.NoError(t, state.Save())
+
+	publishDir := filepath.Join(home, "library", "mcpb-fail-pp-cli")
+	_, err := PublishWorkingCLI(state, publishDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no cmd/*-pp-mcp entry point")
+	_, statErr := os.Stat(publishDir)
+	assert.True(t, os.IsNotExist(statErr))
+	assert.Empty(t, state.PublishedDir)
+}
+
 func TestPublishWorkingCLIManifestWithoutSpec(t *testing.T) {
 	home := setPressTestEnv(t)
 
@@ -797,6 +1029,38 @@ func TestWriteManifestForGenerateRecordsAuthPreference(t *testing.T) {
 	assert.Equal(t, "ApiKeyAuth", got.AuthPreference)
 }
 
+func TestWriteManifestForGenerateDefaultsMissingAuthTypeToNone(t *testing.T) {
+	for _, authType := range []string{"", "   "} {
+		t.Run(authType, func(t *testing.T) {
+			dir := t.TempDir()
+
+			err := WriteManifestForGenerate(GenerateManifestParams{
+				APIName:   "public-api",
+				OutputDir: dir,
+				Spec: &spec.APISpec{
+					Name: "public-api",
+					Auth: spec.AuthConfig{Type: authType},
+					Resources: map[string]spec.Resource{
+						"items": {Endpoints: map[string]spec.Endpoint{
+							"list": {Method: "GET", Path: "/items"},
+						}},
+					},
+				},
+			})
+			require.NoError(t, err)
+
+			data, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+			require.NoError(t, err)
+			var raw map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &raw))
+			assert.Equal(t, json.RawMessage(`"none"`), raw["auth_type"])
+
+			got := readPublishedManifest(t, dir)
+			assert.Equal(t, "none", got.AuthType)
+		})
+	}
+}
+
 func TestWriteManifestForGenerateClearsStaleAuthPreference(t *testing.T) {
 	dir := t.TempDir()
 	writeManifest(t, dir, CLIManifest{
@@ -844,7 +1108,9 @@ func TestWriteManifestForGenerateWithLocalSpec(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &got))
 
 	assert.Empty(t, got.SpecURL, "local path should not appear in spec_url")
-	assert.Equal(t, "my-spec.yaml", got.SpecPath)
+	// Repointed to the shipped archive name: the source basename is not in the
+	// packaged tree.
+	assert.Equal(t, "spec.yaml", got.SpecPath)
 }
 
 func TestWriteManifestForGenerateStampsLocalSQLiteSpecFormat(t *testing.T) {
@@ -874,7 +1140,7 @@ func TestWriteManifestForGenerateStampsLocalSQLiteSpecFormat(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &got))
 	assert.Equal(t, spec.SourceLocalSQLite, got.SpecFormat)
 	assert.True(t, got.IsLocalDatastore())
-	assert.Equal(t, "local-data.yaml", got.SpecPath)
+	assert.Equal(t, "spec.yaml", got.SpecPath)
 }
 
 func TestWriteManifestForGenerateStampsSyntheticSpecKind(t *testing.T) {
@@ -1266,6 +1532,52 @@ func TestWriteMCPBManifest(t *testing.T) {
 		assert.True(t, os.IsNotExist(statErr))
 	})
 
+	t.Run("infers MCP binary from command directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeManifest(t, dir, CLIManifest{APIName: "demo", CLIName: "demo-pp-cli"})
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "cmd", "demo-pp-mcp"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cmd", "demo-pp-mcp", "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+		assert.Equal(t, "demo-pp-mcp", got.Name)
+		assert.Equal(t, "bin/demo-pp-mcp", got.Server.EntryPoint)
+
+		manifest, err := ReadCLIManifest(dir)
+		require.NoError(t, err)
+		assert.Empty(t, manifest.MCPBinary)
+	})
+
+	t.Run("internal mcp package without a command entry point is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		writeManifest(t, dir, CLIManifest{APIName: "demo", CLIName: "demo-pp-cli"})
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "mcp"), 0o755))
+
+		err := WriteMCPBManifest(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no cmd/*-pp-mcp entry point")
+		_, statErr := os.Stat(filepath.Join(dir, MCPBManifestFilename))
+		assert.True(t, os.IsNotExist(statErr))
+
+		err = EnsureMCPBManifest(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no cmd/*-pp-mcp entry point")
+		_, statErr = os.Stat(filepath.Join(dir, MCPBManifestFilename))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
+	t.Run("MCP surface without CLI manifest is an error at package time", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "cmd", "demo-pp-mcp"), 0o755))
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		err := EnsureMCPBManifest(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), CLIManifestFilename)
+		_, statErr := os.Stat(filepath.Join(dir, MCPBManifestFilename))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
 	t.Run("uses API version before printing press version", func(t *testing.T) {
 		dir := t.TempDir()
 		writeManifest(t, dir, CLIManifest{
@@ -1364,6 +1676,164 @@ func TestWriteMCPBManifest(t *testing.T) {
 		assert.True(t, key.Sensitive)
 		assert.True(t, key.Required, "api_key auth must be required")
 		assert.Contains(t, key.Description, "https://dashboard.stripe.com/apikeys")
+	})
+
+	t.Run("platform runtime emits resolved credentials plus required endpoint template vars", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "platform"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "platform", "profile.go"), []byte("package platform\n"), 0o644))
+		writeManifest(t, dir, CLIManifest{
+			APIName: "shopify", DisplayName: "Shopify", MCPBinary: "shopify-pp-mcp", MCPReady: "full",
+			AuthType: "api_key", AuthEnvVars: []string{"SHOPIFY_ACCESS_TOKEN"}, EndpointTemplateVars: []string{"shop"},
+		})
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+		assert.Equal(t, map[string]string{
+			"SHOPIFY_ACCESS_TOKEN": "${user_config.shopify_access_token}",
+			"SHOPIFY_SHOP":         "${user_config.shopify_shop}",
+		}, got.Server.MCPConfig.Env)
+		_, hasProfile := got.Server.MCPConfig.Env["PRINTING_PRESS_CLIENT_PROFILE"]
+		assert.False(t, hasProfile, "tenant profile selector is not a credential the binary reads")
+		require.Len(t, got.UserConfig, 2)
+		token := got.UserConfig["shopify_access_token"]
+		assert.Equal(t, "SHOPIFY_ACCESS_TOKEN", token.Title)
+		assert.True(t, token.Required)
+		assert.True(t, token.Sensitive)
+		shop, ok := got.UserConfig["shopify_shop"]
+		require.True(t, ok, "required {shop} must still be collected alongside the credential")
+		assert.Equal(t, "SHOPIFY_SHOP", shop.Title)
+		assert.True(t, shop.Required, "{shop} has no spec-level default; user must supply it")
+		assert.False(t, shop.Sensitive)
+		assert.Contains(t, shop.Description, "{shop}")
+	})
+
+	t.Run("registered platform source binds client profile alongside credentials", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "adapter.go"), []byte(`package cli
+
+func init() {
+	registerPlatformSource(platformSourceRegistration{Source: "shopify"})
+}
+`), 0o644))
+		writeManifest(t, dir, CLIManifest{
+			APIName: "shopify", DisplayName: "Shopify", MCPBinary: "shopify-pp-mcp", MCPReady: "full",
+			AuthType: "api_key", AuthEnvVars: []string{"SHOPIFY_ACCESS_TOKEN"},
+		})
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+
+		assert.Equal(t, "${user_config.shopify_access_token}", got.Server.MCPConfig.Env["SHOPIFY_ACCESS_TOKEN"],
+			"installer must still collect the credential the binary reads")
+		assert.Equal(t, "${user_config.printing_press_client_profile}", got.Server.MCPConfig.Env["PRINTING_PRESS_CLIENT_PROFILE"],
+			"fresh MCPB installs have no default profile; startup requires the selector")
+		token, ok := got.UserConfig["shopify_access_token"]
+		require.True(t, ok)
+		assert.True(t, token.Required)
+		assert.True(t, token.Sensitive)
+		profile, ok := got.UserConfig["printing_press_client_profile"]
+		require.True(t, ok, "missing-client-profile at MCP startup when no default_client_profile is configured")
+		assert.Equal(t, "Client profile", profile.Title)
+		assert.True(t, profile.Required)
+		assert.False(t, profile.Sensitive)
+	})
+
+	t.Run("registered platform source binds client profile even without credentials", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "adapter.go"), []byte(`package cli
+
+func init() {
+	registerPlatformSource(platformSourceRegistration{Source: "public-site"})
+}
+`), 0o644))
+		writeManifest(t, dir, CLIManifest{
+			APIName: "espn", MCPBinary: "espn-pp-mcp", MCPReady: "full", AuthType: "none",
+		})
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+		assert.Equal(t, "${user_config.printing_press_client_profile}", got.Server.MCPConfig.Env["PRINTING_PRESS_CLIENT_PROFILE"])
+		profile, ok := got.UserConfig["printing_press_client_profile"]
+		require.True(t, ok)
+		assert.True(t, profile.Required)
+		assert.False(t, profile.Sensitive)
+	})
+
+	t.Run("platform runtime rejects auth-named endpoint override", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "platform"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "platform", "profile.go"), []byte("package platform\n"), 0o644))
+		require.NoError(t, WriteCLIManifest(dir, CLIManifest{
+			SchemaVersion: CurrentCLIManifestSchemaVersion,
+			APIName:       "shopify",
+			DisplayName:   "Shopify",
+			CLIName:       "shopify-pp-cli",
+			MCPBinary:     "shopify-pp-mcp",
+			MCPReady:      "full",
+			AuthType:      "api_key",
+			AuthEnvVars:   []string{"SHOPIFY_ACCESS_TOKEN"},
+			AuthEnvVarSpecs: []spec.AuthEnvVar{{
+				Name: "SHOPIFY_ACCESS_TOKEN", Kind: spec.AuthEnvVarKindPerCall,
+				Required: true, Sensitive: true,
+			}},
+			EndpointTemplateVars:         []string{"shop"},
+			EndpointTemplateEnvOverrides: map[string]string{"shop": "SHOPIFY_ACCESS_TOKEN"},
+		}))
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+
+		assert.Equal(t, "${user_config.shopify_access_token}", got.Server.MCPConfig.Env["SHOPIFY_ACCESS_TOKEN"],
+			"resolved credential must still reach the installer after a colliding {shop} override is rejected")
+		tokenField, hasTokenField := got.UserConfig["shopify_access_token"]
+		require.True(t, hasTokenField, "installer must prompt for the credential the binary reads")
+		assert.True(t, tokenField.Sensitive, "the access token must stay masked")
+		_, hasProfile := got.Server.MCPConfig.Env["PRINTING_PRESS_CLIENT_PROFILE"]
+		assert.False(t, hasProfile)
+
+		assert.Equal(t, "${user_config.shopify_shop}", got.Server.MCPConfig.Env["SHOPIFY_SHOP"])
+		shop, ok := got.UserConfig["shopify_shop"]
+		require.True(t, ok, "rejected credential override must fall back to the default {shop} env name")
+		assert.Equal(t, "SHOPIFY_SHOP", shop.Title)
+		assert.True(t, shop.Required)
+		assert.False(t, shop.Sensitive)
+	})
+
+	t.Run("platform runtime keeps required credential-shaped endpoint default", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "platform"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "platform", "profile.go"), []byte("package platform\n"), 0o644))
+		writeManifest(t, dir, CLIManifest{
+			APIName:     "shopify",
+			DisplayName: "Shopify",
+			MCPBinary:   "shopify-pp-mcp",
+			MCPReady:    "full",
+			AuthType:    "api_key",
+			AuthEnvVars: []string{"PRINTING_PRESS_CLIENT_PROFILE"},
+			AuthEnvVarSpecs: []spec.AuthEnvVar{{
+				Name: "PRINTING_PRESS_CLIENT_PROFILE", Kind: spec.AuthEnvVarKindPerCall,
+				Required: true, Sensitive: false,
+			}},
+			EndpointTemplateVars: []string{"access_token"},
+		})
+
+		require.NoError(t, WriteMCPBManifest(dir))
+		got := readMCPBManifest(t, dir)
+
+		assert.Equal(t, "${user_config.printing_press_client_profile}", got.Server.MCPConfig.Env["PRINTING_PRESS_CLIENT_PROFILE"])
+		assert.Equal(t, "${user_config.shopify_access_token}", got.Server.MCPConfig.Env["SHOPIFY_ACCESS_TOKEN"],
+			"required {access_token} must still be collected when its default env name is credential-shaped")
+		token, ok := got.UserConfig["shopify_access_token"]
+		require.True(t, ok, "omitting the binding leaves the generated client unset")
+		assert.Equal(t, "SHOPIFY_ACCESS_TOKEN", token.Title)
+		assert.True(t, token.Required)
+		assert.True(t, token.Sensitive, "credential-shaped endpoint defaults stay masked")
+		profile, ok := got.UserConfig["printing_press_client_profile"]
+		require.True(t, ok, "a CLI that only declares the profile variable keeps that binding")
+		assert.False(t, profile.Sensitive)
 	})
 
 	t.Run("endpoint template vars emit required user_config fields", func(t *testing.T) {
@@ -1700,6 +2170,51 @@ func TestWriteMCPBManifest(t *testing.T) {
 	})
 }
 
+func TestEndpointTemplateEnvVarRejectsAuthCollision(t *testing.T) {
+	m := CLIManifest{
+		APIName:                      "shopify",
+		AuthEnvVars:                  []string{"PRINTING_PRESS_CLIENT_PROFILE"},
+		EndpointTemplateVars:         []string{"shop", "access_token"},
+		EndpointTemplateEnvOverrides: map[string]string{"shop": "SHOPIFY_ACCESS_TOKEN"},
+	}
+
+	assert.True(t, isAuthOrCredentialEnvVar(m, "SHOPIFY_ACCESS_TOKEN"))
+	assert.True(t, isAuthOrCredentialEnvVar(m, "PRINTING_PRESS_CLIENT_PROFILE"))
+	assert.False(t, isAuthOrCredentialEnvVar(m, "SHOPIFY_SHOP"))
+	assert.False(t, isAuthOrCredentialEnvVar(m, "ST_TENANT_ID"))
+
+	assert.Equal(t, "SHOPIFY_SHOP", endpointTemplateEnvVar(m, "shop"),
+		"credential-named override must fall back to the default endpoint env name")
+	assert.Equal(t, "SHOPIFY_ACCESS_TOKEN", endpointTemplateEnvVar(m, "access_token"),
+		"a placeholder whose own default name is credential-shaped is kept")
+
+	legacy := m
+	legacy.generatedEnvReads = map[string]struct{}{"SHOPIFY_ACCESS_TOKEN": {}}
+	assert.Equal(t, "SHOPIFY_ACCESS_TOKEN", endpointTemplateEnvVar(legacy, "shop"),
+		"scan-confirmed legacy Getenv must keep the colliding installer name")
+	both := m
+	both.generatedEnvReads = map[string]struct{}{
+		"SHOPIFY_ACCESS_TOKEN": {},
+		"SHOPIFY_SHOP":         {},
+	}
+	assert.Equal(t, "SHOPIFY_SHOP", endpointTemplateEnvVar(both, "shop"),
+		"fresh source that already reads the default must not keep the colliding override")
+
+	env := map[string]string{}
+	vars := map[string]MCPBVar{}
+	bindEndpointTemplateVars(m, env, vars)
+	assert.Equal(t, "${user_config.shopify_shop}", env["SHOPIFY_SHOP"])
+	assert.Equal(t, "${user_config.shopify_access_token}", env["SHOPIFY_ACCESS_TOKEN"],
+		"required {access_token} must bind even though the default name looks like a credential")
+	shop, ok := vars["shopify_shop"]
+	require.True(t, ok)
+	assert.False(t, shop.Sensitive)
+	token, ok := vars["shopify_access_token"]
+	require.True(t, ok)
+	assert.True(t, token.Sensitive)
+	assert.True(t, token.Required)
+}
+
 func TestWriteMCPBManifestPreservesExistingDisplayName(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1907,6 +2422,150 @@ func TestRefreshCLIManifestFromSpecRefreshesDisplayName(t *testing.T) {
 	assert.Equal(t, "Cal.com", got.DisplayName)
 }
 
+func TestRefreshCLIManifestFromSpecPreservesNovelFeaturesBuilt(t *testing.T) {
+	dir := t.TempDir()
+	built := []NovelFeatureManifest{
+		{Name: "Health", Command: "health", Description: "Summarize health."},
+		{Name: "Stale", Command: "stale", Description: "Find stale items."},
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{
+  "schema_version": 1,
+  "api_name": "example",
+  "cli_name": "example-pp-cli",
+  "auth_type": "api_key",
+  "novel_features": [{"name":"Health","command":"health","description":"Summarize health."}],
+  "novel_features_built": [
+    {"name":"Health","command":"health","description":"Summarize health."},
+    {"name":"Stale","command":"stale","description":"Find stale items."}
+  ],
+  "research_note": "keep-me"
+}
+`), 0o644))
+
+	require.NoError(t, RefreshCLIManifestFromSpec(dir, &spec.APISpec{
+		Name: "example",
+		Auth: spec.AuthConfig{Type: "none"},
+	}))
+
+	data, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &raw))
+	assert.JSONEq(t, `[{"name":"Health","command":"health","description":"Summarize health."},{"name":"Stale","command":"stale","description":"Find stale items."}]`, string(raw["novel_features_built"]))
+	assert.JSONEq(t, `"keep-me"`, string(raw["research_note"]), "unknown research-originated keys must survive refresh")
+
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "none", got.AuthType, "spec-derived auth_type must still refresh")
+	require.Len(t, got.NovelFeaturesBuilt, 2)
+	assert.Equal(t, built, got.NovelFeaturesBuilt)
+	require.Len(t, got.NovelFeatures, 1)
+}
+
+func TestRefreshCLIManifestFromSpecPreservesHomepage(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{
+  "schema_version": 1,
+  "api_name": "example",
+  "cli_name": "example-pp-cli",
+  "homepage": "https://example.com"
+}
+`), 0o644))
+
+	require.NoError(t, RefreshCLIManifestFromSpec(dir, &spec.APISpec{
+		Name:       "example",
+		WebsiteURL: "https://docs.example.com",
+	}))
+
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "https://example.com", got.Homepage)
+}
+
+func TestRefreshCLIManifestFromSpecPreservesDataSources(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{
+  "schema_version": 1,
+  "api_name": "example",
+  "cli_name": "example-pp-cli",
+  "data_sources": [{"name": "Example Feed", "homepage": "https://example.com"}]
+}
+`), 0o644))
+
+	require.NoError(t, RefreshCLIManifestFromSpec(dir, &spec.APISpec{Name: "example"}))
+
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	assert.Equal(t, []DataSource{{Name: "Example Feed", Homepage: "https://example.com"}}, got.DataSources)
+}
+
+func TestCLIManifestCatalogKeyOrderMatchesAcrossWritePaths(t *testing.T) {
+	m := CLIManifest{
+		SchemaVersion: 1,
+		APIName:       "example",
+		CLIName:       "example-pp-cli",
+		Description:   "Example CLI.",
+		Homepage:      "https://example.com",
+		DataSources:   []DataSource{{Name: "Example Feed"}},
+		MCPBinary:     "example-pp-mcp",
+	}
+
+	typedDir := t.TempDir()
+	require.NoError(t, WriteCLIManifest(typedDir, m))
+	typed, err := os.ReadFile(filepath.Join(typedDir, CLIManifestFilename))
+	require.NoError(t, err)
+
+	rawDir := t.TempDir()
+	require.NoError(t, writeCLIManifestPreservingRaw(rawDir, m, map[string]json.RawMessage{
+		"research_note": json.RawMessage(`"keep-me"`),
+	}))
+	merged, err := os.ReadFile(filepath.Join(rawDir, CLIManifestFilename))
+	require.NoError(t, err)
+
+	keyOrder := func(data []byte) []string {
+		var keys []string
+		for line := range strings.SplitSeq(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, `"`) && strings.Contains(line, `":`) {
+				keys = append(keys, line[1:strings.Index(line[1:], `"`)+1])
+			}
+		}
+		return keys
+	}
+	typedKeys := keyOrder(typed)
+	mergedKeys := keyOrder(merged)
+	require.Contains(t, typedKeys, "homepage")
+	require.Contains(t, typedKeys, "data_sources")
+	assert.Equal(t, "data_sources", typedKeys[slices.Index(typedKeys, "homepage")+1], "data_sources sits right after homepage")
+	assert.Equal(t, typedKeys, mergedKeys[:len(typedKeys)], "homepage and data_sources must sit in the same position on both write paths")
+}
+
+func TestRefreshCLIManifestFromSpecPreservesCompactNovelFeaturesBuilt(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{
+  "schema_version": 1,
+  "api_name": "example",
+  "cli_name": "example-pp-cli",
+  "novel_features_built": [{"name":"Health","command":"health"}]
+}
+`), 0o644))
+
+	require.NoError(t, RefreshCLIManifestFromSpec(dir, &spec.APISpec{Name: "example"}))
+
+	data, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &raw))
+	assert.JSONEq(t, `[{"name":"Health","command":"health"}]`, string(raw["novel_features_built"]))
+
+	got, err := ReadCLIManifest(dir)
+	require.NoError(t, err)
+	require.Len(t, got.NovelFeaturesBuilt, 1)
+	assert.Equal(t, "Health", got.NovelFeaturesBuilt[0].Name)
+	assert.Equal(t, "health", got.NovelFeaturesBuilt[0].Command)
+	assert.Empty(t, got.NovelFeaturesBuilt[0].Description)
+}
+
 func writeManifest(t *testing.T, dir string, m CLIManifest) {
 	t.Helper()
 	data, err := json.Marshal(m)
@@ -1959,6 +2618,11 @@ func TestDetectSpecFormat(t *testing.T) {
 		{
 			name:     "internal spec",
 			data:     []byte("name: test\nbase_url: https://api.example.com"),
+			expected: "internal",
+		},
+		{
+			name:     "internal spec with type prose in description",
+			data:     []byte("name: payments\nbase_url: https://api.example.com\nresources:\n  payments:\n    endpoints:\n      list:\n        method: GET\n        path: /payments\n        params:\n          - name: payment_type\n            description: Free-text payment type label mentioning type Query and a scalar value\n"),
 			expected: "internal",
 		},
 		{
@@ -2528,7 +3192,8 @@ func TestWriteManifestForGenerateDoesNotPreserveStaleSpecURLWhenFreshSourceIsPat
 
 	got := readPublishedManifest(t, dir)
 	assert.Empty(t, got.SpecURL)
-	assert.Equal(t, filepath.Base(specPath), got.SpecPath)
+	// Repointed to the shipped archive name.
+	assert.Equal(t, "spec.json", got.SpecPath)
 }
 
 func TestWriteManifestForGenerateFreshValuesReplaceExistingManifestExtras(t *testing.T) {
@@ -2687,4 +3352,154 @@ func TestWriteManifestForGenerateNoCategoryAnywhere(t *testing.T) {
 
 	got := readPublishedManifest(t, dir)
 	assert.Empty(t, got.Category, "manifest.Category should stay empty when no source provides one")
+}
+
+func TestPersistGenerateCategoryWritesResearchStateAndPipelineState(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("PRINTING_PRESS_HOME", tmp)
+	t.Setenv("PRINTING_PRESS_SCOPE", "test-scope")
+	t.Setenv("PRINTING_PRESS_REPO_ROOT", tmp)
+
+	workDir := filepath.Join(tmp, "working", "test-pp-cli")
+	require.NoError(t, os.MkdirAll(workDir, 0o755))
+	state := NewStateWithRun("test", workDir, "run-persist-cat", "test-scope")
+	require.NoError(t, state.Save())
+
+	researchDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(researchDir, "state.json"), []byte(`{"api_name":"test","run_id":"run-persist-cat"}`+"\n"), 0o644))
+
+	require.NoError(t, PersistGenerateCategory(researchDir, workDir, "ai"))
+
+	loaded, err := FindStateByWorkingDir(workDir)
+	require.NoError(t, err)
+	assert.Equal(t, "ai", loaded.Category)
+
+	rs, ok := loadGenerateResearchState(researchDir)
+	require.True(t, ok)
+	assert.Equal(t, "ai", rs.Category)
+}
+
+func TestPersistGenerateCategoryReturnsParseError(t *testing.T) {
+	researchDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(researchDir, "state.json"), []byte("not json"), 0o644))
+	err := PersistGenerateCategory(researchDir, "", "ai")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "parsing research state")
+}
+
+func TestWriteManifestForGenerateRepointsSpecPathToArchivedSpec(t *testing.T) {
+	dir := t.TempDir()
+	specContent := []byte(`{"openapi": "3.0.0", "info": {"title": "Test"}}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "spec.json"), specContent, 0o644))
+
+	// Local source spec basename (exa-openapi.json) does not exist in the
+	// packaged tree; the manifest must point at the shipped spec.json.
+	require.NoError(t, WriteManifestForGenerate(GenerateManifestParams{
+		APIName:   "test-api",
+		SpecSrcs:  []string{filepath.Join(t.TempDir(), "exa-openapi.json")},
+		OutputDir: dir,
+		RunID:     "20260517-091036",
+	}))
+
+	data, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	var got CLIManifest
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, "spec.json", got.SpecPath,
+		"spec_path must resolve to the shipped archived spec, not the source basename")
+}
+
+func TestWriteManifestForGenerateKeepsSourceBasenameWhenNoArchivedSpec(t *testing.T) {
+	dir := t.TempDir()
+	// No spec.json/spec.yaml/spec.yml in OutputDir: a direct caller without an
+	// archive name must keep the source basename instead of fabricating one.
+	require.NoError(t, WriteManifestForGenerate(GenerateManifestParams{
+		APIName:   "test-api",
+		SpecSrcs:  []string{filepath.Join(t.TempDir(), "schema.graphql")},
+		OutputDir: dir,
+		RunID:     "20260517-091036",
+	}))
+
+	data, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	require.NoError(t, err)
+	var got CLIManifest
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, "schema.graphql", got.SpecPath,
+		"without an archive name, an unrecognized source extension stays unchanged")
+}
+
+func TestWriteManifestForGenerateUsesSelectedArchiveName(t *testing.T) {
+	tests := []struct {
+		name     string
+		sources  []string
+		archive  string
+		wantPath string
+	}{
+		{
+			name:     "merged specs use JSON archive",
+			sources:  []string{"v1.yaml", "v2.yaml"},
+			archive:  "spec.json",
+			wantPath: "spec.json",
+		},
+		{
+			name:     "nonstandard source uses selected YAML archive",
+			sources:  []string{"schema.graphql"},
+			archive:  "spec.yaml",
+			wantPath: "spec.yaml",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, WriteManifestForGenerate(GenerateManifestParams{
+				APIName:         "test-api",
+				SpecSrcs:        tt.sources,
+				SpecArchiveName: tt.archive,
+				OutputDir:       dir,
+				RunID:           "20260517-091036",
+			}))
+
+			got := readPublishedManifest(t, dir)
+			assert.Equal(t, tt.wantPath, got.SpecPath)
+		})
+	}
+}
+
+func TestSourceRegistersPlatformSource(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{name: "definition only", src: "func registerPlatformSource(registration platformSourceRegistration) {\n}\n", want: false},
+		{name: "call in init", src: "func init() {\n\tregisterPlatformSource(platformSourceRegistration{Source: \"shopify\"})\n}\n", want: true},
+		{name: "definition then call", src: "func registerPlatformSource(registration platformSourceRegistration) {}\nfunc init() { registerPlatformSource(platformSourceRegistration{}) }\n", want: true},
+		{name: "unrelated", src: "package cli\n", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, sourceRegistersPlatformSource(tt.src))
+		})
+	}
+}
+
+func TestNeedsMCPBClientProfileBindingSkipsGeneratedDefinition(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "platform_cli.go"), []byte(`package cli
+
+func registerPlatformSource(registration platformSourceRegistration) {
+}
+`), 0o644))
+	assert.False(t, needsMCPBClientProfileBinding(dir))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "adapter.go"), []byte(`package cli
+
+func init() {
+	registerPlatformSource(platformSourceRegistration{Source: "shopify"})
+}
+`), 0o644))
+	assert.True(t, needsMCPBClientProfileBinding(dir))
 }

@@ -53,7 +53,7 @@ func TestClientHonorsSpecBasePath(t *testing.T) {
 	assert.Regexp(t, requestBaseURL, client,
 		"RequestBaseURL() should be emitted and return BaseURL+BasePath even without HTML extraction")
 
-	cacheKeyBody := clientCacheKeyBody(t, client)
+	cacheKeyBody := clientCacheKeyForBody(t, client)
 	assert.Contains(t, cacheKeyBody, `"|base_path=" + c.BasePath`,
 		"cache key should include BasePath so a config change invalidates correctly")
 
@@ -66,7 +66,7 @@ func TestClientHonorsSpecBasePath(t *testing.T) {
 		"Config struct should expose BasePath with a serialized tag matching the spec's config format")
 	assert.Contains(t, config, `BasePath: "/~api"`,
 		"Load() should seed cfg.BasePath from the spec default")
-	assert.Contains(t, config, `os.Getenv("BASEPATH_HONORED_BASE_PATH")`,
+	assert.Contains(t, config, `cliutil.EnvOverride("BASEPATH_HONORED_BASE_PATH")`,
 		"Load() should accept an env-var override for BasePath")
 }
 
@@ -144,7 +144,7 @@ func TestClientBasePathLiveRequest(t *testing.T) {
 	binaryPath := filepath.Join(outputDir, "bplive-pp-cli")
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/bplive-pp-cli")
 
-	cmd := exec.Command(binaryPath, "things", "list", "--json")
+	cmd := exec.Command(binaryPath, "things", "--json")
 	cmd.Env = append(os.Environ(), "BPLIVE_BASE_URL="+server.URL)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -168,15 +168,15 @@ func TestEndpointPathWithBaseLeavesAbsolutePathAlone(t *testing.T) {
 	t.Parallel()
 
 	assert.Equal(t, "https://clob.example.com/book",
-		endpointPathWithBase("https://gamma.example.com", "https://clob.example.com/book"))
+		spec.EndpointPathWithBase("https://gamma.example.com", "https://clob.example.com/book"))
 	assert.Equal(t, "http://clob.example.com/book",
-		endpointPathWithBase("https://gamma.example.com", "http://clob.example.com/book"))
+		spec.EndpointPathWithBase("https://gamma.example.com", "http://clob.example.com/book"))
 	assert.Equal(t, "https://gamma.example.com/v1/book",
-		endpointPathWithBase("https://gamma.example.com/v1/", "/book"))
+		spec.EndpointPathWithBase("https://gamma.example.com/v1/", "/book"))
 	// Protocol-relative URLs remain relative paths for this fix. Only
 	// explicit http:// and https:// endpoint paths select another host.
 	assert.Equal(t, "https://gamma.example.com//cdn.example.com/book",
-		endpointPathWithBase("https://gamma.example.com", "//cdn.example.com/book"))
+		spec.EndpointPathWithBase("https://gamma.example.com", "//cdn.example.com/book"))
 }
 
 // TestClientAbsoluteEndpointPathLiveRequest proves internal YAML specs can

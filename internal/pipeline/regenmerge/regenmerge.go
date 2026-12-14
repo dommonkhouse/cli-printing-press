@@ -7,6 +7,8 @@ package regenmerge
 import (
 	"fmt"
 	"path/filepath"
+
+	"github.com/mvanhorn/cli-printing-press/v4/internal/pipeline"
 )
 
 // Verdict names a per-file classification produced by Classify.
@@ -44,10 +46,10 @@ const (
 	// VerdictTemplatedValueDrift marks a file whose decl-set matches fresh's
 	// and whose body-call-targets match (so body-drift didn't fire) but
 	// whose top-level decls render to different go/printer text. Catches
-	// literal-value drift (e.g., const authPrefix = "Bearer " → "Token ")
-	// and identifier-rename drift in selector positions (e.g., cfg.Bearer
-	// → cfg.Token) — the cases body-drift's call-target walker misses.
-	// Preserve published; surface for human review.
+	// literal-value drift (e.g., const authPrefix = "Bearer " → "Token "),
+	// identifier-rename drift in selector positions (e.g., cfg.Bearer
+	// → cfg.Token), and a const↔var (or other token) kind change for a
+	// name both trees declare. Preserve published; surface for human review.
 	VerdictTemplatedValueDrift Verdict = "TEMPLATED-VALUE-DRIFT"
 
 	// VerdictPublishedOnlyTemplated marks a file present only in published
@@ -88,6 +90,28 @@ type FileClassification struct {
 	// ValueDrift is populated for TEMPLATED-VALUE-DRIFT verdict. Lists
 	// per-decl the rendered text differences between published and fresh.
 	ValueDrift *ValueDrift `json:"value_drift,omitempty"`
+
+	// BothSides is set when a base tree is available and a shared function
+	// differs from that original emission on both the published side and the
+	// fresh side. Merged names were combined. Conflicts did not merge; Apply
+	// refuses them unless AllowDeclConflicts is set, and those functions then
+	// keep the fresh body.
+	BothSides *BothSides `json:"both_sides,omitempty"`
+}
+
+// BothSides records shared functions changed on both sides of the base tree.
+type BothSides struct {
+	Merged    []string       `json:"merged,omitempty"`
+	Conflicts []DeclConflict `json:"conflicts,omitempty"`
+}
+
+// DeclConflict is one shared function whose published and fresh edits did not
+// merge. The three snippets are the conflicting region, clipped for display.
+type DeclConflict struct {
+	Name      string `json:"name"`
+	Base      string `json:"base"`
+	Fresh     string `json:"fresh"`
+	Published string `json:"published"`
 }
 
 // ValueDrift records per-decl rendered-text differences between published and
@@ -182,6 +206,15 @@ type MergeReport struct {
 
 	LostRegistrations []LostRegistration `json:"lost_registrations,omitempty"`
 	GoMod             *GoModMerge        `json:"go_mod,omitempty"`
+
+	// BothSidesNote is set when no base tree was available, so a hand edit
+	// inside a shared declaration cannot be distinguished from a template change.
+	BothSidesNote string `json:"both_sides_note,omitempty"`
+
+	// ReemittedRemovedFiles lists fresh paths a patch record says must stay
+	// absent. Dry-run surfaces them; Apply and MergeIntoFreshTree still fail
+	// closed through ValidatePatchRecords when the path is present.
+	ReemittedRemovedFiles []string `json:"reemitted_removed_files,omitempty"`
 }
 
 // Options configure Classify, Apply, and MergeIntoFreshTree behavior.
@@ -196,13 +229,21 @@ type Options struct {
 	// fresh is authoritative.
 	BaseDir string
 
+	// AllowDeclConflicts lets Apply and MergeIntoFreshTree continue when a
+	// shared function changed on both sides and the line merge conflicted.
+	// Those functions keep the fresh body. The published body is not installed.
+	AllowDeclConflicts bool
+
 	// NovelOnly restricts MergeIntoFreshTree to preserve only NOVEL and
 	// NOVEL-COLLISION files; TEMPLATED-WITH-ADDITIONS, TEMPLATED-BODY-DRIFT,
-	// and TEMPLATED-VALUE-DRIFT are left as fresh emitted them, and lost
-	// AddCommand re-injection is skipped. Used by the cross-spec fallback
-	// path in `generate --force` where the classifier's heuristics aren't
-	// valid across different specs but novel hand-written files (no marker)
-	// remain user-owned regardless of spec lineage.
+	// and TEMPLATED-VALUE-DRIFT are left as fresh emitted them. Leaving
+	// Applied unset on those verdicts is what makes a dropped hand-edit
+	// distinguishable from a same-spec preserve. Lost AddCommand calls whose
+	// constructors are preserved in the novel files are still re-injected.
+	// Used by the cross-spec fallback path in `generate --force` where the
+	// classifier's heuristics aren't valid across different specs but novel
+	// hand-written files (no marker) remain user-owned regardless of spec
+	// lineage.
 	NovelOnly bool
 }
 
@@ -244,6 +285,9 @@ func Classify(publishedDir, freshDir string, opts Options) (*MergeReport, error)
 		CLIDir:   pubAbs,
 		FreshDir: freshAbs,
 	}
+	if baseAbs == "" {
+		report.BothSidesNote = bothSidesUnavailableNote
+	}
 
 	files, err := classifyFiles(pubAbs, freshAbs, baseAbs)
 	if err != nil {
@@ -273,6 +317,12 @@ func Classify(publishedDir, freshDir string, opts Options) (*MergeReport, error)
 		return nil, fmt.Errorf("planning go.mod merge: %w", err)
 	}
 	report.GoMod = gomod
+
+	reemitted, err := pipeline.ReemittedRemovedFiles(pubAbs, freshAbs)
+	if err != nil {
+		return nil, fmt.Errorf("checking removed patch files: %w", err)
+	}
+	report.ReemittedRemovedFiles = reemitted
 
 	return report, nil
 }

@@ -2,7 +2,7 @@
 name: printing-press-publish
 description: Publish a generated CLI to the printing-press-library repo
 version: 0.1.0
-min-binary-version: "4.0.0"
+min-binary-version: "4.36.3"
 allowed-tools:
   - Bash
   - Read
@@ -11,6 +11,7 @@ allowed-tools:
   - Glob
   - Grep
   - AskUserQuestion
+created_by: user
 ---
 
 # /printing-press publish
@@ -61,10 +62,11 @@ fresh-turn invocation for this journal-only mode.
 If the fresh user-authored request includes `--skip-live-test=<reason>`, record
 the exact non-empty reason as `SKIP_LIVE_TEST_REASON` and remove the flag before
 resolving the CLI name. This is the only supported escape valve for the
-publish-time live test gate. Use it only for auth-unavailable, known upstream
-outage, LAN-unreachable hardware APIs, or similarly concrete operator-approved
-cases; never infer a skip from ordinary latency or from the presence of an
-older Phase 5 marker.
+publish-time live test gate. Use it only when the phase5 gate accepts a skip
+for this CLI: auth-unavailable on a credentialed API, or
+`lan-unreachable-from-generation-host` for LAN-only hardware. A no-auth cloud
+API, including during an upstream outage, needs a pass marker. Never infer a
+skip from ordinary latency or from the presence of an older Phase 5 marker.
 
 The public library treats `library/<category>/<api-slug>/.printing-press.json`
 and `manifest.json` as the source of truth for registry-display fields. Do not
@@ -176,7 +178,7 @@ Before doing anything else:
 
 <!-- PRESS_SETUP_CONTRACT_START -->
 ```bash
-# min-binary-version: 4.0.0
+# min-binary-version: 4.36.3
 
 # Derive scope first — needed for local build detection
 _scope_dir="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
@@ -215,7 +217,7 @@ if ! command -v go >/dev/null 2>&1; then
   echo "[setup-error] Go toolchain not found."
   echo ""
   echo "This Printing Press flow runs Go-based build or validation commands."
-  echo "Install Go 1.26.4 or newer from https://go.dev/dl/, then verify with:"
+  echo "Install Go 1.26.12 or newer from https://go.dev/dl/, then verify with:"
   echo "  go version"
   echo "Then re-run this skill."
   echo ""
@@ -224,7 +226,11 @@ fi
 echo "PRINTING_PRESS_BIN=$PRINTING_PRESS_BIN"
 
 _pp_semver_lt() {
-  awk -v a="$1" -v b="$2" 'BEGIN {
+  if [ -z "${PP_SEMVER_A:-}" ] || [ -z "${PP_SEMVER_B:-}" ]; then
+    echo "[setup-error] semver comparison inputs are missing." >&2
+    return 2
+  fi
+  awk -v a="${PP_SEMVER_A:-}" -v b="${PP_SEMVER_B:-}" 'BEGIN {
     split(a, x, "."); split(b, y, ".")
     for (i = 1; i <= 3; i++) {
       if ((x[i] + 0) < (y[i] + 0)) exit 0
@@ -235,13 +241,15 @@ _pp_semver_lt() {
 }
 
 _pp_go_version_norm() {
-  printf '%s\n' "$1" | sed -nE 's/.*go([0-9]+)\.([0-9]+)(\.([0-9]+))?.*/\1.\2.\4/p' | awk -F. 'NF >= 2 { printf "%d.%d.%d\n", $1, $2, ($3 == "" ? 0 : $3) }'
+  printf '%s\n' "${PP_GO_VERSION_INPUT:-}" | sed -nE 's/.*go([0-9]+)\.([0-9]+)(\.([0-9]+))?.*/\1.\2.\4/p' | sed -E 's/\.$/.0/'
 }
 
 _pp_check_go_currency() {
-  _pp_go_installed="$(_pp_go_version_norm "$(go env GOVERSION 2>/dev/null)")"
-  _pp_go_required="$(_pp_go_version_norm "$(go version "$PRINTING_PRESS_BIN" 2>/dev/null)")"
-  if [ -z "$_pp_go_installed" ] || [ -z "$_pp_go_required" ] || ! _pp_semver_lt "$_pp_go_installed" "$_pp_go_required"; then
+  _pp_go_installed="$(PP_GO_VERSION_INPUT="$(go env GOVERSION 2>/dev/null)" _pp_go_version_norm)"
+  _pp_go_required="$(PP_GO_VERSION_INPUT="$(go version "$PRINTING_PRESS_BIN" 2>/dev/null)" _pp_go_version_norm)"
+  PP_SEMVER_A="$_pp_go_installed"
+  PP_SEMVER_B="$_pp_go_required"
+  if [ -z "$_pp_go_installed" ] || [ -z "$_pp_go_required" ] || ! _pp_semver_lt; then
     return 0
   fi
 
@@ -287,7 +295,11 @@ _pp_check_disk_space() {
     _pp_disk_path="$(dirname "$_pp_disk_path")"
   done
 
-  _pp_disk_avail_kb="$(df -Pk "$_pp_disk_path" 2>/dev/null | awk 'NR == 2 { print $4; exit }')"
+  _pp_disk_avail_kb="$(df -Pk "$_pp_disk_path" 2>/dev/null | awk 'BEGIN {
+    if ((getline header) <= 0 || (getline record) <= 0) exit
+    field_count = split(record, fields)
+    if (field_count >= 4) print fields[4]
+  }')"
   case "$_pp_disk_avail_kb" in
     ""|*[!0-9]*) return 0 ;;
   esac
@@ -428,6 +440,19 @@ Read `.printing-press.json` from the resolved CLI directory.
    - payments, auth, commerce, ai, food-and-dining, health, maps, media-and-entertainment, devices, other
    - travel
 
+## Step 3.5: The Greptile review contract — read before opening the PR
+
+Every PR into the public library gets an automated Greptile review plus a `Greptile policy gate` CI job. The canonical contract is the library's [`AGENTS.md → "Automated code review with Greptile"`](https://github.com/mvanhorn/printing-press-library/blob/main/AGENTS.md#automated-code-review-with-greptile); the essentials:
+
+- **The bar is resolving every Greptile finding before merge — the 0-5 score is a confidence signal, not the gate.** A 4/5 with everything resolved is ready; a 5/5 with open P1s is not. Treat every P0 and P1 as blocking; P2s need a fix or a concrete deferral reply.
+- **Reviews are incremental**: every push re-triggers a fresh review that can surface new findings. Drive the PR to a *stable* green — never declare done after round one.
+- **Read the latest `greptile-apps` top-level summary, not just inline threads.** Summaries can carry actionable `Comments Outside Diff` blocks even when the thread list is empty. Run the repo's review-state helper before declaring ready:
+  ```bash
+  python3 .github/scripts/pr-review-state/greptile_feedback.py <PR_NUMBER>
+  ```
+- **Timeout recovery**: if the policy gate fails with `Timed out waiting for Greptile Review to complete` (large new-CLI diffs are the common trigger), the gate auto-posts `@greptileai review` after ~3 minutes; if that doesn't recover, post `@greptileai review` yourself and wait.
+- **The score gate**: the policy gate requires the latest Greptile comment on the current head SHA to carry `Confidence Score: ≥ 4/5`. A new push re-runs it — keep the score meeting threshold on the final head.
+
 ## Step 4: Validate
 
 Run:
@@ -475,6 +500,27 @@ works against the real upstream API. Do not rely on an older
 `phase5-acceptance.json` from generation or polish because the CLI may have
 been hand-edited since that marker was written.
 
+The one thing this step reuses is a recorded `pp:live-happy-path` run. Those
+commands were approved for one real run in Phase 5, so this step never runs
+them again and never passes `--allow-destructive`, which would apply to every
+mutating command in the run. `--reuse-live-happy-path` counts a recorded run
+only when the marker's `source_fingerprint`, API, and run match the current
+tree. If the source changed, or the run was never recorded, the feature reports
+hollow with that reason. Stop and ask the operator to approve a new
+`dogfood --live --allow-destructive` run; do not add the flag here.
+
+**Marker invalidation and sync.** The acceptance marker carries a source
+fingerprint; any `.go` edit after it was written makes `publish package` fail
+with "phase5 marker source fingerprint does not match". Replacing only the
+stamped `var version = "..."` string in `internal/cli/root.go`,
+`internal/cli/version.go`, or `cmd/<name>-pp-mcp/main.go` does not; any other
+edit in those files does. Re-run this live gate
+after every source change and write the marker to **both** copies: the embedded
+`$CLI_DIR/.manuscripts/<run>/proofs/` and the archived
+`$PRESS_MANUSCRIPTS/<api>/<run>/proofs/` (manuscript lookup is archive-first;
+proof lookup is embedded-first — a stale copy in either location blocks
+packaging).
+
 Resolve the Phase 5 proofs directory from the CLI manifest:
 
 ```bash
@@ -497,20 +543,61 @@ elif [ ! -d "$PROOFS_DIR" ] && [ -n "$CLI_NAME" ] && [ -d "$PRESS_MANUSCRIPTS/$C
   PROOFS_DIR="$PRESS_MANUSCRIPTS/$CLI_NAME/$RUN_ID/proofs"
 fi
 mkdir -p "$PROOFS_DIR"
+
+RESEARCH_DIR="$(dirname "$PROOFS_DIR")/research"
+if [ ! -f "$RESEARCH_DIR/research.json" ] && [ -f "$(dirname "$PROOFS_DIR")/research.json" ]; then
+  RESEARCH_DIR="$(dirname "$PROOFS_DIR")"
+fi
+if [ ! -f "$RESEARCH_DIR/research.json" ]; then
+  echo "ERROR: publish live gate requires the run research.json at $RESEARCH_DIR." >&2
+  exit 1
+fi
 ```
 
+Phase 5 markers are bound to the source tree that was exercised. `dogfood --live`
+and `dogfood --write-skip` record `source_fingerprint` and per-file hashes with
+the same capture the gate validates. Do not hash the tree in the shell.
+Publish validation recomputes the fingerprint from the current CLI directory
+and refuses a marker from a drifted tree, naming changed source files when the
+marker has them. README-only edits are outside this fingerprint and do not
+invalidate the gate.
+
 If `SKIP_LIVE_TEST_REASON` is unset, run full live dogfood and write a fresh
-acceptance marker into that proofs directory:
+acceptance marker into that proofs directory. Send the raw `--json` transcript
+to a private temporary directory outside every manuscript tree. It contains
+API response bodies and absolute host paths. `mktemp -d` creates that directory
+mode `0700`; the transcript file is mode `0600`. After the gate, delete the
+directory: on failure, print the failing commands first, then delete it; on
+success, delete it before continuing. `publish package` enforces the same
+boundary: it omits live-dogfood and live-gate JSON reports whatever the
+filename (a top-level `tests` array whose entries carry `output_sample`, or
+`dir` + `binary` + `verdict` + `tests`), plus `publish-live-gate*.json`,
+`*-publish-live-gate.json`, `dogfood-results*.json`,
+`*-dogfood-results.json`, and `pipeline/` trees, including copies already
+saved under proofs by an earlier dogfood run. It still copies
+`phase5-acceptance.json` and `phase5-skip.json`. Home paths under
+`printing-press` or a dotfile directory, and any absolute `.runstate` path,
+are rewritten to `<cli-dir>` and `<runstate>` in other shipped manuscript
+text. The package step also drops `review/` directories, raw proof sample
+directories under `proofs/` whose names contain `sample`, and SQLite stores
+(`*.db`, `*.sqlite`, `*.sqlite3`, and `-wal` / `-shm` / `-journal` sidecars)
+from the archived run and from an embedded `.manuscripts` fallback.
+`--include-raw-captures` does not restore them. `publish package` prints the
+paths it left out.
 
 ```bash
-LIVE_GATE_JSON="$PROOFS_DIR/publish-live-gate.json"
+LIVE_GATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/printing-press-publish.XXXXXX")
+chmod 700 "$LIVE_GATE_DIR"
+LIVE_GATE_JSON="$LIVE_GATE_DIR/${API_SLUG}-${RUN_ID}-publish-live-gate.json"
 LIVE_GATE_ARGS=(
   dogfood
   --dir "$CLI_DIR"
   --live
   --level full
   --timeout 120s
+  --research-dir "$RESEARCH_DIR"
   --write-acceptance "$PROOFS_DIR/phase5-acceptance.json"
+  --reuse-live-happy-path "$PROOFS_DIR/phase5-acceptance.json"
   --json
 )
 if [ -n "$AUTH_ENV" ]; then
@@ -518,11 +605,20 @@ if [ -n "$AUTH_ENV" ]; then
 fi
 
 rm -f "$PROOFS_DIR/phase5-skip.json"
-if ! "$PRINTING_PRESS_BIN" "${LIVE_GATE_ARGS[@]}" >"$LIVE_GATE_JSON"; then
-  echo "Publish live gate failed. See $LIVE_GATE_JSON and $PROOFS_DIR/phase5-acceptance.json."
+if ! (
+  umask 077
+  set +e
+  "$PRINTING_PRESS_BIN" "${LIVE_GATE_ARGS[@]}" >"$LIVE_GATE_JSON"
+  live_gate_status=$?
+  chmod 600 "$LIVE_GATE_JSON" 2>/dev/null || true
+  exit "$live_gate_status"
+); then
+  echo "Publish live gate failed. See $PROOFS_DIR/phase5-acceptance.json."
   jq -r '.tests[]? | select(.status == "fail") | "- \(.command) [\(.kind)]: \(.reason // "failed")"' "$LIVE_GATE_JSON" 2>/dev/null || true
+  rm -rf "$LIVE_GATE_DIR"
   exit 1
 fi
+rm -rf "$LIVE_GATE_DIR"
 ```
 
 On failure, stop exactly like Step 4's `passed: false`: no managed clone, no
@@ -530,20 +626,23 @@ branch, no package, no PR. Report the failed command, exit code when present,
 stderr or reason snippet, and the path to the fresh proof files so the operator
 can re-run dogfood and fix the CLI.
 
-If `SKIP_LIVE_TEST_REASON` is set from `--skip-live-test=<reason>`, write a
-fresh skip marker instead of running dogfood:
+If `SKIP_LIVE_TEST_REASON` is set from `--skip-live-test=<reason>`, ask the
+Printing Press to write a fresh skip marker instead of running dogfood. The
+command records `source_fingerprint` and `source_files` with the capture the
+gate validates, and it refuses a skip the gate would reject, including a
+no-credential skip while the credential env var is set.
 
 ```bash
 SKIP_REASON_LOWER=$(printf '%s' "$SKIP_LIVE_TEST_REASON" | tr '[:upper:]' '[:lower:]')
 case "$AUTH_TYPE" in
-  api_key|bearer_token|oauth2)
+  api_key|bearer_token|oauth2|oauth2_refresh)
     ;;
   none)
     case "$SKIP_REASON_LOWER" in
-      *upstream*outage*|lan-unreachable-from-generation-host)
+      lan-unreachable-from-generation-host)
         ;;
       *)
-        echo "ERROR: --skip-live-test is only valid for auth_type=none during a known upstream outage or LAN-unreachable hardware case."
+        echo "ERROR: --skip-live-test for auth_type=none is only valid with reason lan-unreachable-from-generation-host. A no-auth cloud API, including during an upstream outage, needs a phase5 pass marker."
         exit 1
         ;;
     esac
@@ -554,36 +653,19 @@ case "$AUTH_TYPE" in
     ;;
 esac
 
-API_KEY_AVAILABLE=false
-if [ -n "$AUTH_ENV" ] && [ -n "${!AUTH_ENV:-}" ]; then
-  API_KEY_AVAILABLE=true
-fi
-
 rm -f "$PROOFS_DIR/phase5-acceptance.json"
-jq -n \
-  --arg api "$API_SLUG" \
-  --arg run "$RUN_ID" \
-  --arg reason "$SKIP_LIVE_TEST_REASON" \
-  --arg auth "$AUTH_TYPE" \
-  --argjson api_key_available "$API_KEY_AVAILABLE" \
-  --argjson browser_session_available false \
-  '{
-    schema_version: 1,
-    api_name: $api,
-    run_id: $run,
-    status: "skip",
-    level: "none",
-    skip_reason: $reason,
-    auth_context: {
-      type: $auth,
-      api_key_available: $api_key_available,
-      browser_session_available: $browser_session_available
-    }
-  }' > "$PROOFS_DIR/phase5-skip.json"
-if [ "$SKIP_REASON_LOWER" = "lan-unreachable-from-generation-host" ]; then
-  tmp_marker=$(mktemp "${TMPDIR:-/tmp}/phase5-skip.XXXXXX")
-  jq '.auth_context.local_network_only = true' "$PROOFS_DIR/phase5-skip.json" > "$tmp_marker" &&
-    mv "$tmp_marker" "$PROOFS_DIR/phase5-skip.json"
+SKIP_ARGS=(
+  dogfood
+  --dir "$CLI_DIR"
+  --write-skip "$PROOFS_DIR/phase5-skip.json"
+  --reason "$SKIP_LIVE_TEST_REASON"
+)
+if [ -n "$AUTH_ENV" ]; then
+  SKIP_ARGS+=(--auth-env "$AUTH_ENV")
+fi
+if ! "$PRINTING_PRESS_BIN" "${SKIP_ARGS[@]}"; then
+  echo "ERROR: the Printing Press refused the phase5 skip marker."
+  exit 1
 fi
 LIVE_GATE_JSON=""
 ```
@@ -814,6 +896,18 @@ MODULE_PATH="<module_path_base>/<category>/<api-slug>"
 
 For example: `github.com/mvanhorn/printing-press-library/library/productivity/notion`
 
+**`--module-path` is required in `--dest` mode.** When packaging with `--dest`,
+always pass `--module-path "$MODULE_PATH"`. Omitting it silently skips the
+go.mod/import rewrite (`RewriteModulePath` is gated on the flag), so the
+packaged CLI keeps `module <cli-name>` and the library CI rejects the PR with a
+module-path mismatch. `publish package` verifies the staged tree's module path
+after the rewrite: with `--module-path`, the staged `go.mod` must declare
+exactly that path (bare CLI-name modules still fail); without `--module-path`,
+the canonical `github.com/mvanhorn/printing-press-library/library/` prefix is
+required. Standalone `publish validate` on a source tree surfaces the check as
+a warning — the bare module name is expected there pre-rewrite; the
+authoritative failure is in the package step.
+
 Run `publish package` with `--target` to stage the CLI into a unique temporary
 directory, then copy it into the publish repo:
 
@@ -823,17 +917,26 @@ mkdir -p "$PUBLISH_STAGING_ROOT"
 STAGING_PARENT="$(mktemp -d "$PUBLISH_STAGING_ROOT/<api-slug>-XXXXXX")"
 STAGING_DIR="$STAGING_PARENT/package"
 
+# Reprints pass the existing public-library entry so package stamps its
+# runtime version declaration layout instead of leaving 0.0.0-dev.
+BASE_CLI_DIR="$(find "$PUBLISH_REPO_DIR/library" -mindepth 2 -maxdepth 2 -type d -name "<api-slug>" -print -quit)"
+PACKAGE_BASE_ARGS=()
+if [ -n "$BASE_CLI_DIR" ]; then
+  PACKAGE_BASE_ARGS=(--base-dir "$BASE_CLI_DIR")
+fi
+
 cli-printing-press publish package \
   --dir <cli-dir> \
   --category <category> \
   --target "$STAGING_DIR" \
   --module-path "$MODULE_PATH" \
+  "${PACKAGE_BASE_ARGS[@]}" \
   --json
 ```
 
-Parse the JSON result. Note the `staged_dir`, `module_path`, `manuscripts_included`, and `run_id`. The `module_path` field confirms the Go module path that was set in the packaged CLI's `go.mod` and import paths.
+Parse the JSON result. Note the `staged_dir`, `module_path`, `manuscripts_included`, and `run_id`. `excluded_manuscripts`, when present, lists manuscript paths the package left out. The `module_path` field confirms the Go module path that was set in the packaged CLI's `go.mod` and import paths. When `--base-dir` is set, `base_dir_drift` (also printed as a warning on stderr) lists library-entry files the staged package would overwrite, including files that exist only in the library entry. Read that list before the copy below. The comparison ignores the module-path rewrite, gofmt from that rewrite, release-ledger files, and runtime `var version` declarations; decide whether each remaining path is catalog work to bring back into the source tree first.
 
-`publish package` performs the mandatory vendor-prefix secret scan over the staged CLI, including copied manuscripts, before returning success. If it reports `vendor-prefix tokens detected`, stop and remove or redact the reported file:line findings before retrying. This is a hard gate and does not depend on `gitleaks`, `trufflehog`, or destination-repo push protection.
+`publish package` performs the mandatory vendor-prefix secret scan over the staged CLI, including copied manuscripts, before returning success. If it reports `vendor-prefix tokens detected`, stop and remove or redact the reported file:line findings before retrying. A SQLite store that still reaches the staged tree is reported as `unscanned SQLite database in staged package` and fails the package the same way; the manuscript filter is supposed to drop those files before the scan. This is a hard gate and does not depend on `gitleaks`, `trufflehog`, or destination-repo push protection.
 
 Then copy the staged CLI into the publish repo, replacing any existing version
 while preserving the public library's release ledger files when this is a
@@ -850,14 +953,17 @@ if [ ! -d "$STAGED_CLI_DIR" ]; then
 fi
 mkdir -p "$DEST_CATEGORY_DIR"
 
-# Preserve release-ledger files from the current public-library entry before
-# removing it. New CLIs omit .printing-press-release.json until the library's
+# Preserve release-ledger files and existing shipcheck reports from the
+# current public-library entry before removing it. New CLIs omit .printing-press-release.json until the library's
 # post-merge workflow stamps a real release; reprints keep existing changelog
 # history and release metadata until that workflow stamps the next release.
+# Fresh prints strip dogfood-results.json and workflow-verify-report.json from
+# the staged tree; reprints must copy those catalog files back so the overlay
+# does not delete them.
 RELEASE_LEDGER_TMP="$(mktemp -d)"
 PUBLISH_SWAP_DIR="$(mktemp -d "$DEST_CATEGORY_DIR/.<api-slug>.XXXXXX")"
 trap 'rm -rf "$RELEASE_LEDGER_TMP" "$PUBLISH_SWAP_DIR"' EXIT
-for LEDGER_FILE in CHANGELOG.md .printing-press-release.json; do
+for LEDGER_FILE in CHANGELOG.md .printing-press-release.json dogfood-results.json workflow-verify-report.json; do
   EXISTING_LEDGER="$(find "$PUBLISH_REPO_DIR/library" -mindepth 3 -maxdepth 3 -path "*/<api-slug>/$LEDGER_FILE" -print -quit)"
   if [ -n "$EXISTING_LEDGER" ]; then
     cp "$EXISTING_LEDGER" "$RELEASE_LEDGER_TMP/$LEDGER_FILE"
@@ -869,7 +975,7 @@ done
 # with the old CLI removed.
 cp -R "$STAGED_CLI_DIR/." "$PUBLISH_SWAP_DIR/"
 
-for LEDGER_FILE in CHANGELOG.md .printing-press-release.json; do
+for LEDGER_FILE in CHANGELOG.md .printing-press-release.json dogfood-results.json workflow-verify-report.json; do
   if [ -f "$RELEASE_LEDGER_TMP/$LEDGER_FILE" ]; then
     cp "$RELEASE_LEDGER_TMP/$LEDGER_FILE" "$PUBLISH_SWAP_DIR/$LEDGER_FILE"
   fi
@@ -882,6 +988,40 @@ mv "$PUBLISH_SWAP_DIR" "$DEST_CLI_DIR"
 rm -rf "$RELEASE_LEDGER_TMP"
 trap - EXIT
 
+# Reprints must preserve the base CLI's runtime version declaration layout as
+# well as its ledger files. Fresh prints can move `var version = ...` between
+# files, but the public library's release-ledger guard rejects those moves in a
+# normal publish PR because the post-merge release workflow owns version stamps.
+cd "$PUBLISH_REPO_DIR"
+VERSION_DECL_BASE_REF=upstream/main
+if ! git rev-parse --verify --quiet "$VERSION_DECL_BASE_REF" >/dev/null; then
+  VERSION_DECL_BASE_REF=origin/main
+fi
+VERSION_DECL_DIFF="$(git diff --unified=0 "$VERSION_DECL_BASE_REF" -- \
+  "library/*/<api-slug>/internal/cli/root.go" \
+  "library/*/<api-slug>/internal/cli/version.go" \
+  "library/*/<api-slug>/cmd/<api-slug>-pp-mcp/main.go")" || {
+  echo "failed to compare runtime version declarations with ${VERSION_DECL_BASE_REF}" >&2
+  exit 1
+}
+printf '%s\n' "$VERSION_DECL_DIFF" \
+  | grep -E '^[+-][[:space:]]*var version[[:space:]]*=' || true
+
+# If the command prints a change, stop. Do not hand-edit version declarations.
+# publish package --base-dir should already have reconciled the replacement to
+# the base tree:
+# - A root.go declaration stays in root.go with the exact stamped value; remove
+#   only the duplicate declaration from version.go and keep its command code.
+# - A version.go declaration stays in version.go with the exact stamped value;
+#   remove any fresh declaration added elsewhere in the internal CLI package.
+# - An MCP main declaration stays in MCP main with the exact stamped value. If
+#   the base MCP main hardcodes the version instead, preserve that expression.
+# - If the base has no declaration in one of these runtime surfaces, preserve
+#   that no declaration layout and its existing literal/reference form. Do not
+#   introduce the fresh print's 0.0.0-dev declaration.
+# Re-run publish package with --base-dir pointing at the existing library entry,
+# then repeat this diff. Do not continue until the command prints no matching lines.
+
 # Remove root-level binaries (should not be committed). publish package
 # already strips these before the copy; this rm -f is belt-and-suspenders
 # for the agent path. Cover the names local build paths can drop: bare slug,
@@ -890,6 +1030,10 @@ rm -f "$PUBLISH_REPO_DIR/library/<category>/<api-slug>/<api-slug>" \
       "$PUBLISH_REPO_DIR/library/<category>/<api-slug>/<cli-name>" \
       "$PUBLISH_REPO_DIR/library/<category>/<api-slug>/<cli-name>-dogfood" \
       "$PUBLISH_REPO_DIR/library/<category>/<api-slug>/<api-slug>-pp-mcp"
+
+# publish package removes `.printing-press-live-check-*` directories and
+# compiled executables at any depth from the staged tree before this copy.
+# Do not copy those paths back from <cli-dir>; a depth-1 rm does not see them.
 
 # Defense-in-depth: validate printer attribution before README and registry surfaces.
 PRINTER=$(jq -r '.printer // ""' "$PUBLISH_REPO_DIR/library/<category>/<api-slug>/.printing-press.json")
@@ -1049,7 +1193,21 @@ Rules:
   of the git diff.
 - Include non-Go support files in `files` when they are part of the same
   code-level customization. README/SKILL.md-only polish does not need a patch
-  manifest entry.
+  manifest entry. `publish validate` reads the records and fails if a
+  recorded `files[]` path is missing, the per-patch record omits
+  `schema_version` or declares an unsupported one, or a declared
+  `call_sites` / `markers` / `marker` string is absent from the recorded
+  files. `files[]` is required for every `call_sites` / `markers` /
+  `marker` needle so a leftover substring elsewhere cannot mask a dropped
+  customization. Needles are checked only in those recorded files.
+  `removed_files` is optional. List a generated file the patch deletes there
+  instead of in `files`. `publish validate` fails when a `removed_files` path
+  exists, is not a safe relative path inside the CLI directory, or is also
+  listed in `files`. A record that only names `removed_files` is valid.
+  Records that omit the field validate as before, and a typo in `files` still
+  fails as a missing file. `regen-merge` dry-run reports those paths in
+  `reemitted_removed_files` when a fresh print emits them again; `--apply`
+  fails closed.
 - Inline `// PATCH(...)` source comments are optional navigation aids. The public
   library verifier requires a patches index (the directory or the legacy file)
   and well-formed entries; it does not require a marker/comment pairing.
@@ -1219,7 +1377,7 @@ If a suggestion collides, skip it or increment the numeric suffix.
 
 **4. Rename the CLI in the publish repo:**
 
-Since Step 6 copied the staged CLI into `$PUBLISH_REPO_DIR`, the rename operates on that directory. Note: `--old-name`/`--new-name` still use CLI-name format (e.g., `dub-pp-cli`) because `RenameCLI` does content replacement — bare slugs would cause collateral damage. The `--dir` path uses the slug-keyed directory.
+Since Step 6 copied the staged CLI into `$PUBLISH_REPO_DIR`, the rename operates on that directory. Note: `--old-name`/`--new-name` still use CLI-name format (e.g., `dub-pp-cli`) because `RenameCLI` does content replacement — bare slugs would cause collateral damage. The `--dir` path uses the slug-keyed directory. Rename also rewrites `go.mod`, leftover module-path slugs, installer slugs, env prefixes, and `research.json` `api_name` (including under `.manuscripts/`). Do not hand-fix those after a successful rename.
 
 ```bash
 cli-printing-press publish rename \
@@ -1388,16 +1546,18 @@ git add -f "library/<category>/<api-slug>/"
 # fragments from previous publish branches before they leak into the wrong PR.
 EXPECTED_STAGE_PREFIXES=$(printf '%s\n' "library/<category>/<api-slug>/" "$PREEXISTING_MERGED_PATHS" | sed '/^$/d; s#/*$#/#' | sort -u)
 UNEXPECTED_STAGED=$(git diff --cached --name-only | awk -v prefixes="$EXPECTED_STAGE_PREFIXES" '
-BEGIN { n = split(prefixes, p, "\n") }
-{
-  matched = 0
-  for (i = 1; i <= n; i++) {
-    if (p[i] != "" && ($0 == p[i] || index($0, p[i]) == 1)) {
-      matched = 1
-      break
+BEGIN {
+  n = split(prefixes, p, "\n")
+  while ((getline line) > 0) {
+    matched = 0
+    for (i = 1; i <= n; i++) {
+      if (p[i] != "" && (line == p[i] || index(line, p[i]) == 1)) {
+        matched = 1
+        break
+      }
     }
+    if (!matched) print line
   }
-  if (!matched) print
 }')
 if [ -n "$UNEXPECTED_STAGED" ]; then
   echo "ERROR: publish staged paths outside the expected CLI scope:" >&2
@@ -1617,8 +1777,7 @@ Greptile reviews **incrementally**: every commit you push re-triggers a fresh re
 
 Iterate until **all** of these hold, confirmed by the review that your most recent fix commit triggered:
 
-- **Greptile score ≥ 4.** The 0-5 score is a confidence signal, not a hard gate; 4/5 and 5/5 are both acceptable end states, and the score lands there naturally once threads are addressed.
-- **No unresolved review threads.** For each P0/P1/P2 thread, either push a fix or reply with a concrete reason it shouldn't fire — not "won't fix", but *why* the code is right as written or *why* deferral is justified.
+- **All Greptile findings resolved.** The 0-5 score is a confidence signal, not the gate — the bar is resolving every finding. 4/5 with everything resolved is ready; 5/5 with open P1s is not. For each P0/P1/P2 thread, either push a fix or reply with a concrete reason it shouldn't fire — not "won't fix", but *why* the code is right as written or *why* deferral is justified. The policy gate also requires the latest score on the current head SHA to be ≥ 4/5, so keep the final head meeting that threshold.
 - **All CI checks pass.** `verify-library-conventions`, `Govulncheck`, and any other workflow on the PR.
 
 Read findings from two surfaces — they don't overlap:
@@ -1664,7 +1823,7 @@ a security incident — anyone can see it, even if the PR is later closed.
 
 ### What the Printing Press checks (deterministic)
 
-The generation skill (`/printing-press`) runs an exact-value scan during Phase 5.5
+The generation skill (`/printing-press`) runs an exact-value scan during Phase 5.6
 if the user provided an API key. By the time publish runs, the Printing Press's own
 mistakes should already be caught. But the user may have edited files between
 generation and publish.
@@ -1673,7 +1832,7 @@ generation and publish.
 
 1. **Mandatory binary scan:** `cli-printing-press publish package` scans the staged CLI and manuscripts for live-looking vendor-prefix tokens (`sk-or-v1-*`, `sk_live_*`, `ghp_*`, `ghs_*`, `xoxb-*`, `AKIA*`, and similar). If it fails with `vendor-prefix tokens detected`, treat the package as unpublishable. Do not copy, commit, push, or open a PR until the reported file:line findings are removed or redacted.
 
-2. **If the user's exact API key value is known**, scan the packaged tree before creating the PR. This catches edits or manuscripts added after Phase 5.5:
+2. **If the user's exact API key value is known**, scan the packaged tree before creating the PR. This catches edits or manuscripts added after `/printing-press` Phase 5.6:
    ```bash
    if [ -n "$API_KEY_VALUE" ] && [ ${#API_KEY_VALUE} -ge 16 ]; then
      if grep -rF "$API_KEY_VALUE" "$PUBLISH_REPO_DIR/library/<category>/<api-slug>" 2>/dev/null; then
@@ -1713,9 +1872,9 @@ to proceed. The user makes the final call on those non-mandatory findings.
 
 ### PII pattern scanning (mandatory)
 
-Beyond the secret scans above, run the **PII pattern scanning** step from
-[../printing-press/references/secret-protection.md](../printing-press/references/secret-protection.md#pii-pattern-scanning)
-(section "PII pattern scanning"). This catches PII captured during live dogfood
+Beyond the secret scans above, run the **PII pattern scanning** step defined in
+`references/secret-protection.md` in the printing-press skill, section *PII
+pattern scanning*. It carries the Tier 1 pattern set and the sweep loop. This catches PII captured during live dogfood
 that the prose guidance missed — emails, real attendee names, account
 identifiers — before they ship to the public library repo.
 

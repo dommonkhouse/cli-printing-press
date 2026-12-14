@@ -2,7 +2,6 @@ package profiler
 
 import (
 	"bytes"
-	"os"
 	"slices"
 	"testing"
 
@@ -11,21 +10,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// captureStderr swaps os.Stderr for a pipe, runs fn, and returns whatever
-// fn wrote to stderr. The swap is single-threaded — safe for go test's
-// per-package sequential execution; do not use across parallel subtests
-// that both touch stderr.
+// Redirects profiler diagnostics into a buffer. Not safe with t.Parallel in
+// this package: the writer is process-wide, so concurrent captures would
+// interleave. A mutex only makes the pointer swap race-free.
 func captureStderr(t *testing.T, fn func()) string {
 	t.Helper()
-	orig := os.Stderr
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	os.Stderr = w
-	t.Cleanup(func() { os.Stderr = orig })
-	fn()
-	require.NoError(t, w.Close())
 	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(r)
+	warnMu.Lock()
+	orig := warnWriter
+	warnWriter = &buf
+	warnMu.Unlock()
+	t.Cleanup(func() {
+		warnMu.Lock()
+		warnWriter = orig
+		warnMu.Unlock()
+	})
+	fn()
 	return buf.String()
 }
 
@@ -163,6 +163,133 @@ func TestProfileEnumExpansion(t *testing.T) {
 	assert.Equal(t, "/v1/api/networkentity?entityType=api", syncPaths["api"])
 	// Teams endpoint keeps its own resource
 	assert.Equal(t, "/v1/api/team", syncPaths["team"])
+
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	assert.Equal(t, []string{"entityType"}, byName["networkentity"].RequiredQueryParams,
+		"the unexpanded list still requires the enum on the wire")
+	assert.Empty(t, byName["collection"].RequiredQueryParams,
+		"enum-expanded paths already carry entityType in the request path")
+	assert.Empty(t, byName["team"].RequiredQueryParams)
+}
+
+func TestProfileRequiredEnumFilterSkipsDefaultSync(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "seats",
+		Resources: map[string]spec.Resource{
+			"availability": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/availability",
+						Params: []spec.Param{{
+							Name:     "source",
+							In:       "query",
+							Type:     "string",
+							Required: true,
+							Enum:     []string{"united", "delta", "aeroplan"},
+						}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"items": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/items",
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "availability")
+	require.Contains(t, byName, "items")
+	assert.True(t, byName["availability"].SkipDefaultSync,
+		"a required enum that is not an entity-type selector cannot be default-synced")
+	assert.False(t, byName["items"].SkipDefaultSync)
+	assert.Equal(t, []string{"source"}, byName["availability"].RequiredQueryParams)
+	assert.Empty(t, byName["items"].RequiredQueryParams)
+}
+
+func TestProfileRequiredFormatAndUnownedDatesStayGuarded(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "formats",
+		Resources: map[string]spec.Resource{
+			"exports": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/exports",
+						Params: []spec.Param{
+							{Name: "format", In: "query", Type: "string", Required: true},
+							{Name: "key", In: "query", Type: "string", Required: true},
+							{Name: "end_date", In: "query", Type: "string", Required: true},
+						},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"events": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/events",
+						Params: []spec.Param{
+							{Name: "since", In: "query", Type: "string", Required: true},
+							{Name: "limit", In: "query", Type: "integer", Required: true},
+						},
+						Pagination: &spec.Pagination{LimitParam: "limit"},
+						Response:   spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "exports")
+	require.Contains(t, byName, "events")
+	assert.Equal(t, []string{"end_date", "format", "key"}, byName["exports"].RequiredQueryParams,
+		"required format/key/end_date are not sync-owned, so the skip guard must keep them")
+	assert.Equal(t, []string{"since"}, byName["events"].RequiredQueryParams,
+		"required since is only sent on incremental runs, so the skip guard must keep it")
+}
+
+func TestRequiredSyncQueryParamsKeepsConditionalSyncOwned(t *testing.T) {
+	endpoint := spec.Endpoint{
+		Method: "GET",
+		Path:   "/events",
+		Params: []spec.Param{
+			{Name: "since", In: "query", Type: "string", Required: true},
+			{Name: "sort", In: "query", Type: "string", Required: true},
+			{Name: "dates", In: "query", Type: "string", Required: true},
+			{Name: "limit", In: "query", Type: "integer", Required: true},
+			{Name: "cursor", In: "query", Type: "string", Required: true},
+		},
+	}
+	got := requiredSyncQueryParamsFromEndpoint(endpoint, syncOwnedParams{
+		cursor:    "cursor",
+		limit:     "limit",
+		since:     "since",
+		sort:      "sort",
+		dateRange: syncDateRangeParamNames,
+	}, "/events")
+	assert.Equal(t, []string{"dates", "since", "sort"}, got,
+		"conditional sync-owned keys stay guarded; paginator keys do not")
 }
 
 func TestProfileSiblingListEndpoints(t *testing.T) {
@@ -204,6 +331,240 @@ func TestProfileSiblingListEndpoints(t *testing.T) {
 	assert.Equal(t, "/portfolio/fills", syncPaths["portfolio"])
 	assert.Equal(t, "/portfolio/orders", syncPaths["portfolio-orders"])
 	assert.Equal(t, "/portfolio/settlements", syncPaths["portfolio-settlements"])
+}
+
+func TestProfilePrefersNamedListEndpointForCanonicalSyncResource(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "canonical",
+		Resources: map[string]spec.Resource{
+			"computers": {
+				Endpoints: map[string]spec.Endpoint{
+					"picker": {
+						Method:     "GET",
+						Path:       "/Computer/ComputerGetForNewComputer",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "cursor", LimitParam: "limit"},
+					},
+					"list": {
+						Method:     "GET",
+						Path:       "/Computer/ComputerGetByAllParameters",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "cursor", LimitParam: "limit"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	syncPaths := make(map[string]string)
+	for _, resource := range profile.SyncableResources {
+		syncPaths[resource.Name] = resource.Path
+	}
+
+	assert.Equal(t, "/Computer/ComputerGetByAllParameters", syncPaths["computers"])
+	assert.Equal(t, "/Computer/ComputerGetForNewComputer", syncPaths["computers-computer-get-for-new-computer"])
+}
+
+func TestProfileInstallInfoEndpointNameIsNotAList(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "installer",
+		Resources: map[string]spec.Resource{
+			"computers": {
+				Endpoints: map[string]spec.Endpoint{
+					"install-info": {
+						Method:   "GET",
+						Path:     "/Computer/install-info",
+						Response: spec.ResponseDef{Type: "object"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	assert.Empty(t, profile.SyncableResources)
+}
+
+func TestProfileScalarIDListsUseHydrationTarget(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "hydrate",
+		Types: map[string]spec.TypeDef{
+			"Item": {Fields: []spec.TypeField{
+				{Name: "id", Type: "integer"},
+				{Name: "title", Type: "string"},
+			}},
+			"Updates": {Fields: []spec.TypeField{
+				{Name: "items", Type: "array"},
+				{Name: "profiles", Type: "array"},
+			}},
+		},
+		Resources: map[string]spec.Resource{
+			"stories": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/jobstories.json",
+						Response: spec.ResponseDef{Type: "array", Item: "int"},
+					},
+				},
+			},
+			"updates": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/updates.json",
+						Response: spec.ResponseDef{Type: "object", Item: "Updates"},
+					},
+				},
+			},
+			"items": {
+				Endpoints: map[string]spec.Endpoint{
+					"get": {
+						Method:   "GET",
+						Path:     "/item/{id}.json",
+						Response: spec.ResponseDef{Type: "object", Item: "Item"},
+						IDField:  "id",
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "stories")
+	assert.Equal(t, "/item/{id}.json", byName["stories"].HydratePath)
+	assert.Equal(t, "id", byName["stories"].HydrateIDParam)
+	require.Contains(t, byName, "updates")
+	assert.Equal(t, "/item/{id}.json", byName["updates"].HydratePath)
+	assert.Equal(t, "id", byName["updates"].HydrateIDParam)
+}
+
+func TestProfileScalarIDListsUseOwnHydrationTargets(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "hydrate-multiple",
+		Resources: map[string]spec.Resource{
+			"agents": {
+				Endpoints: map[string]spec.Endpoint{
+					"get": {
+						Method:   "GET",
+						Path:     "/get-agent/{agent_id}",
+						Response: spec.ResponseDef{Type: "object", Item: "Agent"},
+						IDField:  "agent_id",
+					},
+				},
+			},
+			"batch-tests": {
+				Endpoints: map[string]spec.Endpoint{
+					"get": {
+						Method:   "GET",
+						Path:     "/get-batch-test/{test_case_batch_job_id}",
+						Response: spec.ResponseDef{Type: "object", Item: "BatchTest"},
+						IDField:  "test_case_batch_job_id",
+					},
+				},
+			},
+			"conversation-flow-components": {
+				Endpoints: map[string]spec.Endpoint{
+					"get": {
+						Method:   "GET",
+						Path:     "/get-conversation-flow-component/{conversation_flow_component_id}",
+						Response: spec.ResponseDef{Type: "object", Item: "ConversationFlowComponent"},
+						IDField:  "conversation_flow_component_id",
+					},
+				},
+			},
+			"list-batch-tests": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/list-batch-tests",
+						Response: spec.ResponseDef{Type: "array", Item: "string"},
+					},
+				},
+			},
+			"list-conversation-flow-components": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/list-conversation-flow-components",
+						Response: spec.ResponseDef{Type: "array", Item: "string"},
+					},
+				},
+			},
+			"list-export-requests": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/list-export-requests",
+						Response: spec.ResponseDef{Type: "array", Item: "string"},
+					},
+				},
+			},
+			"retell-llms": {
+				Endpoints: map[string]spec.Endpoint{
+					"get": {
+						Method:   "GET",
+						Path:     "/get-retell-llm/{llm_id}",
+						Response: spec.ResponseDef{Type: "object", Item: "RetellLLM"},
+						IDField:  "llm_id",
+					},
+					"list": {
+						Method:   "GET",
+						Path:     "/list-retell-llms",
+						Response: spec.ResponseDef{Type: "array", Item: "string"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "list-batch-tests")
+	assert.Equal(t, "/get-batch-test/{test_case_batch_job_id}", byName["list-batch-tests"].HydratePath)
+	assert.Equal(t, "test_case_batch_job_id", byName["list-batch-tests"].HydrateIDParam)
+	require.Contains(t, byName, "list-conversation-flow-components")
+	assert.Equal(t, "/get-conversation-flow-component/{conversation_flow_component_id}", byName["list-conversation-flow-components"].HydratePath)
+	assert.Equal(t, "conversation_flow_component_id", byName["list-conversation-flow-components"].HydrateIDParam)
+	require.Contains(t, byName, "retell-llms")
+	assert.Equal(t, "/get-retell-llm/{llm_id}", byName["retell-llms"].HydratePath)
+	assert.Equal(t, "llm_id", byName["retell-llms"].HydrateIDParam)
+	assert.NotContains(t, byName, "list-export-requests")
+}
+
+func TestProfileScalarIDListsWithoutHydrationTargetStayUnsyncable(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "scalar-list",
+		Resources: map[string]spec.Resource{
+			"ids": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/ids",
+						Response: spec.ResponseDef{Type: "array", Item: "int"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	for _, resource := range profile.SyncableResources {
+		assert.NotEqual(t, "ids", resource.Name)
+	}
 }
 
 func TestProfileParentScopedPathTemplateCollectionRegistersSyncResource(t *testing.T) {
@@ -1167,7 +1528,17 @@ func TestProfileRequiredParamResourcesStayExplicitOnlyByDefault(t *testing.T) {
 		Resources: map[string]spec.Resource{
 			"items": {
 				Endpoints: map[string]spec.Endpoint{
-					"list": {Method: "GET", Path: "/items", Response: spec.ResponseDef{Type: "array"}},
+					"list": {
+						Method:   "GET",
+						Path:     "/items",
+						Response: spec.ResponseDef{Type: "array"},
+						Params: []spec.Param{{
+							Name:     "api_version",
+							In:       "header",
+							Type:     "string",
+							Required: true,
+						}},
+					},
 				},
 			},
 			"batch_prices": {
@@ -1500,6 +1871,146 @@ func TestProfileDependentResources(t *testing.T) {
 	assert.Equal(t, "/channels/{channelId}/messages", dep.Path)
 }
 
+func TestProfileQueryParamDependentResources(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "orgs-api",
+		Resources: map[string]spec.Resource{
+			"organizations": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/organizations",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					},
+				},
+			},
+			"application_files": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/application_files",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "organization_id", In: "query", Type: "string", Required: true}},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	syncNames := make([]string, 0, len(profile.SyncableResources))
+	for _, sr := range profile.SyncableResources {
+		syncNames = append(syncNames, sr.Name)
+	}
+	assert.Contains(t, syncNames, "organizations")
+	assert.NotContains(t, syncNames, "application_files",
+		"a child keyed by a parent query param must not stay a flat sync resource")
+
+	require.Len(t, profile.DependentSyncResources, 1)
+	dep := profile.DependentSyncResources[0]
+	assert.Equal(t, "application_files", dep.Name)
+	assert.Equal(t, "organizations", dep.ParentResource)
+	assert.Equal(t, "organization_id", dep.ParentIDParam)
+	assert.Equal(t, "/application_files", dep.Path)
+	require.Len(t, dep.PathParams, 1)
+	assert.Equal(t, "organization_id", dep.PathParams[0].Param)
+}
+
+func TestProfileQueryParamDependentIgnoresNonParentFilters(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "filter-api",
+		Resources: map[string]spec.Resource{
+			"organizations": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/organizations",
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"widgets": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/widgets",
+						Response: spec.ResponseDef{Type: "array"},
+						Params:   []spec.Param{{Name: "status", In: "query", Type: "string", Required: true}},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	assert.Empty(t, profile.DependentSyncResources,
+		"a required filter that is not a parent key must not become a dependent")
+	names := make([]string, 0, len(profile.SyncableResources))
+	skip := map[string]bool{}
+	for _, sr := range profile.SyncableResources {
+		names = append(names, sr.Name)
+		skip[sr.Name] = sr.SkipDefaultSync
+	}
+	assert.Contains(t, names, "widgets")
+	assert.True(t, skip["widgets"],
+		"unmatched required query filters stay SkipDefaultSync flat resources")
+}
+
+func TestProfileQueryParamDependentIgnoresMultipleParentKeys(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "multi-key-api",
+		Resources: map[string]spec.Resource{
+			"organizations": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/organizations",
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"projects": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/projects",
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"files": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/files",
+						Response: spec.ResponseDef{Type: "array"},
+						Params: []spec.Param{
+							{Name: "organization_id", In: "query", Type: "string", Required: true},
+							{Name: "project_id", In: "query", Type: "string", Required: true},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	assert.Empty(t, profile.DependentSyncResources,
+		"a child with two required parent keys must not bind only the first")
+	names := make([]string, 0, len(profile.SyncableResources))
+	skip := map[string]bool{}
+	for _, sr := range profile.SyncableResources {
+		names = append(names, sr.Name)
+		skip[sr.Name] = sr.SkipDefaultSync
+	}
+	assert.Contains(t, names, "files")
+	assert.True(t, skip["files"],
+		"multi-key children stay SkipDefaultSync; x-pp-sync-walker remains the escape hatch")
+}
+
 func TestProfileSyncableResourceSupportsCursorOnlyPagination(t *testing.T) {
 	s := &spec.APISpec{
 		Name: "cursor-only",
@@ -1598,6 +2109,248 @@ func TestProfileDependentResources_SharedSubResourceShardsByParent(t *testing.T)
 	reposDep := depsByName["repos_commits"]
 	assert.Equal(t, "repos", reposDep.ParentResource)
 	assert.Equal(t, "/repos/{repo_id}/commits", reposDep.Path)
+}
+
+func TestUniquifyDependentResourceNamesUpdatesDescendantParents(t *testing.T) {
+	deps := []DependentResource{
+		{Name: "shared_child", ParentResource: "root", Path: "/root/{root_id}/alpha/child", Method: "GET"},
+		{Name: "shared_child", ParentResource: "root", Path: "/root/{root_id}/beta/child", Method: "GET"},
+		{Name: "grandchildren", ParentResource: "shared_child", Path: "/root/{root_id}/alpha/child/{child_id}/grandchildren", parentPath: "/root/{root_id}/alpha/child", Method: "GET"},
+	}
+
+	uniquifyDependentResourceNames(deps, nil)
+
+	assert.Equal(t, "root_alpha_child", deps[0].Name)
+	assert.Equal(t, "root_beta_child", deps[1].Name)
+	assert.Equal(t, "root_alpha_child", deps[2].ParentResource)
+}
+
+func TestUniquifyDependentResourceNamesPreservesSyncableParents(t *testing.T) {
+	deps := []DependentResource{
+		{Name: "accounts", ParentResource: "accounts", Path: "/accounts/{account_id}/nested", Method: "GET"},
+		{Name: "accounts", ParentResource: "accounts", Path: "/accounts/{account_id}/other", Method: "GET"},
+		{Name: "items", ParentResource: "accounts", Path: "/accounts/{account_id}/nested/{nested_id}/items", Method: "GET"},
+	}
+
+	deps[2].parentPath = "/accounts"
+	uniquifyDependentResourceNames(deps, map[string]syncableMeta{"accounts": {Path: "/accounts"}})
+
+	assert.Equal(t, "accounts_nested", deps[0].Name)
+	assert.Equal(t, "accounts_other", deps[1].Name)
+	assert.Equal(t, "accounts", deps[2].ParentResource)
+}
+
+func TestUniquifyDependentResourceNamesRewiresToSpecificDependentParent(t *testing.T) {
+	deps := []DependentResource{
+		{Name: "accounts", ParentResource: "accounts", Path: "/accounts/{account_id}/nested", Method: "GET"},
+		{Name: "accounts", ParentResource: "accounts", Path: "/accounts/{account_id}/other", Method: "GET"},
+		{Name: "items", ParentResource: "accounts", Path: "/accounts/{account_id}/nested/{nested_id}/items", parentPath: "/accounts/{account_id}/nested", Method: "GET"},
+	}
+
+	uniquifyDependentResourceNames(deps, map[string]syncableMeta{"accounts": {Path: "/accounts"}})
+
+	assert.Equal(t, "accounts_nested", deps[0].Name)
+	assert.Equal(t, "accounts_other", deps[1].Name)
+	assert.Equal(t, "accounts_nested", deps[2].ParentResource)
+}
+
+func TestUniquifyDependentResourceNamesUsesDeterministicFallbacks(t *testing.T) {
+	deps := []DependentResource{
+		{Name: "shared_child", Path: "/root/{root_id}/alpha/child", Method: "GET"},
+		{Name: "shared_child", Path: "/root/{root_id}/beta/child", Method: "GET"},
+	}
+
+	uniquifyDependentResourceNames(deps, map[string]syncableMeta{
+		"root_alpha_child":     {},
+		"root_alpha_child_get": {},
+	})
+
+	assert.Equal(t, "root_alpha_child_2", deps[0].Name)
+	assert.Equal(t, "root_beta_child", deps[1].Name)
+}
+
+func TestUniquifyDependentResourceNamesRenamesSyncableCollision(t *testing.T) {
+	deps := []DependentResource{
+		{Name: "groups", ParentResource: "groups", Path: "/groups/{group_id}/users", Method: "GET"},
+		{Name: "messages", ParentResource: "channels", Path: "/channels/{channel_id}/messages", Method: "GET"},
+		{Name: "roles", ParentResource: "groups", Path: "/groups/{group_id}/users/{user_id}/roles", parentPath: "/groups/{group_id}/users", Method: "GET"},
+		{Name: "policies", ParentResource: "groups", Path: "/groups/{group_id}/policies", parentPath: "/groups", Method: "GET"},
+	}
+
+	uniquifyDependentResourceNames(deps, map[string]syncableMeta{
+		"groups":   {Path: "/groups"},
+		"channels": {Path: "/channels"},
+	})
+
+	assert.Equal(t, "groups_users", deps[0].Name)
+	assert.Equal(t, "messages", deps[1].Name, "a dependent that does not collide keeps its name")
+	assert.Equal(t, "groups_users", deps[2].ParentResource)
+	assert.Equal(t, "groups", deps[3].ParentResource, "children of the top-level resource stay parented there")
+}
+
+func TestUniquifyDependentResourceNamesSuffixesTakenSyncableCandidate(t *testing.T) {
+	deps := []DependentResource{
+		{Name: "groups_users", ParentResource: "directories", Path: "/directories/{directory_id}/groups_users", Method: "GET"},
+		{Name: "groups", ParentResource: "groups", Path: "/groups/{group_id}/users", Method: "GET"},
+	}
+
+	uniquifyDependentResourceNames(deps, map[string]syncableMeta{
+		"groups": {Path: "/groups"},
+	})
+
+	assert.Equal(t, "groups_users", deps[0].Name)
+	assert.Equal(t, "groups_users_get", deps[1].Name)
+}
+
+func TestProfileDependentNamedLikeSyncableResource(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "group-members",
+		Resources: map[string]spec.Resource{
+			"groups": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/groups",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					},
+					"users": {
+						Method:     "GET",
+						Path:       "/groups/{group_id}/users",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "group_id", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+			"channels": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/channels",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					},
+				},
+			},
+			"messages": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/channels/{channel_id}/messages",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "channel_id", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	syncable := map[string]bool{}
+	for _, resource := range profile.SyncableResources {
+		syncable[resource.Name] = !resource.SkipDefaultSync
+	}
+	assert.True(t, syncable["groups"], "the top-level groups list stays syncable")
+	assert.True(t, syncable["channels"])
+	assert.NotContains(t, syncable, "groups_users")
+
+	depsByPath := map[string]DependentResource{}
+	for _, dep := range profile.DependentSyncResources {
+		depsByPath[dep.Path] = dep
+		assert.NotContains(t, syncable, dep.Name, "dependent %s must not reuse a syncable name", dep.Path)
+	}
+	require.Contains(t, depsByPath, "/groups/{group_id}/users")
+	assert.Equal(t, "groups_users", depsByPath["/groups/{group_id}/users"].Name)
+	assert.Equal(t, "groups", depsByPath["/groups/{group_id}/users"].ParentResource)
+	require.Contains(t, depsByPath, "/channels/{channel_id}/messages")
+	assert.Equal(t, "messages", depsByPath["/channels/{channel_id}/messages"].Name)
+	assert.Equal(t, "channels", depsByPath["/channels/{channel_id}/messages"].ParentResource)
+}
+
+func TestProfileUnresolvedCollectionReservesDependentName(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "group-members",
+		Resources: map[string]spec.Resource{
+			"groups": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/groups",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					},
+					"users": {
+						Method:     "GET",
+						Path:       "/groups/{group_id}/users",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "group_id", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+			"groups_users": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/projects/{project_id}/members",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "project_id", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+			"channels": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/channels",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					},
+				},
+			},
+			"messages": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/channels/{channel_id}/messages",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "channel_id", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "groups")
+	assert.False(t, byName["groups"].SkipDefaultSync)
+	assert.Equal(t, "/groups", byName["groups"].Path)
+	require.Contains(t, byName, "groups_users")
+	assert.True(t, byName["groups_users"].SkipDefaultSync, "unresolved parent path stays opt-in")
+	assert.Equal(t, "/projects/{project_id}/members", byName["groups_users"].Path)
+
+	depsByPath := map[string]DependentResource{}
+	for _, dep := range profile.DependentSyncResources {
+		depsByPath[dep.Path] = dep
+		_, collides := byName[dep.Name]
+		assert.Falsef(t, collides, "dependent %s name %s collides with a top-level resource", dep.Path, dep.Name)
+	}
+	require.Contains(t, depsByPath, "/groups/{group_id}/users")
+	assert.Equal(t, "groups_users_get", depsByPath["/groups/{group_id}/users"].Name)
+	assert.Equal(t, "groups", depsByPath["/groups/{group_id}/users"].ParentResource)
+	require.Contains(t, depsByPath, "/channels/{channel_id}/messages")
+	assert.Equal(t, "messages", depsByPath["/channels/{channel_id}/messages"].Name)
+	assert.NotContains(t, depsByPath, "/projects/{project_id}/members")
 }
 
 // TestProfileDependentResources_MultiParamParentPath confirms the walk-context
@@ -2700,30 +3453,28 @@ func TestProfileDependentResourceSinceParamPropagation(t *testing.T) {
 	assert.Equal(t, "modified_since", profile.DependentSyncResources[0].SinceParam)
 }
 
-// TestProfileSyncableResourceShorterPathWinsMetadata asserts that when two
-// candidate endpoints can populate the same syncable resource, the shorter-path
-// rule that already governs the Path field also picks the IDField/Critical
-// values — i.e., the metadata always reflects the endpoint sync will actually
-// call.
-func TestProfileSyncableResourceShorterPathWinsMetadata(t *testing.T) {
+// TestProfileSyncableResourceNamedListWinsMetadata asserts that when two
+// candidate endpoints can populate the same syncable resource, metadata follows
+// the endpoint explicitly named list rather than a shorter sibling path.
+func TestProfileSyncableResourceNamedListWinsMetadata(t *testing.T) {
 	s := &spec.APISpec{
 		Name: "things",
 		Resources: map[string]spec.Resource{
 			"things": {
 				Endpoints: map[string]spec.Endpoint{
-					"longList": {
+					"list": {
 						Method:   "GET",
 						Path:     "/v1/things/all",
 						Response: spec.ResponseDef{Type: "array"},
-						IDField:  "loser",
-						Critical: false,
+						IDField:  "winner",
+						Critical: true,
 					},
-					"shortList": {
+					"shortPicker": {
 						Method:   "GET",
 						Path:     "/v1/things",
 						Response: spec.ResponseDef{Type: "array"},
-						IDField:  "winner",
-						Critical: true,
+						IDField:  "loser",
+						Critical: false,
 					},
 				},
 			},
@@ -2732,7 +3483,7 @@ func TestProfileSyncableResourceShorterPathWinsMetadata(t *testing.T) {
 
 	profile := Profile(s)
 	require.Len(t, profile.SyncableResources, 1)
-	assert.Equal(t, "/v1/things", profile.SyncableResources[0].Path)
+	assert.Equal(t, "/v1/things/all", profile.SyncableResources[0].Path)
 	assert.Equal(t, "winner", profile.SyncableResources[0].IDField)
 	assert.True(t, profile.SyncableResources[0].Critical)
 }
@@ -2824,6 +3575,49 @@ func TestProfileSpecWalker_SynthesizesMissingDependent(t *testing.T) {
 	assert.Equal(t, "game_key", dep.KeyField)
 	assert.Equal(t, "game_key", dep.ParentIDParam, "single-placeholder path: KeyParam defaults to firstPathParam")
 	assert.Equal(t, "/games/{game_key}/leagues", dep.Path)
+}
+
+// TestProfileSpecWalker_QueryParamKeyParam keeps a key_param that is not a
+// path placeholder on the dependent so generated sync can send it as a
+// query parameter (GET /messages?roomId=).
+func TestProfileSpecWalker_QueryParamKeyParam(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "rooms-api",
+		Resources: map[string]spec.Resource{
+			"rooms": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/rooms", Response: spec.ResponseDef{Type: "array"}},
+				},
+			},
+			"messages": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/messages",
+						Response: spec.ResponseDef{Type: "array"},
+						Params:   []spec.Param{{Name: "roomId", In: "query", Type: "string", Required: true}},
+						Walker: &spec.WalkerConfig{
+							Parent:   "rooms",
+							KeyField: "id",
+							KeyParam: "roomId",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	require.Len(t, profile.DependentSyncResources, 1)
+	dep := profile.DependentSyncResources[0]
+	assert.Equal(t, "messages", dep.Name)
+	assert.Equal(t, "rooms", dep.ParentResource)
+	assert.Equal(t, "roomId", dep.ParentIDParam)
+	assert.Equal(t, "id", dep.KeyField)
+	assert.Equal(t, "/messages", dep.Path)
+	require.Len(t, dep.PathParams, 1)
+	assert.Equal(t, "roomId", dep.PathParams[0].Param)
+	assert.Equal(t, "id", dep.PathParams[0].Field)
 }
 
 // TestProfileSpecWalker_SynthesizePropagatesSinceParam verifies that a
@@ -3020,6 +3814,16 @@ func TestProfilePagination_InfersFromPlainParamsWhenNoExplicitBlock(t *testing.T
 					},
 				},
 			},
+			"take_agents": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/agents",
+						Params:   []spec.Param{{Name: "skip", Type: "int"}, {Name: "take", Type: "int", Default: 40}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
 		},
 	}
 
@@ -3033,6 +3837,602 @@ func TestProfilePagination_InfersFromPlainParamsWhenNoExplicitBlock(t *testing.T
 	require.Contains(t, byName, "agents")
 	assert.Equal(t, 25, byName["agents"].PaginationPageSize,
 		"inferred limit param must still read the spec-declared default")
+	assert.Equal(t, "take", byName["take_agents"].PaginationLimitParam)
+	assert.Equal(t, 40, byName["take_agents"].PaginationPageSize)
+}
+
+func TestProfilePagination_ODataWireNamesIgnoreBooleanCount(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "odata-paging",
+		Resources: map[string]spec.Resource{
+			"audit_logs": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/audit-logs",
+						Params: []spec.Param{
+							{Name: "top", Type: "int", URLName: "$top"},
+							{Name: "skip", Type: "int", URLName: "$skip"},
+							{Name: "count", Type: "bool", URLName: "$count"},
+						},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"devices": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/devices",
+						Params: []spec.Param{
+							{Name: "top", Type: "int", URLName: "$top"},
+							{Name: "skip", Type: "int", URLName: "$skip"},
+						},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"offsets": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/offsets",
+						Params:   []spec.Param{{Name: "offset", Type: "int"}, {Name: "limit", Type: "int"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"pages": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/pages",
+						Params:   []spec.Param{{Name: "page", Type: "int"}, {Name: "per_page", Type: "int"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"cursors": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/cursors",
+						Params:   []spec.Param{{Name: "after", Type: "string"}, {Name: "limit", Type: "int"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"long_counts": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/long-counts",
+						Params:   []spec.Param{{Name: "offset", Type: "int"}, {Name: "count", Type: "long"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"string_counts": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/string-counts",
+						Params:   []spec.Param{{Name: "offset", Type: "int"}, {Name: "count", Type: "string"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"string_limits": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/string-limits",
+						Params:   []spec.Param{{Name: "offset", Type: "int"}, {Name: "limit", Type: "string"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "audit_logs")
+	assert.Equal(t, "$top", byName["audit_logs"].PaginationLimitParam)
+	assert.Equal(t, "$skip", byName["audit_logs"].PaginationCursorParam)
+	assert.Equal(t, "offset", byName["audit_logs"].PaginationCursorType)
+	require.Contains(t, byName, "devices")
+	assert.Equal(t, "$top", byName["devices"].PaginationLimitParam)
+	assert.Equal(t, "$skip", byName["devices"].PaginationCursorParam)
+	assert.NotEmpty(t, byName["devices"].PaginationLimitParam)
+
+	assert.Equal(t, "offset", byName["offsets"].PaginationCursorParam)
+	assert.Equal(t, "offset", byName["offsets"].PaginationCursorType)
+	assert.Equal(t, "limit", byName["offsets"].PaginationLimitParam)
+	assert.Equal(t, "page", byName["pages"].PaginationCursorParam)
+	assert.Equal(t, "page", byName["pages"].PaginationCursorType)
+	assert.Equal(t, "per_page", byName["pages"].PaginationLimitParam)
+	assert.Equal(t, "after", byName["cursors"].PaginationCursorParam)
+	assert.Equal(t, "cursor", byName["cursors"].PaginationCursorType)
+	assert.Equal(t, "limit", byName["cursors"].PaginationLimitParam)
+	require.Contains(t, byName, "long_counts")
+	assert.Equal(t, "count", byName["long_counts"].PaginationLimitParam)
+	require.Contains(t, byName, "string_counts")
+	assert.Empty(t, byName["string_counts"].PaginationLimitParam)
+	require.Contains(t, byName, "string_limits")
+	assert.Equal(t, "limit", byName["string_limits"].PaginationLimitParam)
+}
+
+func TestProfilePagination_CustomWireNameKeepsOffsetAndPageClass(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "wireclass",
+		Resources: map[string]spec.Resource{
+			"starts": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/starts",
+						Params:   []spec.Param{{Name: "offset", Type: "int", URLName: "start"}, {Name: "limit", Type: "int"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"indexes": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/indexes",
+						Params:   []spec.Param{{Name: "page", Type: "int", URLName: "pageIndex"}, {Name: "per_page", Type: "int", URLName: "pageSize"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"tokens": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/tokens",
+						Params:   []spec.Param{{Name: "offset", Type: "int", URLName: "after"}, {Name: "limit", Type: "int"}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "starts")
+	assert.Equal(t, "start", byName["starts"].PaginationCursorParam)
+	assert.Equal(t, "offset", byName["starts"].PaginationCursorType)
+	assert.Equal(t, "limit", byName["starts"].PaginationLimitParam)
+	require.Contains(t, byName, "indexes")
+	assert.Equal(t, "pageIndex", byName["indexes"].PaginationCursorParam)
+	assert.Equal(t, "page", byName["indexes"].PaginationCursorType)
+	assert.Equal(t, "pageSize", byName["indexes"].PaginationLimitParam)
+	require.Contains(t, byName, "tokens")
+	assert.Equal(t, "after", byName["tokens"].PaginationCursorParam)
+	assert.Equal(t, "cursor", byName["tokens"].PaginationCursorType)
+}
+
+func TestAutoDependentDropsUnbindableTwoPlaceholderPath(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "scripts",
+		Resources: map[string]spec.Resource{
+			"scripts": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/scripts", Response: spec.ResponseDef{Type: "array"}, IDField: "id"},
+				},
+			},
+			"runs": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/scripts/{scriptId}/runs",
+						Response:   spec.ResponseDef{Type: "array"},
+						IDField:    "id",
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params:     []spec.Param{{Name: "scriptId", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+			"executions": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/scripts/{scriptId}/device/{deviceId}/executions",
+						Response:   spec.ResponseDef{Type: "array"},
+						IDField:    "id",
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						Params: []spec.Param{
+							{Name: "scriptId", Type: "string", Required: true, Positional: true},
+							{Name: "deviceId", Type: "string", Required: true, Positional: true},
+						},
+					},
+				},
+			},
+		},
+	}
+	var profile *APIProfile
+	stderr := captureStderr(t, func() {
+		profile = Profile(s)
+	})
+	assert.Contains(t, stderr, "/scripts/{scriptId}/device/{deviceId}/executions")
+	assert.Contains(t, stderr, "x-pp-sync-walker")
+	assert.Contains(t, stderr, "key_param")
+	var runs bool
+	for _, dep := range profile.DependentSyncResources {
+		assert.NotContains(t, dep.Path, "executions")
+		if dep.Path == "/scripts/{scriptId}/runs" {
+			runs = true
+			require.Len(t, dep.PathParams, 1)
+			assert.Equal(t, "scriptId", dep.PathParams[0].Param)
+		}
+	}
+	assert.True(t, runs, "single-placeholder dependent must stay")
+
+	t.Run("explicit walker still syncs distinct fields", func(t *testing.T) {
+		walker := &spec.APISpec{
+			Name: "orgs",
+			Resources: map[string]spec.Resource{
+				"orgs": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {Method: "GET", Path: "/orgs", Response: spec.ResponseDef{Type: "array"}, IDField: "id"},
+					},
+				},
+				"alerts": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {
+							Method:   "GET",
+							Path:     "/orgs/{orgId}/devices/{deviceId}/alerts",
+							Response: spec.ResponseDef{Type: "array"},
+							IDField:  "id",
+							Params: []spec.Param{
+								{Name: "orgId", Type: "string", Required: true, Positional: true},
+								{Name: "deviceId", Type: "string", Required: true, Positional: true},
+							},
+							Walker: &spec.WalkerConfig{Parent: "orgs", KeyParam: "orgId", KeyField: "id"},
+						},
+					},
+				},
+			},
+		}
+		got := Profile(walker)
+		var alerts *DependentResource
+		for i := range got.DependentSyncResources {
+			if got.DependentSyncResources[i].Path == "/orgs/{orgId}/devices/{deviceId}/alerts" {
+				alerts = &got.DependentSyncResources[i]
+			}
+		}
+		require.NotNil(t, alerts)
+		assert.Equal(t, []DependentPathParam{
+			{Param: "orgId", Field: "id"},
+			{Param: "deviceId", Field: "devices_id"},
+		}, alerts.PathParams)
+	})
+
+	t.Run("template var is not a second placeholder", func(t *testing.T) {
+		tenanted := &spec.APISpec{
+			Name:                 "tenanted",
+			EndpointTemplateVars: []string{"tenant"},
+			Resources: map[string]spec.Resource{
+				"scripts": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {Method: "GET", Path: "/scripts", Response: spec.ResponseDef{Type: "array"}, IDField: "id"},
+					},
+				},
+				"runs": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {
+							Method:     "GET",
+							Path:       "/{tenant}/scripts/{scriptId}/runs",
+							Response:   spec.ResponseDef{Type: "array"},
+							IDField:    "id",
+							Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						},
+					},
+				},
+			},
+		}
+		got := Profile(tenanted)
+		var found bool
+		for _, dep := range got.DependentSyncResources {
+			if dep.Path == "/{tenant}/scripts/{scriptId}/runs" {
+				found = true
+			}
+		}
+		assert.True(t, found, "a template var plus one parent id must stay")
+	})
+
+}
+
+// A limit param's declared `maximum` must cap the sync page size: the 100
+// fallback (and any larger default) would otherwise trip an API validation
+// error. Regression guard for the Granola public API, which caps page_size
+// at 30 with no default. See mvanhorn/cli-printing-press#3440.
+func TestProfilePagination_ClampsToParamMaximum(t *testing.T) {
+	max30 := 30.0
+	excl30 := 30.0
+	excl100 := 100.0
+	s := &spec.APISpec{
+		Name: "capped-pagination",
+		Resources: map[string]spec.Resource{
+			// maximum only, no default: must clamp the 100 fallback to 30.
+			"notes": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/notes",
+						Params:   []spec.Param{{Name: "cursor", Type: "string"}, {Name: "page_size", Type: "int", Maximum: &max30}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			// default above the maximum: the API-declared cap must win.
+			"folders": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/folders",
+						Params:   []spec.Param{{Name: "cursor", Type: "string"}, {Name: "page_size", Type: "int", Default: 50, Maximum: &max30}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			// default under the maximum: no clamp, the default stands.
+			"tags": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/tags",
+						Params:   []spec.Param{{Name: "cursor", Type: "string"}, {Name: "page_size", Type: "int", Default: 20, Maximum: &max30}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			// exclusive maximum: the largest legal value is 29, not 30.
+			"events": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/events",
+						Params:   []spec.Param{{Name: "cursor", Type: "string"}, {Name: "page_size", Type: "int", ExclusiveMaximum: &excl30}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			// both bounds present (OpenAPI 3.1): the stricter inclusive maximum
+			// (30) wins over the looser exclusive bound (100 -> 99).
+			"webhooks": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/webhooks",
+						Params:   []spec.Param{{Name: "cursor", Type: "string"}, {Name: "page_size", Type: "int", Maximum: &max30, ExclusiveMaximum: &excl100}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "notes")
+	require.Contains(t, byName, "folders")
+	require.Contains(t, byName, "tags")
+	require.Contains(t, byName, "events")
+	require.Contains(t, byName, "webhooks")
+	assert.Equal(t, 30, byName["notes"].PaginationPageSize,
+		"maximum must clamp the 100 fallback when no default is declared")
+	assert.Equal(t, 30, byName["folders"].PaginationPageSize,
+		"maximum must win over a larger declared default")
+	assert.Equal(t, 20, byName["tags"].PaginationPageSize,
+		"a default under the maximum must stand unchanged")
+	assert.Equal(t, 29, byName["events"].PaginationPageSize,
+		"an exclusive maximum must clamp to the largest value strictly below it")
+	assert.Equal(t, 30, byName["webhooks"].PaginationPageSize,
+		"the most restrictive of a co-declared inclusive and exclusive bound must win")
+}
+
+func TestSyncPageSizeFromEndpoint_LimitOnlyIgnoresDeclaredDefault(t *testing.T) {
+	max30 := 30.0
+	max500 := 500.0
+	for _, tc := range []struct {
+		name       string
+		endpoint   spec.Endpoint
+		wantCursor string
+		wantType   string
+		wantLimit  string
+		wantSize   int
+	}{
+		{
+			name: "limit-only default is not a client page size",
+			endpoint: spec.Endpoint{
+				Params: []spec.Param{{Name: "limit", Type: "integer", Default: 25}},
+			},
+			wantLimit: "limit",
+			wantSize:  100,
+		},
+		{
+			name: "limit-only default above generator size is a floor",
+			endpoint: spec.Endpoint{
+				Params: []spec.Param{{Name: "limit", Type: "integer", Default: 200}},
+			},
+			wantLimit: "limit",
+			wantSize:  200,
+		},
+		{
+			name: "limit-only prefers declared maximum",
+			endpoint: spec.Endpoint{
+				Params: []spec.Param{{Name: "limit", Type: "integer", Default: 25, Maximum: &max500}},
+			},
+			wantLimit: "limit",
+			wantSize:  500,
+		},
+		{
+			name: "limit-only clamps generator size to a smaller maximum",
+			endpoint: spec.Endpoint{
+				Params: []spec.Param{{Name: "limit", Type: "integer", Default: 25, Maximum: &max30}},
+			},
+			wantLimit: "limit",
+			wantSize:  30,
+		},
+		{
+			name: "cursor resources still honor a declared default",
+			endpoint: spec.Endpoint{
+				Params: []spec.Param{
+					{Name: "cursor", Type: "string"},
+					{Name: "limit", Type: "integer", Default: 25},
+				},
+			},
+			wantCursor: "cursor",
+			wantType:   "cursor",
+			wantLimit:  "limit",
+			wantSize:   25,
+		},
+		{
+			name: "offset resources still honor a declared default",
+			endpoint: spec.Endpoint{
+				Params: []spec.Param{
+					{Name: "offset", Type: "int"},
+					{Name: "count", Type: "int", Default: 25},
+				},
+			},
+			wantCursor: "offset",
+			wantType:   "offset",
+			wantLimit:  "count",
+			wantSize:   25,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cursor, cursorType, limit, pageSize := syncPaginationDefaultsFromEndpoint(tc.endpoint)
+			assert.Equal(t, tc.wantCursor, cursor)
+			assert.Equal(t, tc.wantType, cursorType)
+			assert.Equal(t, tc.wantLimit, limit)
+			assert.Equal(t, tc.wantSize, pageSize)
+		})
+	}
+}
+
+func TestProfilePagination_LimitOnlyDoesNotCopyDeclaredDefault(t *testing.T) {
+	max500 := 500.0
+	s := &spec.APISpec{
+		Name: "limit-only-pagination",
+		Resources: map[string]spec.Resource{
+			"computers": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/api/v1/computers",
+						Params:   []spec.Param{{Name: "limit", Type: "integer", Default: 25}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"devices": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/api/v1/devices",
+						Params: []spec.Param{
+							{Name: "limit", Type: "integer", Default: 25, Maximum: &max500},
+						},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"agents": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/api/v1/agents",
+						Params:   []spec.Param{{Name: "offset", Type: "int"}, {Name: "limit", Type: "integer", Default: 25}},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	var profile *APIProfile
+	stderr := captureStderr(t, func() {
+		profile = Profile(s)
+	})
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+
+	require.Contains(t, byName, "computers")
+	assert.True(t, byName["computers"].SupportsPagination,
+		"limit-only resources stay pagination-capable; sync still reports cursor_unavailable")
+	assert.Equal(t, "limit", byName["computers"].PaginationLimitParam)
+	assert.Empty(t, byName["computers"].PaginationCursorParam)
+	assert.Equal(t, 100, byName["computers"].PaginationPageSize,
+		"a declared limit default must not cap a cursorless first page")
+	assert.Contains(t, stderr, warningPaginationUndeterminable)
+	assert.Contains(t, stderr, `resource "computers"`)
+	assert.Contains(t, stderr, `page-size parameter "limit"`)
+
+	require.Contains(t, byName, "devices")
+	assert.Equal(t, 500, byName["devices"].PaginationPageSize,
+		"limit-only sync should request the declared maximum on the only page")
+	assert.Contains(t, stderr, `resource "devices"`)
+
+	require.Contains(t, byName, "agents")
+	assert.Equal(t, "offset", byName["agents"].PaginationCursorParam)
+	assert.Equal(t, 25, byName["agents"].PaginationPageSize,
+		"resources that can advance must keep using a declared default")
+	assert.NotContains(t, stderr, `resource "agents"`)
+}
+
+// The ID-walk sync path (pagination.type: id_walk over a POST search endpoint)
+// resolves its page size independently via detectIDWalkParams, so the maximum
+// clamp must apply there too. Regression guard for #3440.
+func TestProfilePagination_IDWalkClampsToBodyParamMaximum(t *testing.T) {
+	max25 := 25.0
+	s := &spec.APISpec{
+		Name: "id-walk-capped",
+		Resources: map[string]spec.Resource{
+			"records": {
+				Endpoints: map[string]spec.Endpoint{
+					"search": {
+						Method:  "POST",
+						Path:    "/records/search",
+						IDField: "id",
+						Pagination: &spec.Pagination{
+							Type:       spec.PaginationTypeIDWalk,
+							LimitParam: "limit",
+						},
+						Body: []spec.Param{
+							{Name: "filter", Type: "array"},
+							{Name: "limit", Type: "int", Maximum: &max25},
+						},
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+	require.Contains(t, byName, "records")
+	assert.Equal(t, 25, byName["records"].IDWalkPageSize,
+		"ID-walk page size must clamp to the body limit param's maximum")
 }
 
 // Explicit pagination: blocks must continue to win over plain-param inference.
@@ -3066,6 +4466,140 @@ func TestProfilePagination_ExplicitBlockWinsOverInference(t *testing.T) {
 	profile := Profile(s)
 	assert.Equal(t, "foo", profile.Pagination.CursorParam, "explicit cursor_param must win")
 	assert.Equal(t, "bar", profile.Pagination.PageSizeParam, "explicit limit_param must win")
+}
+
+func TestProfilePaginationKeepsPageProfilesInternallyConsistent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		page spec.Pagination
+		want string
+	}{
+		{
+			name: "missing type",
+			page: spec.Pagination{CursorParam: "page", LimitParam: "per_page"},
+			want: "page",
+		},
+		{
+			name: "offset type on page parameter",
+			page: spec.Pagination{Type: "offset", CursorParam: "page", LimitParam: "per_page"},
+			want: "page",
+		},
+		{
+			name: "page type on offset parameter",
+			page: spec.Pagination{Type: "page", CursorParam: "offset", LimitParam: "limit"},
+			want: "offset",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &spec.APISpec{
+				Name: "consistent-page-profile",
+				Resources: map[string]spec.Resource{
+					"items": {
+						Endpoints: map[string]spec.Endpoint{
+							"list": {
+								Method:     "GET",
+								Path:       "/items",
+								Params:     []spec.Param{{Name: "page", Type: "integer"}, {Name: "per_page", Type: "integer"}},
+								Pagination: &tc.page,
+								Response:   spec.ResponseDef{Type: "array"},
+							},
+						},
+					},
+				},
+			}
+
+			profile := Profile(s)
+			assert.Equal(t, tc.want, profile.Pagination.CursorType)
+			require.Len(t, profile.SyncableResources, 1)
+			assert.Equal(t, tc.want, profile.SyncableResources[0].PaginationCursorType)
+		})
+	}
+}
+
+func TestProfilePaginationDetectsAscendingLastModifiedSort(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "sorted-incremental",
+		Resources: map[string]spec.Resource{
+			"items": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method: "GET",
+						Path:   "/items",
+						Params: []spec.Param{
+							{Name: "after", Type: "string"},
+							{Name: "limit", Type: "integer"},
+							{Name: "updated_after", Type: "string"},
+							{Name: "sort", Type: "string", Default: "updated_at:asc", Description: "Sort by updated_at ascending."},
+						},
+						Pagination: &spec.Pagination{Type: "cursor", CursorParam: "after", LimitParam: "limit"},
+						Response:   spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	assert.Equal(t, "sort", profile.Pagination.SortParam)
+	assert.Equal(t, "updated_at:asc", profile.Pagination.SortValue)
+	require.Len(t, profile.SyncableResources, 1)
+	assert.Equal(t, "sort", profile.SyncableResources[0].PaginationSortParam)
+	assert.Equal(t, "updated_at:asc", profile.SyncableResources[0].PaginationSortValue)
+	assert.Equal(t, "updated_at", profile.SyncableResources[0].PaginationSortField)
+}
+
+func TestDetectEndpointSyncSortRejectsDescendingDefault(t *testing.T) {
+	endpoint := spec.Endpoint{
+		Description: "List items updated after a timestamp; ascending unless prefixed with -.",
+		Params: []spec.Param{
+			{Name: "updated_after", Type: "string"},
+			{Name: "sort", Type: "string", Default: "-updated_at", Description: "Sort by updated_at; ascending unless prefixed with -."},
+		},
+	}
+
+	param, value := detectEndpointSyncSort(endpoint)
+	assert.Empty(t, param)
+	assert.Empty(t, value)
+}
+
+func TestDetectEndpointSyncSortDoesNotConflateEndpointDescription(t *testing.T) {
+	endpoint := spec.Endpoint{
+		Description: "List items updated after a timestamp.",
+		Params: []spec.Param{
+			{Name: "updated_after", Type: "string"},
+			{Name: "sort", Type: "string", Default: "name:asc", Description: "Sort by any field in ascending order."},
+		},
+	}
+
+	param, value := detectEndpointSyncSort(endpoint)
+	assert.Empty(t, param, "an unrelated ascending field must not become watermark-safe")
+	assert.Empty(t, value)
+}
+
+func TestDetectEndpointSyncSortRequiresMatchingSinceField(t *testing.T) {
+	endpoint := spec.Endpoint{
+		Params: []spec.Param{
+			{Name: "updated_after", Type: "string"},
+			{Name: "sort", Type: "string", Default: "modified_at:asc"},
+		},
+	}
+
+	param, value := detectEndpointSyncSort(endpoint)
+	assert.Empty(t, param, "a different temporal field must not become watermark-safe")
+	assert.Empty(t, value)
+}
+
+func TestDetectEndpointSyncSortRequiresKnownSinceField(t *testing.T) {
+	endpoint := spec.Endpoint{
+		Params: []spec.Param{
+			{Name: "since", Type: "string"},
+			{Name: "sort", Type: "string", Default: "updated_at:asc"},
+		},
+	}
+
+	param, value := detectEndpointSyncSort(endpoint)
+	assert.Empty(t, param, "a generic since filter cannot prove which temporal field is sorted")
+	assert.Empty(t, value)
 }
 
 func TestProfileSyncableResourcePaginationDefaultsPreserveEndpointParams(t *testing.T) {
@@ -3206,6 +4740,84 @@ func TestProfileSyncableResourcesExcludeActionGetEndpoints(t *testing.T) {
 	assert.NotContains(t, byName, "invoices_events")
 	assert.NotContains(t, byName, "products_search")
 	assert.NotContains(t, byName, "orders_find")
+}
+
+func TestProfileNonJSONResourcesSkipDefaultSync(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "non-json-sync",
+		Resources: map[string]spec.Resource{
+			"records": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/records", Response: spec.ResponseDef{Type: "array"}},
+				},
+			},
+			"literature": {
+				Endpoints: map[string]spec.Endpoint{
+					"index": {
+						Method:         "GET",
+						Path:           "/literature.aspx",
+						ResponseFormat: spec.ResponseFormatHTML,
+						HTMLExtract:    &spec.HTMLExtract{Mode: spec.HTMLExtractModeLinks, LinkPrefixes: []string{"/download/files"}},
+						Response:       spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"sitemaps": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/sitemap.bin", ResponseFormat: spec.ResponseFormatBinary, Response: spec.ResponseDef{Type: "array"}},
+				},
+			},
+			"exports": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/export.txt", ResponseFormat: spec.ResponseFormatText, Response: spec.ResponseDef{Type: "array"}},
+				},
+			},
+			"spreadsheet": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/rows.csv", ResponseFormat: spec.ResponseFormatCSV, Response: spec.ResponseDef{Type: "array"}},
+				},
+			},
+			"feed": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/feed.xml", ResponseFormat: spec.ResponseFormatXML, Response: spec.ResponseDef{Type: "array"}},
+				},
+			},
+			"attachments": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:         "GET",
+						Path:           "/records/{id}/attachments",
+						ResponseFormat: spec.ResponseFormatBinary,
+						Response:       spec.ResponseDef{Type: "array"},
+						Params:         []spec.Param{{Name: "id", Type: "string", Required: true, Positional: true}},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+
+	require.Contains(t, byName, "records")
+	assert.False(t, byName["records"].SkipDefaultSync)
+
+	for _, name := range []string{"literature", "sitemaps", "exports"} {
+		require.Contains(t, byName, name, "%s should remain callable via --resources", name)
+		assert.True(t, byName[name].SkipDefaultSync, "%s must not be in the default sync set", name)
+	}
+
+	require.Contains(t, byName, "spreadsheet")
+	assert.False(t, byName["spreadsheet"].SkipDefaultSync, "csv converts to JSON and stays in default sync")
+	require.Contains(t, byName, "feed")
+	assert.False(t, byName["feed"].SkipDefaultSync, "xml converts to JSON and stays in default sync")
+
+	for _, dep := range profile.DependentSyncResources {
+		assert.NotEqual(t, "attachments", dep.Name, "binary child collections must not fan out during bare sync")
+	}
 }
 
 // Specs with no recognizable pagination shape must keep the historical
@@ -3503,13 +5115,72 @@ func TestProfiler_DependentReconcileMetadata(t *testing.T) {
 	assert.Equal(t, "projects", dep.ParentResource)
 	assert.Equal(t, "per_parent", dep.ReconcileMode)
 	assert.Equal(t, "projects_id", dep.ParentScopeColumn)
-	assert.Equal(t, "$.project", dep.GenericScopeJSONPath)
+	assert.Equal(t, "$.parent_id", dep.GenericScopeJSONPath)
 	assert.Empty(t, dep.CascadeJunctions, "profiler must leave CascadeJunctions empty (filled by Task 4 seam)")
 
-	t.Run("negative_two_path_params_yields_none", func(t *testing.T) {
-		// A dependent with 2 path params cannot be safely reconciled per-parent.
-		// Both parent segments are declared as flat resources so the child path
-		// is detected as a dependent (and the negative guard is genuinely exercised).
+	t.Run("declared_singular_field_keeps_schema_name", func(t *testing.T) {
+		declared := &spec.APISpec{
+			Name: "project-mgmt",
+			Resources: map[string]spec.Resource{
+				"projects": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {Method: "GET", Path: "/projects", Response: spec.ResponseDef{Type: "array"}},
+					},
+				},
+				"modules": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {
+							Method:     "GET",
+							Path:       "/projects/{projectId}/modules",
+							Response:   spec.ResponseDef{Type: "array", Item: "Module"},
+							IDField:    "id",
+							Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						},
+					},
+				},
+			},
+			Types: map[string]spec.TypeDef{
+				"Module": {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "project", Type: "string"}}},
+			},
+		}
+		declaredProfile := Profile(declared)
+		require.Len(t, declaredProfile.DependentSyncResources, 1)
+		assert.Equal(t, "$.project", declaredProfile.DependentSyncResources[0].GenericScopeJSONPath)
+	})
+
+	t.Run("object_singular_field_uses_parent_id", func(t *testing.T) {
+		nested := &spec.APISpec{
+			Name: "project-mgmt",
+			Resources: map[string]spec.Resource{
+				"projects": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {Method: "GET", Path: "/projects", Response: spec.ResponseDef{Type: "array"}},
+					},
+				},
+				"modules": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {
+							Method:     "GET",
+							Path:       "/projects/{projectId}/modules",
+							Response:   spec.ResponseDef{Type: "array", Item: "Module"},
+							IDField:    "id",
+							Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						},
+					},
+				},
+			},
+			Types: map[string]spec.TypeDef{
+				"Module": {Fields: []spec.TypeField{{Name: "id", Type: "string"}, {Name: "project", Type: "object"}}},
+			},
+		}
+		nestedProfile := Profile(nested)
+		require.Len(t, nestedProfile.DependentSyncResources, 1)
+		assert.Equal(t, "$.parent_id", nestedProfile.DependentSyncResources[0].GenericScopeJSONPath)
+	})
+
+	t.Run("distinct_two_path_params_stay", func(t *testing.T) {
+		// Distinct placeholder fields stay. Only a collapse onto one field is
+		// dropped, and that child is not per-parent reconcilable.
 		s2 := &spec.APISpec{
 			Name: "deep-nesting",
 			Resources: map[string]spec.Resource{
@@ -3545,18 +5216,16 @@ func TestProfiler_DependentReconcileMetadata(t *testing.T) {
 			},
 		}
 		profile2 := Profile(s2)
-		// The 2-placeholder child shards to "projects_issues"; match by Path so the
-		// lookup is robust to the sharded Name.
 		var issues *DependentResource
 		for i := range profile2.DependentSyncResources {
 			if profile2.DependentSyncResources[i].Path == "/workspaces/{workspaceId}/projects/{projectId}/issues" {
 				issues = &profile2.DependentSyncResources[i]
-				break
 			}
 		}
-		require.NotNil(t, issues, "2-path-param child must be detected as a dependent resource")
-		require.Len(t, issues.PathParams, 2, "expected 2 path params so the negative guard is exercised")
-		assert.Equal(t, "none", issues.ReconcileMode, "2-path-param dependent must have ReconcileMode=none")
+		require.NotNil(t, issues)
+		assert.Equal(t, "none", issues.ReconcileMode)
+		require.Len(t, issues.PathParams, 2)
+		assert.NotEqual(t, issues.PathParams[0].Field, issues.PathParams[1].Field)
 	})
 
 	t.Run("negative_no_pk_yields_none", func(t *testing.T) {
@@ -3822,13 +5491,16 @@ func TestProfiler_FlatReconcileClassification(t *testing.T) {
 	// is discriminator-dispatched (Discriminator.Field != ""), so it must stay
 	// "none". This guards the third condition against a sign-flip that would
 	// misclassify every discriminator-dispatched resource as "flat".
-	var mixed *SyncableResource
-	for i := range prof.SyncableResources {
-		if prof.SyncableResources[i].Name == "mixed_items" {
-			mixed = &prof.SyncableResources[i]
+	var mixed SyncableResource
+	found = false
+	for _, sr := range prof.SyncableResources {
+		if sr.Name == "mixed_items" {
+			mixed = sr
+			found = true
+			break
 		}
 	}
-	if mixed == nil {
+	if !found {
 		t.Fatal("mixed_items resource not found in SyncableResources")
 	}
 	if mixed.Discriminator.Field == "" {
@@ -3840,4 +5512,379 @@ func TestProfiler_FlatReconcileClassification(t *testing.T) {
 	if mixed.ReconcileMode != "none" {
 		t.Fatalf("mixed_items.ReconcileMode = %q, want none (discriminator-dispatched)", mixed.ReconcileMode)
 	}
+}
+
+func TestProfiler_SingleTenantFlatGlobal(t *testing.T) {
+	prof := Profile(&spec.APISpec{
+		Name: "single-tenant-fixture",
+		Resources: map[string]spec.Resource{
+			"devices": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/devices",
+						Response:   spec.ResponseDef{Type: "array", Item: "Device"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						IDField:    "id",
+					},
+				},
+			},
+			"invoices": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/invoices",
+						Response: spec.ResponseDef{Type: "array"},
+						// IDField intentionally omitted — no stable PK.
+					},
+				},
+			},
+			"mixed_items": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/mixed-items",
+						Response: spec.ResponseDef{Type: "array", Item: "MixedItem"},
+						IDField:  "id",
+					},
+				},
+			},
+		},
+		Types: map[string]spec.TypeDef{
+			"Device": {
+				Fields: []spec.TypeField{
+					{Name: "id", Type: "string"},
+					{Name: "name", Type: "string"},
+				},
+			},
+			"MixedItem": {
+				Fields: []spec.TypeField{
+					{Name: "type", Type: "string", Enum: []string{"devices", "invoices"}},
+					{Name: "id", Type: "string"},
+				},
+			},
+		},
+	})
+
+	var devices, invoices, mixed SyncableResource
+	var foundDevices, foundInvoices, foundMixed bool
+	for _, sr := range prof.SyncableResources {
+		switch sr.Name {
+		case "devices":
+			devices, foundDevices = sr, true
+		case "invoices":
+			invoices, foundInvoices = sr, true
+		case "mixed_items":
+			mixed, foundMixed = sr, true
+		}
+		if sr.TenantScopeColumn != "" {
+			t.Fatalf("%s unexpectedly carries a tenant scope column", sr.Name)
+		}
+	}
+	if !foundDevices {
+		t.Fatal("devices resource not found in SyncableResources")
+	}
+	if devices.ReconcileMode != ReconcileModeFlatGlobal {
+		t.Fatalf("devices.ReconcileMode = %q, want %q (single-tenant whole-table)", devices.ReconcileMode, ReconcileModeFlatGlobal)
+	}
+	if foundInvoices && invoices.ReconcileMode != ReconcileModeNone {
+		t.Fatalf("invoices.ReconcileMode = %q, want none (no IDField)", invoices.ReconcileMode)
+	}
+	if !foundMixed {
+		t.Fatal("mixed_items resource not found in SyncableResources")
+	}
+	if mixed.Discriminator.Field == "" {
+		t.Fatal("mixed_items fixture is not discriminator-dispatched; negative case is ineffective")
+	}
+	if mixed.ReconcileMode != ReconcileModeNone {
+		t.Fatalf("mixed_items.ReconcileMode = %q, want none (discriminator-dispatched)", mixed.ReconcileMode)
+	}
+}
+
+func TestProfiler_MixedPrintUnscopedStaysNone(t *testing.T) {
+	prof := Profile(&spec.APISpec{
+		Name: "mixed-unscoped-fixture",
+		Resources: map[string]spec.Resource{
+			"invoices": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:            "GET",
+						Path:              "/invoices",
+						Response:          spec.ResponseDef{Type: "array"},
+						TenantScopeColumn: "workspace",
+						// IDField intentionally omitted — tenant-scoped but not reconcilable.
+					},
+				},
+			},
+			"devices": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/devices",
+						Response:   spec.ResponseDef{Type: "array", Item: "Device"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+						IDField:    "id",
+					},
+				},
+			},
+		},
+		Types: map[string]spec.TypeDef{
+			"Device": {
+				Fields: []spec.TypeField{
+					{Name: "id", Type: "string"},
+					{Name: "name", Type: "string"},
+				},
+			},
+		},
+	})
+
+	var invoices, devices SyncableResource
+	var foundInvoices, foundDevices bool
+	for _, sr := range prof.SyncableResources {
+		switch sr.Name {
+		case "invoices":
+			invoices, foundInvoices = sr, true
+		case "devices":
+			devices, foundDevices = sr, true
+		}
+	}
+	if !foundInvoices {
+		t.Fatal("invoices resource not found in SyncableResources")
+	}
+	if invoices.TenantScopeColumn == "" {
+		t.Fatal("invoices fixture lost its tenant column; mixed-print case is ineffective")
+	}
+	if invoices.IDField != "" {
+		t.Fatal("invoices fixture gained an IDField; mixed-print case needs a non-reconcilable tenant resource")
+	}
+	if invoices.ReconcileMode != ReconcileModeNone {
+		t.Fatalf("invoices.ReconcileMode = %q, want none (tenant-scoped without IDField)", invoices.ReconcileMode)
+	}
+	if !foundDevices {
+		t.Fatal("devices resource not found in SyncableResources")
+	}
+	if devices.TenantScopeColumn != "" {
+		t.Fatal("devices fixture unexpectedly carries a tenant scope column")
+	}
+	if devices.IDField == "" || devices.Discriminator.Field != "" {
+		t.Fatalf("devices fixture is not reconcilable (id=%q discriminator=%q); mixed-print case is ineffective", devices.IDField, devices.Discriminator.Field)
+	}
+	if devices.ReconcileMode != ReconcileModeNone {
+		t.Fatalf("devices.ReconcileMode = %q, want none (unscoped sibling in a print that has any TenantScopeColumn)", devices.ReconcileMode)
+	}
+}
+
+func TestProfiler_DependentTenantScopeKeepsUnscopedNone(t *testing.T) {
+	prof := Profile(&spec.APISpec{
+		Name: "dependent-tenant-scope-fixture",
+		Resources: map[string]spec.Resource{
+			"projects": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/projects",
+						Response: spec.ResponseDef{Type: "array", Item: "Project"},
+						IDField:  "id",
+					},
+					"get": {
+						Method:   "GET",
+						Path:     "/projects/{project_id}",
+						Response: spec.ResponseDef{Type: "object", Item: "Project"},
+					},
+				},
+			},
+			"modules": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:            "GET",
+						Path:              "/projects/{project_id}/modules",
+						Response:          spec.ResponseDef{Type: "array", Item: "Module"},
+						Pagination:        &spec.Pagination{CursorParam: "cursor", LimitParam: "limit"},
+						IDField:           "id",
+						TenantScopeColumn: "workspace",
+					},
+				},
+			},
+		},
+		Types: map[string]spec.TypeDef{
+			"Project": {
+				Fields: []spec.TypeField{
+					{Name: "id", Type: "string"},
+					{Name: "name", Type: "string"},
+				},
+			},
+			"Module": {
+				Fields: []spec.TypeField{
+					{Name: "id", Type: "string"},
+					{Name: "workspace", Type: "string"},
+				},
+			},
+		},
+	})
+
+	for _, sr := range prof.SyncableResources {
+		if sr.Name == "modules" {
+			t.Fatal("modules landed in SyncableResources; test must cover a DependentSyncResources-only tenant column")
+		}
+		if sr.TenantScopeColumn != "" {
+			t.Fatalf("%s unexpectedly carries a tenant scope column on the flat slice", sr.Name)
+		}
+	}
+
+	var foundDependent bool
+	for _, dep := range prof.DependentSyncResources {
+		if dep.Name == "modules" {
+			foundDependent = true
+			break
+		}
+	}
+	if !foundDependent {
+		t.Fatal("modules did not land in DependentSyncResources; test does not cover the dependent-scope hole")
+	}
+
+	var projects SyncableResource
+	var foundProjects bool
+	for _, sr := range prof.SyncableResources {
+		if sr.Name == "projects" {
+			projects, foundProjects = sr, true
+			break
+		}
+	}
+	if !foundProjects {
+		t.Fatal("projects resource not found in SyncableResources")
+	}
+	if projects.IDField == "" || projects.Discriminator.Field != "" {
+		t.Fatalf("projects fixture is not reconcilable (id=%q discriminator=%q); dependent-scope case is ineffective", projects.IDField, projects.Discriminator.Field)
+	}
+	if projects.ReconcileMode != ReconcileModeNone {
+		t.Fatalf("projects.ReconcileMode = %q, want none (unscoped flat sibling when the only TenantScopeColumn is on a dependent)", projects.ReconcileMode)
+	}
+}
+
+func TestProfileResourceLevelIDFieldAndSyncable(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "home",
+		Types: map[string]spec.TypeDef{
+			"State": {Fields: []spec.TypeField{
+				{Name: "entity_id", Type: "string"},
+				{Name: "state", Type: "string"},
+			}},
+		},
+		Resources: map[string]spec.Resource{
+			"states": {
+				IDField: "entity_id",
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/states",
+						Response: spec.ResponseDef{Type: "array", Item: "State"},
+					},
+				},
+			},
+			"overridden": {
+				IDField:  "entity_id",
+				Syncable: new(false),
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:      "GET",
+						Path:        "/overridden",
+						Response:    spec.ResponseDef{Type: "array", Item: "State"},
+						IDField:     "canonical_id",
+						Syncable:    true,
+						SyncableSet: true,
+					},
+				},
+			},
+			"live": {
+				Syncable: new(false),
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/live",
+						Response: spec.ResponseDef{Type: "array"},
+					},
+				},
+			},
+			"forced": {
+				Syncable: new(true),
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:   "GET",
+						Path:     "/forced",
+						Response: spec.ResponseDef{Type: "array"},
+						Params:   []spec.Param{{Name: "ids", Type: "array", Required: true}},
+					},
+				},
+			},
+		},
+	}
+
+	profile := Profile(s)
+	byName := map[string]SyncableResource{}
+	for _, resource := range profile.SyncableResources {
+		byName[resource.Name] = resource
+	}
+
+	require.Contains(t, byName, "states")
+	assert.Equal(t, "entity_id", byName["states"].IDField)
+	assert.Equal(t, "entity_id", s.Resources["states"].Endpoints["list"].IDField, "resource id_field must be visible to store classification")
+	assert.False(t, byName["states"].SkipDefaultSync, "resource id_field supplies the runtime id the default set requires")
+	assert.False(t, byName["states"].SkipAutoRefresh)
+
+	require.Contains(t, byName, "overridden")
+	assert.Equal(t, "canonical_id", byName["overridden"].IDField)
+	assert.False(t, byName["overridden"].SkipDefaultSync, "endpoint syncable true wins over resource syncable false")
+	assert.False(t, byName["overridden"].SkipAutoRefresh)
+
+	require.Contains(t, byName, "live")
+	assert.True(t, byName["live"].SkipDefaultSync)
+	assert.True(t, byName["live"].SkipAutoRefresh)
+
+	require.Contains(t, byName, "forced")
+	assert.False(t, byName["forced"].SkipDefaultSync, "resource syncable true opts into the default set")
+	assert.False(t, byName["forced"].SkipAutoRefresh)
+}
+
+// A spec whose pagination parameter names tie on count must profile to the
+// same answer every time; map iteration order must not decide it.
+func TestProfilePaginationTieIsDeterministic(t *testing.T) {
+	s := &spec.APISpec{
+		Name: "tie-demo",
+		Resources: map[string]spec.Resource{
+			"alpha": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/alpha",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "after", LimitParam: "limit"},
+					},
+				},
+			},
+			"beta": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {
+						Method:     "GET",
+						Path:       "/beta",
+						Response:   spec.ResponseDef{Type: "array"},
+						Pagination: &spec.Pagination{CursorParam: "cursor", LimitParam: "page_size"},
+					},
+				},
+			},
+		},
+	}
+
+	for range 100 {
+		p := Profile(s)
+		require.Equal(t, "after", p.Pagination.CursorParam)
+		require.Equal(t, "limit", p.Pagination.PageSizeParam)
+	}
+}
+
+func TestMostCommonTieBreaksByKeyAndKeepsCountWinner(t *testing.T) {
+	for range 100 {
+		assert.Equal(t, "a", mostCommon(map[string]int{"b": 2, "a": 2, "c": 1}, "x"))
+		assert.Equal(t, "c", mostCommon(map[string]int{"b": 2, "a": 2, "c": 3}, "x"))
+	}
+	assert.Equal(t, "x", mostCommon(map[string]int{}, "x"))
 }

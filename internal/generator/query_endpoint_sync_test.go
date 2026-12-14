@@ -44,21 +44,23 @@ func TestGeneratedQueryEndpointSyncEmitsConstructs(t *testing.T) {
 	assert.Contains(t, syncContent, `queryPath     = "/query"`)
 
 	// Query injection: SELECT built from the hint template + injected version param.
-	assert.Contains(t, syncContent, `if entity, ok := queryEntity[resource]; ok && path == queryPath {`)
+	assert.Contains(t, syncContent, `if entity, ok := queryEntity[resource]; ok && isQuerySyncPath(resource, path) {`)
 	assert.Contains(t, syncContent, `strings.ReplaceAll("select * from {entity} startposition {start} maxresults {limit}", "{entity}", entity)`)
 	assert.Contains(t, syncContent, `params["minorversion"] = "75"`)
 
-	// Offset paging driven by page fill, and break-guard exemptions (the
-	// qbo-query-paging hand-fix asserts path != "/query" appears at least twice).
+	// Offset paging driven by page fill, and break-guard exemptions. Identity
+	// is per-resource so a shared /query path with distinct base_url overrides
+	// still injects and pages against the matching list/get host.
 	assert.Contains(t, syncContent, "nextCursor = strconv.Itoa(start + queryPageSize)")
-	assert.GreaterOrEqual(t, strings.Count(syncContent, "path != queryPath"), 2,
+	assert.Contains(t, syncContent, "func isQuerySyncPath(resource, path string) bool")
+	assert.GreaterOrEqual(t, strings.Count(syncContent, "!isQuerySyncPath(resource, path)"), 2,
 		"break guards must exempt the query path in both the pagination and short-page checks")
 
 	// Response-envelope unwrap: the entity-named envelope key is query-only,
 	// not added to the global extractor list used by ordinary resources.
 	assert.Contains(t, syncContent, `var dataEnvelopeKeys = []string{"data", "Data", "result", "Result"}`)
 	assert.Contains(t, syncContent, `return []string{"QueryResponse"}`)
-	assert.Contains(t, syncContent, `extractPageItems(data, pageSize.cursorParam, responsePathForResource(resource, path)...)`)
+	assert.Contains(t, syncContent, `extractPageItemsWithPagination(data, pageSize.cursorParam, pageSize.nextCursorPath, responsePathForResource(resource, path)...)`)
 
 	requireGeneratedCompiles(t, outputDir)
 }
@@ -143,4 +145,54 @@ func TestQueryEndpointSyncPagesAndUnwraps(t *testing.T) {
 	// failed unwrap or stalled paging would store 0 or 2.
 	assert.Contains(t, string(out), `"resource":"widgets"`)
 	assert.Contains(t, string(out), `"total":3`)
+}
+
+// TestQueryEndpointSyncStopsOnRepeatedFullPage verifies that a query endpoint
+// which ignores STARTPOSITION cannot make sync append the same full page until
+// the page cap or process timeout. The repeated page is an incomplete walk, so
+// the command warns and exits non-zero instead of reporting sync_complete.
+func TestQueryEndpointSyncStopsOnRepeatedFullPage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a generated binary; runs in the full generated-test CI lane")
+	}
+	t.Parallel()
+
+	var mu sync.Mutex
+	var seenQueries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/query", r.URL.Path)
+		mu.Lock()
+		seenQueries = append(seenQueries, r.URL.Query().Get("query"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"QueryResponse":{"Widget":[{"id":"1","name":"same"},{"id":"2","name":"page"}]}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	apiSpec, err := spec.Parse(queryEndpointFixturePath())
+	require.NoError(t, err)
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	apiSpec.BaseURL = server.URL
+
+	slug := naming.CLI(apiSpec.Name)
+	outputDir := filepath.Join(t.TempDir(), slug)
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	binaryPath := filepath.Join(outputDir, slug)
+	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/"+slug)
+
+	dbPath := filepath.Join(t.TempDir(), "sync.db")
+	cmd := exec.Command(binaryPath, "--json", "sync", "--resources", "widgets", "--max-pages", "0", "--db", dbPath)
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err, string(out))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, seenQueries, 2, "repeated full page should stop after the second request: %v", seenQueries)
+	assert.Contains(t, seenQueries[0], "startposition 1 maxresults 2")
+	assert.Contains(t, seenQueries[1], "startposition 3 maxresults 2")
+	assert.Contains(t, string(out), `"reason":"stuck_pagination"`)
+	assert.Contains(t, string(out), `"reason":"stuck_page"`)
+	assert.NotContains(t, string(out), `"event":"sync_complete"`)
+	assert.Contains(t, string(out), `"total":2`)
 }

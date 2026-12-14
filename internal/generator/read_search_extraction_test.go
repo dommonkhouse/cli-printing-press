@@ -25,6 +25,7 @@ func TestGeneratedWrapWithProvenanceRejectsNonJSON(t *testing.T) {
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -34,8 +35,15 @@ func TestWrapWithProvenanceRejectsNonJSON(t *testing.T) {
 	if err == nil {
 		t.Fatalf("wrapWithProvenance accepted non-JSON live data")
 	}
-	if !strings.Contains(err.Error(), "not authenticated") {
-		t.Fatalf("HTML live body should be classified as an auth/session problem, got: %v", err)
+	var ce *cliError
+	if !errors.As(err, &ce) || ce.code != 5 {
+		t.Fatalf("bare HTML live body should be an API/non-JSON error (exit 5), got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "HTML instead of JSON") {
+		t.Fatalf("HTML live body should name the non-JSON payload, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "not authenticated") || strings.Contains(err.Error(), "Set your API key") {
+		t.Fatalf("bare HTML must not be reported as an auth failure, got: %v", err)
 	}
 }
 `), 0o644))
@@ -92,7 +100,11 @@ func TestGeneratedSyncExtractionHonorsResponsePath(t *testing.T) {
 
 	syncSrc := readGeneratedFile(t, outputDir, "internal", "cli", "sync.go")
 	require.Contains(t, syncSrc, `responsePathForResource(resource, path)`)
-	require.Contains(t, syncSrc, `extractPageItems(data, pageSize.cursorParam, responsePathForResource(resource, path)...)`)
+	require.Contains(t, syncSrc, `extractPageItemsWithPagination(data, pageSize.cursorParam, pageSize.nextCursorPath, responsePathForResource(resource, path)...)`)
+	require.Contains(t, syncSrc, `switch resource {`)
+	require.Contains(t, syncSrc, `case "widgets":`)
+	require.NotContains(t, syncSrc, `resource + "\x00" + path`)
+	require.NotContains(t, syncSrc, `case "widgets\x00/widgets":`)
 
 	testPath := filepath.Join(outputDir, "internal", "cli", "sync_response_path_test.go")
 	require.NoError(t, os.WriteFile(testPath, []byte(`package cli
@@ -115,6 +127,343 @@ func TestExtractPageItemsHonorsResponsePath(t *testing.T) {
 `), 0o644))
 
 	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestExtractPageItemsHonorsResponsePath", "-count=1")
+}
+
+func TestGeneratedSyncHydratesScalarIDListItems(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("scalar-id-hydration")
+	apiSpec.Types = map[string]spec.TypeDef{
+		"Item": {Fields: []spec.TypeField{
+			{Name: "id", Type: "integer"},
+			{Name: "title", Type: "string"},
+		}},
+		"Updates": {Fields: []spec.TypeField{
+			{Name: "items", Type: "array"},
+			{Name: "profiles", Type: "array"},
+		}},
+	}
+	apiSpec.Resources = map[string]spec.Resource{
+		"stories": {
+			Description: "Stories",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/jobstories.json",
+					Description: "List story IDs",
+					Response:    spec.ResponseDef{Type: "array", Item: "int"},
+					Params:      []spec.Param{{Name: "limit", Type: "integer", Default: 2}, {Name: "offset", Type: "integer"}},
+					Pagination:  &spec.Pagination{Type: "offset", CursorParam: "offset", LimitParam: "limit"},
+				},
+			},
+		},
+		"updates": {
+			Description: "Updates",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/updates.json",
+					Description: "List update IDs",
+					Response:    spec.ResponseDef{Type: "object", Item: "Updates"},
+				},
+			},
+		},
+		"items": {
+			Description: "Items",
+			Endpoints: map[string]spec.Endpoint{
+				"get": {
+					Method:      "GET",
+					Path:        "/item/{id}.json",
+					Description: "Get item",
+					Response:    spec.ResponseDef{Type: "object", Item: "Item"},
+					IDField:     "id",
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, Search: true}
+	require.NoError(t, gen.Generate())
+
+	syncSrc := readGeneratedFile(t, outputDir, "internal", "cli", "sync.go")
+	require.Contains(t, syncSrc, `"stories": {path: "/item/{id}.json", idParam: "id"}`)
+	require.Contains(t, syncSrc, `"updates": {path: "/item/{id}.json", idParam: "id"}`)
+	require.Contains(t, syncSrc, `fetchedThisPage := len(items)`)
+	require.Contains(t, syncSrc, `consumedTotal += fetchedThisPage`)
+	require.Contains(t, syncSrc, `truncatedByCap = truncatedByCap && !shortPageEndsPagination(pageSize.cursorType, fetchedThisPage, pageSize.limit)`)
+
+	testPath := filepath.Join(outputDir, "internal", "cli", "sync_hydration_test.go")
+	require.NoError(t, os.WriteFile(testPath, []byte(`package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"`+naming.CLI(apiSpec.Name)+`/internal/store"
+)
+
+type fakeHydrateClient struct {
+	responses map[string]json.RawMessage
+	errs      map[string]error
+	calls     []string
+}
+
+func (f *fakeHydrateClient) Get(_ context.Context, path string, _ map[string]string) (json.RawMessage, error) {
+	f.calls = append(f.calls, path)
+	if err, ok := f.errs[path]; ok {
+		return nil, err
+	}
+	if response, ok := f.responses[path]; ok {
+		return response, nil
+	}
+	return json.RawMessage(`+"`"+`null`+"`"+`), nil
+}
+
+func (f *fakeHydrateClient) RateLimit() float64 {
+	return 0
+}
+
+func openHydrationTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("close store: %v", err)
+		}
+	})
+	return db
+}
+
+func TestHydrateScalarItemsHydratesDirectAndWrapperIDs(t *testing.T) {
+	body := json.RawMessage(`+"`"+`{"items":[1,"two words"],"profiles":[99]}`+"`"+`)
+	items, _, _ := extractPageItems(body, "")
+	if len(items) != 2 {
+		t.Fatalf("wrapper scalar item extraction got %d items, want 2", len(items))
+	}
+	client := &fakeHydrateClient{responses: map[string]json.RawMessage{
+		"/item/1.json": json.RawMessage(`+"`"+`{"id":1,"title":"one"}`+"`"+`),
+		"/item/two%20words.json": json.RawMessage(`+"`"+`{"id":"two words","title":"two"}`+"`"+`),
+	}}
+
+	out, failures := hydrateScalarItems(context.Background(), client, "updates", items)
+	if failures != 0 || len(out) != 2 {
+		t.Fatalf("hydrateScalarItems failures=%d len=%d, want 0/2", failures, len(out))
+	}
+	if client.calls[1] != "/item/two%20words.json" {
+		t.Fatalf("escaped hydrate path = %q, want /item/two%%20words.json", client.calls[1])
+	}
+}
+
+func TestHydrateScalarItemsCountsFailedHydration(t *testing.T) {
+	client := &fakeHydrateClient{
+		responses: map[string]json.RawMessage{"/item/2.json": json.RawMessage(`+"`"+`null`+"`"+`)},
+		errs:      map[string]error{"/item/1.json": errors.New("boom")},
+	}
+
+	out, failures := hydrateScalarItems(context.Background(), client, "stories", []json.RawMessage{
+		json.RawMessage(`+"`"+`1`+"`"+`),
+		json.RawMessage(`+"`"+`2`+"`"+`),
+	})
+	if failures != 2 || len(out) != 0 {
+		t.Fatalf("hydrateScalarItems failures=%d len=%d, want 2/0", failures, len(out))
+	}
+}
+
+func TestSyncResourceRejectsPartialHydrationFailure(t *testing.T) {
+	db := openHydrationTestStore(t)
+	client := &fakeHydrateClient{
+		responses: map[string]json.RawMessage{
+			"/jobstories.json": json.RawMessage(`+"`"+`{"items":[1,2],"has_more":false}`+"`"+`),
+			"/item/1.json":    json.RawMessage(`+"`"+`{"id":1,"title":"one"}`+"`"+`),
+		},
+		errs: map[string]error{"/item/2.json": errors.New("boom")},
+	}
+	var events bytes.Buffer
+
+	res := syncResource(context.Background(), client, db, "stories", "", true, 0, false, false, nil, &events)
+	if res.Err == nil || !res.IntegrityFailure {
+		t.Fatalf("partial hydration must be an integrity failure: %+v", res)
+	}
+	if res.Count != 1 {
+		t.Fatalf("syncResource count = %d, want 1", res.Count)
+	}
+	got := events.String()
+	for _, want := range []string{`+"`"+`"reason":"scalar_item_hydration_failed"`+"`"+`, `+"`"+`"consumed":2`+"`"+`, `+"`"+`"stored":1`+"`"+`, `+"`"+`"count":1`+"`"+`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("sync events missing %s:\n%s", want, got)
+		}
+	}
+}
+
+func TestSyncResourceAllHydrationFailedIsIntegrityFailure(t *testing.T) {
+	db := openHydrationTestStore(t)
+	client := &fakeHydrateClient{
+		responses: map[string]json.RawMessage{
+			"/jobstories.json": json.RawMessage(`+"`"+`{"items":[1,2],"has_more":true}`+"`"+`),
+		},
+		errs: map[string]error{
+			"/item/1.json": errors.New("boom"),
+			"/item/2.json": errors.New("boom"),
+		},
+	}
+	var events bytes.Buffer
+
+	res := syncResource(context.Background(), client, db, "stories", "", true, 1, false, false, nil, &events)
+	if res.Err == nil {
+		t.Fatalf("syncResource returned clean success for all-failed hydration; events: %s", events.String())
+	}
+	if !res.IntegrityFailure {
+		t.Fatalf("IntegrityFailure = false, want true")
+	}
+	got := events.String()
+	for _, want := range []string{`+"`"+`"reason":"all_items_failed_hydration"`+"`"+`, `+"`"+`"error":"stories consumed 2 item(s) but stored 0"`+"`"+`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("sync events missing %s:\n%s", want, got)
+		}
+	}
+}
+`), 0o644))
+
+	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "Test(HydrateScalarItems|SyncResource)", "-count=1")
+}
+
+func TestGeneratedSyncHydrationPathsStayResourceSpecific(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("specific-hydration")
+	apiSpec.Resources = map[string]spec.Resource{
+		"agents": {
+			Description: "Agents",
+			Endpoints: map[string]spec.Endpoint{
+				"get": {
+					Method:      "GET",
+					Path:        "/get-agent/{agent_id}",
+					Description: "Get agent",
+					Response:    spec.ResponseDef{Type: "object", Item: "Agent"},
+					IDField:     "agent_id",
+				},
+			},
+		},
+		"batch-tests": {
+			Description: "Batch tests",
+			Endpoints: map[string]spec.Endpoint{
+				"get": {
+					Method:      "GET",
+					Path:        "/get-batch-test/{test_case_batch_job_id}",
+					Description: "Get batch test",
+					Response:    spec.ResponseDef{Type: "object", Item: "BatchTest"},
+					IDField:     "test_case_batch_job_id",
+				},
+			},
+		},
+		"conversation-flow-components": {
+			Description: "Conversation flow components",
+			Endpoints: map[string]spec.Endpoint{
+				"get": {
+					Method:      "GET",
+					Path:        "/get-conversation-flow-component/{conversation_flow_component_id}",
+					Description: "Get conversation flow component",
+					Response:    spec.ResponseDef{Type: "object", Item: "ConversationFlowComponent"},
+					IDField:     "conversation_flow_component_id",
+				},
+			},
+		},
+		"list-batch-tests": {
+			Description: "Batch test IDs",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/list-batch-tests",
+					Description: "List batch test IDs",
+					Response:    spec.ResponseDef{Type: "array", Item: "string"},
+				},
+			},
+		},
+		"list-conversation-flow-components": {
+			Description: "Conversation flow component IDs",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/list-conversation-flow-components",
+					Description: "List conversation flow component IDs",
+					Response:    spec.ResponseDef{Type: "array", Item: "string"},
+				},
+			},
+		},
+		"list-export-requests": {
+			Description: "Export request IDs",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/list-export-requests",
+					Description: "List export request IDs",
+					Response:    spec.ResponseDef{Type: "array", Item: "string"},
+				},
+			},
+		},
+		"retell-llms": {
+			Description: "Retell LLMs",
+			Endpoints: map[string]spec.Endpoint{
+				"get": {
+					Method:      "GET",
+					Path:        "/get-retell-llm/{llm_id}",
+					Description: "Get Retell LLM",
+					Response:    spec.ResponseDef{Type: "object", Item: "RetellLLM"},
+					IDField:     "llm_id",
+				},
+				"list": {
+					Method:      "GET",
+					Path:        "/list-retell-llms",
+					Description: "List Retell LLM IDs",
+					Response:    spec.ResponseDef{Type: "array", Item: "string"},
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true}
+	require.NoError(t, gen.Generate())
+
+	syncSrc := readGeneratedFile(t, outputDir, "internal", "cli", "sync.go")
+	hydrationMap := generatedHydrationMapSection(syncSrc)
+	for _, want := range []string{
+		`"list-batch-tests":`,
+		`path: "/get-batch-test/{test_case_batch_job_id}", idParam: "test_case_batch_job_id"`,
+		`"list-conversation-flow-components":`,
+		`path: "/get-conversation-flow-component/{conversation_flow_component_id}", idParam: "conversation_flow_component_id"`,
+		`"retell-llms":`,
+		`path: "/get-retell-llm/{llm_id}", idParam: "llm_id"`,
+	} {
+		require.Contains(t, hydrationMap, want, hydrationMap)
+	}
+	require.NotContains(t, hydrationMap, `"list-export-requests": {path:`, hydrationMap)
+	require.NotContains(t, hydrationMap, `"list-batch-tests":                  {path: "/get-agent/{agent_id}"`)
+	require.NotContains(t, hydrationMap, `"list-conversation-flow-components": {path: "/get-agent/{agent_id}"`)
+	require.NotContains(t, hydrationMap, `"retell-llms":                       {path: "/get-agent/{agent_id}"`)
+}
+
+func generatedHydrationMapSection(syncSrc string) string {
+	start := strings.Index(syncSrc, "var itemHydrationPaths")
+	if start < 0 {
+		return syncSrc
+	}
+	end := strings.Index(syncSrc[start:], "func hydrateScalarItems")
+	if end < 0 {
+		return syncSrc[start:]
+	}
+	return syncSrc[start : start+end]
 }
 
 func TestGeneratedSearchExtractionHonorsResponsePaths(t *testing.T) {
@@ -304,7 +653,7 @@ func TestPromotedArrayResponseEmitsResults(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"geo", "geocode", "--json"})
+	root.SetArgs([]string{"geo", "--json"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("execute command: %v; stderr=%s", err, stderr.String())
 	}

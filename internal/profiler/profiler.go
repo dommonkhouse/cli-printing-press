@@ -1,17 +1,36 @@
 package profiler
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
+	"math"
 	"os"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/vision"
 )
+
+// Tests redirect diagnostics here instead of swapping process-wide stderr,
+// which races with other packages under `go test ./...`.
+var (
+	warnMu     sync.Mutex
+	warnWriter io.Writer = os.Stderr
+)
+
+func writeProfilerWarning(format string, args ...any) {
+	warnMu.Lock()
+	w := warnWriter
+	warnMu.Unlock()
+	fmt.Fprintf(w, format, args...)
+}
 
 type DomainArchetype string
 
@@ -24,6 +43,18 @@ const (
 	ArchetypeCRM               DomainArchetype = "crm"
 	ArchetypeDeveloperPlatform DomainArchetype = "developer-platform"
 	ArchetypeGeneric           DomainArchetype = "generic"
+)
+
+const (
+	ReconcileModeNone       = "none"
+	ReconcileModeFlat       = "flat"
+	ReconcileModeFlatGlobal = "flat_global"
+	ReconcileModePerParent  = "per_parent"
+)
+
+const (
+	generatorSyncPageSize           = 100
+	warningPaginationUndeterminable = "pagination_undeterminable"
 )
 
 type DomainSignals struct {
@@ -42,13 +73,15 @@ type DomainSignals struct {
 
 // PaginationProfile describes the detected pagination patterns across the API.
 type PaginationProfile struct {
-	CursorParam     string `json:"cursor_param"`      // most common cursor param name (after, cursor, page_token, offset)
-	CursorType      string `json:"cursor_type"`       // most common paginator class (cursor, page_token, offset, page, id_walk); drives runtime iteration strategy
-	PageSizeParam   string `json:"page_size_param"`   // most common page size param (limit, per_page, page_size, first)
-	SinceParam      string `json:"since_param"`       // temporal filter param (since, updated_after, modified_since)
-	DateRangeParam  string `json:"date_range_param"`  // date-range filter param (dates, date_range, dateRange)
-	ItemsKey        string `json:"items_key"`         // response array key (data, results, items, or "" for root array)
-	DefaultPageSize int    `json:"default_page_size"` // detected or default 100
+	CursorParam     string `json:"cursor_param"`         // most common cursor param name (after, cursor, page_token, offset)
+	CursorType      string `json:"cursor_type"`          // most common paginator class (cursor, page_token, offset, page, id_walk); drives runtime iteration strategy
+	PageSizeParam   string `json:"page_size_param"`      // most common page size param (limit, per_page, page_size, first)
+	SinceParam      string `json:"since_param"`          // temporal filter param (since, updated_after, modified_since)
+	SortParam       string `json:"sort_param,omitempty"` // sort parameter used to request ascending last-modified order
+	SortValue       string `json:"sort_value,omitempty"` // value that requests ascending last-modified order
+	DateRangeParam  string `json:"date_range_param"`     // date-range filter param (dates, date_range, dateRange)
+	ItemsKey        string `json:"items_key"`            // response array key (data, results, items, or "" for root array)
+	DefaultPageSize int    `json:"default_page_size"`    // detected or default 100
 }
 
 // SearchBodyField describes an additional body field needed for POST search endpoints.
@@ -73,6 +106,16 @@ func (f SyncBodyField) BodyWireName() string {
 		return f.WireName
 	}
 	return f.Name
+}
+
+// SyncQueryParamDefault pairs a spec-declared query-parameter default with the
+// wire key sync must send it under. Endpoint commands bind the same `default:`
+// to their cobra flag, so a printed CLI's list command puts it on the wire;
+// carrying the pair onto the sync path keeps both surfaces addressing the same
+// slice of the API instead of letting the server pick an implicit default.
+type SyncQueryParamDefault struct {
+	Name  string
+	Value string
 }
 
 // FieldSelector describes a query param that asks sparse-response APIs to
@@ -103,8 +146,12 @@ type SyncableResource struct {
 	Method string
 	Tier   string
 	// SkipDefaultSync keeps resources callable via --resources while excluding
-	// auth-flow endpoints from generated "sync all" defaults.
+	// them from generated "sync all" defaults (auth-flow, untyped IDs, and
+	// html/binary/text responses that cannot populate the JSON store).
 	SkipDefaultSync bool
+	// Heuristic default-sync exclusions still belong in the freshness map.
+	// Only a resource-level syncable false opts out of both sync and auto-refresh.
+	SkipAutoRefresh bool
 	// IDField is the resolved primary-key field name for items returned by the
 	// list endpoint, populated from the chosen endpoint's resolved value (in
 	// turn populated by the OpenAPI parser's `x-resource-id` extension or the
@@ -116,16 +163,13 @@ type SyncableResource struct {
 	// policy. Defaults to false.
 	Critical bool
 
-	// SinceParam is the actual query parameter name this resource's list
-	// endpoint declares for incremental temporal filtering (since,
-	// updated_after, modified_since, …). Empty when the endpoint declares
-	// no such parameter; the sync template skips temporal filtering for
-	// those resources and emits one resource_not_incremental warning per
-	// run when --since/incremental sync was requested.
+	// SinceParam is the query param sync advances. Empty when the endpoint
+	// has no usable incremental lower bound; the sync template then warns
+	// and paginates the whole collection.
 	SinceParam string
-	// SinceParamFormat mirrors the OpenAPI format hint for SinceParam. The
-	// sync template uses "date" to send YYYY-MM-DD values instead of RFC3339
-	// timestamps to date-only endpoints.
+	// SinceParamFormat is the wire shape for SinceParam: OpenAPI date or
+	// date-time when the schema says so, otherwise an operator prefix or a
+	// zone-named clock time taken from the description.
 	SinceParamFormat string
 
 	// SupportsPagination is true when the chosen list endpoint declares a
@@ -135,11 +179,27 @@ type SyncableResource struct {
 	SupportsPagination bool
 	// Pagination* fields preserve the chosen list endpoint's concrete paging
 	// contract so generated sync does not reuse a different resource's default.
-	PaginationCursorParam string
-	PaginationCursorType  string
-	PaginationLimitParam  string
-	PaginationPageSize    int
+	PaginationCursorParam    string
+	PaginationCursorType     string
+	PaginationNextCursorPath string
+	PaginationLimitParam     string
+	PaginationPageSize       int
+	// PaginationInitialCursor is the offset or page sent on request one when
+	// that parameter is required or declares a default. Empty for token
+	// cursors and for numeric params the API does not require.
+	PaginationInitialCursor string
+	// PaginationSort* describe an explicit ascending last-modified ordering
+	// that is safe to send alongside an incremental temporal filter.
+	PaginationSortParam string
+	PaginationSortValue string
+	// PaginationSortField is the temporal response field named by
+	// PaginationSortValue. It is the only field the generated sync may use for
+	// a capped watermark; another recognized timestamp is not an equivalent.
+	PaginationSortField string
 
+	// html, binary, and text cannot populate the JSON store, so they are
+	// excluded from default sync.
+	ResponseFormat string
 	// UsesHTMLResponse and HTMLExtract mirror the chosen list endpoint's
 	// response_format/html_extract contract so sync can normalize HTML into
 	// JSON before passing the body into the JSON page extractor.
@@ -150,6 +210,25 @@ type SyncableResource struct {
 	// this to send pagination and user-supplied params in the body for
 	// RPC-style list calls.
 	BodyFields []SyncBodyField
+
+	// QueryParamDefaults carries the list endpoint's spec-declared query-param
+	// defaults so sync seeds the same values the endpoint command's flags
+	// bind, with one exception: a status/state filter whose default is `open`
+	// is replaced by the spec's all-history enum value (`all`, else `any`)
+	// when one exists, or by Endpoint.SyncParams. Without that, a naive sync
+	// stores a default-filtered slice and reports success as if the resource
+	// were complete.
+	QueryParamDefaults []SyncQueryParamDefault
+
+	// Empty after defaults and --param overlays used to 400 and still report
+	// refreshed; generated sync and auto-refresh skip instead.
+	RequiredQueryParams []string
+
+	// HiddenHistoryDefaults names status/state=open filters that still reach
+	// the wire as `open` because the spec has no all-history enum value and
+	// no SyncParams overlay. Generated sync warns when such a resource stores
+	// 0 rows instead of treating the empty slice as the whole corpus.
+	HiddenHistoryDefaults []SyncQueryParamDefault
 
 	// IDWalkFilterParam names the array body field that accepts filter
 	// predicates for id-walk POST query pagination.
@@ -172,15 +251,26 @@ type SyncableResource struct {
 	// that carry it.
 	QueryEntity string
 
-	// ReconcileMode mirrors DependentResource.ReconcileMode for flat resources.
-	// Always "none" this round — forward-looking metadata reserved for a
-	// follow-up flat/tenant reconcile pass; no sync logic consumes it yet.
+	// ReconcileMode classifies how sync can prune this flat resource:
+	// "flat" (tenant-scoped partition), "flat_global" (whole table is the
+	// partition), or "none".
 	ReconcileMode string
 
 	// TenantScopeColumn is the resource's own tenant discriminator column
 	// (from x-pp-tenant-scope-column). Drives flat tenant reconcile and, for
 	// parent tables, tenant-scoped fan-out. Empty when unannotated.
 	TenantScopeColumn string
+
+	// HydratePath is set when this list endpoint returns scalar IDs that must
+	// be fetched through an item endpoint before store upsert.
+	HydratePath    string
+	HydrateIDParam string
+
+	// MembershipField is the boolean membership flag in this resource's own row
+	// payload (from x-pp-membership-field, e.g. "is_member"). For parent tables
+	// it drives membership-aware dependent fan-out (skip non-member parents).
+	// Empty when unannotated.
+	MembershipField string
 }
 
 // DependentResource describes a child resource that requires iterating a parent
@@ -188,11 +278,13 @@ type SyncableResource struct {
 type DependentResource struct {
 	Name           string // child resource name, e.g. "messages"
 	ParentResource string // parent resource name, e.g. "channels"
-	ParentIDParam  string // path param name, e.g. "channel_id"
+	ParentIDParam  string // path or query param name, e.g. "channel_id" or "roomId"
 	Path           string // full path template, e.g. "/channels/{channel_id}/messages"
 	Method         string
 	Tier           string
 	PathParams     []DependentPathParam
+	parentPath     string
+	parentPathLock bool
 
 	// IDField is the primary-key field name resolved from the spec
 	// (x-resource-id extension or the four-tier fallback chain). Empty when
@@ -219,11 +311,17 @@ type DependentResource struct {
 	// that do not declare page-size pagination.
 	SupportsPagination bool
 	// Pagination* mirrors SyncableResource for child sync paths.
-	PaginationCursorParam string
-	PaginationCursorType  string
-	PaginationLimitParam  string
-	PaginationPageSize    int
+	PaginationCursorParam    string
+	PaginationCursorType     string
+	PaginationNextCursorPath string
+	PaginationLimitParam     string
+	PaginationPageSize       int
+	// PaginationInitialCursor mirrors SyncableResource for child sync paths.
+	PaginationInitialCursor string
 
+	// ResponseFormat mirrors SyncableResource so dependent fan-out can skip
+	// html/binary/text children.
+	ResponseFormat string
 	// UsesHTMLResponse and HTMLExtract mirror SyncableResource for child sync
 	// paths.
 	UsesHTMLResponse bool
@@ -231,6 +329,16 @@ type DependentResource struct {
 
 	// BodyFields mirrors SyncableResource.BodyFields for child sync paths.
 	BodyFields []SyncBodyField
+
+	// QueryParamDefaults mirrors SyncableResource.QueryParamDefaults for child
+	// sync paths.
+	QueryParamDefaults []SyncQueryParamDefault
+
+	// Same skip-when-unfilled contract as the parent list.
+	RequiredQueryParams []string
+
+	// HiddenHistoryDefaults mirrors SyncableResource.HiddenHistoryDefaults.
+	HiddenHistoryDefaults []SyncQueryParamDefault
 
 	// IDWalkFilterParam mirrors SyncableResource.IDWalkFilterParam.
 	IDWalkFilterParam string
@@ -253,7 +361,7 @@ type DependentResource struct {
 
 	// Reconciliation metadata (deletion mark-and-sweep). See sync.go.tmpl.
 	ReconcileMode        string                // "per_parent" | "none"
-	ParentScopeColumn    string                // e.g. "projects_id" (= ParentResource + "_id")
+	ParentScopeColumn    string                // e.g. "projects_id" (= ParentFKColumnName(ParentResource))
 	GenericScopeJSONPath string                // e.g. "$.project" (json path to the parent UUID in the body)
 	CascadeJunctions     []CascadeJunctionSpec // filled by the novel-junction seam, not the profiler
 }
@@ -292,10 +400,11 @@ type APIProfile struct {
 	SearchableFields       map[string][]string
 
 	// SearchEndpointPath is the API path for live search (e.g., "/search", "/users/search").
-	// Empty if the API has no search endpoint.
+	// Empty when no search endpoint can be called without an unbound {param}
+	// or an invented query parameter.
 	SearchEndpointPath string
-	// SearchQueryParam is the query parameter name for the search endpoint (e.g., "q", "query").
-	// Defaults to "q" if a search endpoint exists but no recognized param is found.
+	// SearchQueryParam is the wire name of the search input (e.g., "q", "query", "filter[query]").
+	// Parameterless endpoints keep "q". Empty when SearchEndpointPath is empty.
 	SearchQueryParam string
 	// SearchEndpointMethod is the HTTP method for the search endpoint (GET or POST).
 	SearchEndpointMethod string
@@ -323,14 +432,15 @@ func Profile(s *spec.APISpec) *APIProfile {
 	syncable := make(map[string]syncableMeta) // resource name -> chosen list endpoint metadata
 	syncCandidates := make(map[string][]syncableCandidate)
 	pathDerivedIDFields := make(map[string]string)
-	addSyncCandidate := func(resourceName string, meta syncableMeta) {
+	addSyncCandidate := func(resourceName string, endpointName string, meta syncableMeta) {
 		for _, candidate := range syncCandidates[resourceName] {
 			if candidate.meta.Path == meta.Path {
 				return
 			}
 		}
 		syncCandidates[resourceName] = append(syncCandidates[resourceName], syncableCandidate{
-			meta: meta,
+			endpointName: endpointName,
+			meta:         meta,
 		})
 	}
 	// Keyed by "<parent>/<leaf>" so the same leaf under multiple parents
@@ -345,11 +455,14 @@ func Profile(s *spec.APISpec) *APIProfile {
 	var getEndpoints int
 	var listCapableEndpoints int
 	var hasSearchEndpoint bool
+	var genericSearchCandidate spec.Endpoint
+	var hasGenericSearchCandidate bool
 
 	cursorParams := make(map[string]int)
 	cursorTypes := make(map[string]int)
 	pageSizeParams := make(map[string]int)
 	sinceParams := make(map[string]int)
+	sortSpecs := make(map[string]int)
 	dateRangeParams := make(map[string]int)
 	responsePaths := make(map[string]int)
 
@@ -372,6 +485,20 @@ func Profile(s *spec.APISpec) *APIProfile {
 
 		for endpointName, endpoint := range r.Endpoints {
 			p.TotalEndpoints++
+			if id := spec.EffectiveIDField(r, endpoint); id != "" {
+				endpoint.IDField = id
+			}
+			if optIn, _ := spec.EffectiveSyncMembership(r, endpoint); optIn {
+				endpoint.Syncable = true
+			}
+			// The store schema is built from the original spec, not this
+			// profiled copy. Persist an inherited resource id so classification
+			// does not treat the resource as parameter-keyed.
+			if id := strings.TrimSpace(endpoint.IDField); id != "" && strings.TrimSpace(r.Endpoints[endpointName].IDField) == "" {
+				stored := r.Endpoints[endpointName]
+				stored.IDField = id
+				r.Endpoints[endpointName] = stored
+			}
 
 			method := strings.ToUpper(endpoint.Method)
 			switch method {
@@ -397,74 +524,12 @@ func Profile(s *spec.APISpec) *APIProfile {
 
 			if containsAny(endpointNameLower, []string{"search"}) || containsAny(pathLower, []string{"search"}) {
 				hasSearchEndpoint = true
-				// Prefer shorter/more general search paths (e.g., /search over /users/search)
-				if p.SearchEndpointPath == "" || len(endpoint.Path) < len(p.SearchEndpointPath) {
-					method := strings.ToUpper(endpoint.Method)
-					p.SearchEndpointPath = endpoint.Path
-					p.SearchEndpointMethod = method
-					p.SearchQueryParam = "q" // default
-					p.SearchBodyFields = nil
-
-					// Find the query parameter
-					searchParamNames := []string{"q", "query", "search", "keyword", "term", "querytext", "searchterm", "searchtext", "text"}
-					isSearchParam := func(name string) bool {
-						lower := strings.ToLower(name)
-						return slices.Contains(searchParamNames, lower)
-					}
-
-					for _, param := range endpoint.Params {
-						if isSearchParam(param.Name) {
-							p.SearchQueryParam = param.Name
-							break
-						}
-					}
-
-					// For POST endpoints, check body params for query param and
-					// capture additional required fields with their defaults
-					if method == "POST" {
-						for _, param := range endpoint.Body {
-							if isSearchParam(param.Name) {
-								p.SearchQueryParam = param.Name
-								continue
-							}
-							// Capture non-query body fields so the template can
-							// construct the full POST body at generation time
-							field := SearchBodyField{
-								Name:     param.Name,
-								Type:     param.Type,
-								Required: param.Required,
-							}
-							// Use spec default if available
-							if param.Default != nil {
-								field.Default = param.Default
-							} else if len(param.Enum) > 0 {
-								// For arrays with enum values, use all enum values as default
-								if param.Type == "array" {
-									field.Default = param.Enum
-								} else {
-									field.Default = param.Enum[0]
-								}
-							} else if param.Type == "array" && len(param.Fields) > 0 && len(param.Fields[0].Enum) > 0 {
-								// Array items have enum — use all enum values (e.g., search all entity types)
-								field.Default = param.Fields[0].Enum
-							} else {
-								// Synthesize reasonable defaults by type
-								switch param.Type {
-								case "integer", "number":
-									field.Default = 10
-								case "boolean":
-									field.Default = true
-								case "string":
-									field.Default = ""
-								case "object":
-									field.Default = map[string]any{}
-								case "array":
-									field.Default = []any{}
-								}
-							}
-							p.SearchBodyFields = append(p.SearchBodyFields, field)
-						}
-					}
+				// Prefer the shortest bindable path (/search over /users/search).
+				// Unbound {param} segments are not candidates: the generic command
+				// would send them literally, and that 404 does not fall back to FTS.
+				if genericSearchPathBindable(endpoint.Path, s) && (!hasGenericSearchCandidate || len(endpoint.Path) < len(genericSearchCandidate.Path)) {
+					genericSearchCandidate = endpoint
+					hasGenericSearchCandidate = true
 				}
 			}
 			if containsAny(pathLower, []string{"webhook", "event", "callback", "notification"}) {
@@ -474,7 +539,7 @@ func Profile(s *spec.APISpec) *APIProfile {
 				p.HasChronological = true
 			}
 
-			if isListEndpoint(endpointName, endpoint, s.Types) {
+			if isListEndpoint(endpointName, endpoint, s.Types) || hasScalarIDHydrationTarget(s, resourceName, endpoint, s.Types) {
 				listCapableEndpoints++
 				listResources[resourceName] = struct{}{}
 
@@ -490,12 +555,36 @@ func Profile(s *spec.APISpec) *APIProfile {
 				pathCallable := !strings.Contains(endpoint.Path, "{") || resolvable || endpoint.Syncable
 				requiredScope := hasRequiredScopeParams(endpoint)
 				standaloneList := pathCallable && (!requiredScope || endpoint.Syncable)
+				queryKeyParams := requiredQueryParentKeyCandidates(endpoint)
+				queryDependentCandidate := len(queryKeyParams) == 1 && !endpoint.Syncable && (!strings.Contains(endpoint.Path, "{") || resolvable) && !hasUnsatisfiedDependentScopeParams(endpoint, queryKeyParams[0])
+				// A search index still counts as list-capable above so
+				// volume and search signals stay, but it is not a bulk
+				// collection the store can walk.
+				skipLiveSearch := liveSearchIndexExcludedFromSync(endpoint)
 				addStandaloneCandidate := func() {
+					if skipLiveSearch {
+						return
+					}
 					meta := metaFromEndpoint(s, resourceName, r, endpoint, s.Types, resourceNameIndex)
 					if requiredScope && !endpoint.Syncable {
 						meta.SkipDefaultSync = true
 					}
-					addSyncCandidate(resourceName, meta)
+					addSyncCandidate(resourceName, endpointName, meta)
+				}
+				trackParameterized := func(queryKeys []string) {
+					if skipLiveSearch {
+						return
+					}
+					key := strings.ToUpper(endpoint.Method) + " " + endpoint.Path
+					if _, ok := parameterized[key]; ok {
+						return
+					}
+					parameterized[key] = parameterizedEntry{
+						name:           name,
+						parentName:     parentName,
+						meta:           metaFromEndpoint(s, resourceName, r, endpoint, s.Types, resourceNameIndex),
+						queryKeyParams: queryKeys,
+					}
 				}
 
 				if endpoint.Pagination != nil {
@@ -506,7 +595,7 @@ func Profile(s *spec.APISpec) *APIProfile {
 					// entity type that should sync independently. Example:
 					// GET /v1/api/networkentity?entityType=collection|workspace|api|flow
 					// → sync resources: collection, workspace, api, flow
-					if enumParam := findEntityTypeEnum(endpoint); standaloneList && enumParam != nil && len(enumParam.Enum) >= 2 {
+					if enumParam := findEntityTypeEnum(endpoint); standaloneList && enumParam != nil && len(enumParam.Enum) >= 2 && !skipLiveSearch {
 						addStandaloneCandidate()
 						for _, val := range enumParam.Enum {
 							expandedName := strings.ToLower(val)
@@ -525,25 +614,25 @@ func Profile(s *spec.APISpec) *APIProfile {
 						// annotations on a child path-item flow into the override
 						// and critical-resource maps. Store raw names so
 						// detectDependentResources can snake-case downstream.
-						key := strings.ToUpper(endpoint.Method) + " " + endpoint.Path
-						if _, ok := parameterized[key]; !ok {
-							parameterized[key] = parameterizedEntry{
-								name:       name,
-								parentName: parentName,
-								meta:       metaFromEndpoint(s, resourceName, r, endpoint, s.Types, resourceNameIndex),
-							}
-						}
+						trackParameterized(nil)
+					} else if queryDependentCandidate {
+						// Child collection keyed by a required query param
+						// (GET /files?organization_id=) — same parent-child
+						// inference as a path {placeholder}.
+						trackParameterized(queryKeyParams)
 					} else if standaloneList {
 						addStandaloneCandidate()
 					} else if pathCallable && requiredScope {
 						addStandaloneCandidate()
 					}
+				} else if queryDependentCandidate {
+					trackParameterized(queryKeyParams)
 				} else if standaloneList {
 					addStandaloneCandidate()
 				} else if pathCallable && requiredScope {
 					addStandaloneCandidate()
 				}
-			} else if method == "GET" && (!strings.Contains(endpoint.Path, "{") || pathParamsAllTemplateVars(endpoint.Path, s) || endpoint.Syncable) && looksLikeCollectionEndpoint(endpointNameLower) && (endpoint.Syncable || !isActionGetEndpoint(endpoint.Path)) && !isSamplerEndpoint(endpoint) && !isScalarItemArray(endpoint.Response) {
+			} else if method == "GET" && (!strings.Contains(endpoint.Path, "{") || pathParamsAllTemplateVars(endpoint.Path, s) || endpoint.Syncable) && looksLikeCollectionEndpoint(endpointNameLower) && (endpoint.Syncable || !isActionGetEndpoint(endpoint.Path)) && !isSamplerEndpoint(endpoint) && !isScalarItemArray(endpoint.Response) && !liveSearchIndexExcludedFromSync(endpoint) {
 				// Catch-all for simple GET collection endpoints that isListEndpoint
 				// didn't recognise (e.g., response is an untyped object with no
 				// wrapper field defined in the spec's types map).
@@ -556,15 +645,18 @@ func Profile(s *spec.APISpec) *APIProfile {
 				if hasRequiredScopeParams(endpoint) && !endpoint.Syncable {
 					meta.SkipDefaultSync = true
 				}
-				addSyncCandidate(resourceName, meta)
+				addSyncCandidate(resourceName, endpointName, meta)
 			}
 
 			if endpoint.Pagination != nil {
 				if isRuntimePagination(endpoint.Pagination) && endpoint.Pagination.CursorParam != "" {
 					cursorParams[endpoint.Pagination.CursorParam]++
 				}
-				if isRuntimePagination(endpoint.Pagination) && endpoint.Pagination.Type != "" {
-					cursorTypes[endpoint.Pagination.Type]++
+				if isRuntimePagination(endpoint.Pagination) {
+					_, cursorType, _, _ := syncPaginationDefaultsFromEndpoint(endpoint)
+					if cursorType != "" {
+						cursorTypes[cursorType]++
+					}
 				}
 				if isRuntimePagination(endpoint.Pagination) && endpoint.Pagination.LimitParam != "" {
 					pageSizeParams[endpoint.Pagination.LimitParam]++
@@ -573,15 +665,16 @@ func Profile(s *spec.APISpec) *APIProfile {
 				// Fallback for specs that expose pagination via plain params
 				// instead of a structured pagination: block.
 				for _, param := range endpoint.Params {
-					if param.PathParam || param.Positional {
+					if !isSyncQueryParam(param) {
 						continue
 					}
-					lower := strings.ToLower(param.Name)
-					if cursorParamCandidates[lower] {
-						cursorParams[param.Name]++
+					nameKey := paginationParamKey(param.Name)
+					wireKey := paginationParamKey(param.WireName())
+					if (cursorParamCandidates[nameKey] || cursorParamCandidates[wireKey]) && !param.HasDateFormat() {
+						cursorParams[param.WireName()]++
 					}
-					if pageSizeParamCandidates[lower] {
-						pageSizeParams[param.Name]++
+					if isSyncPageSizeParam(param) {
+						pageSizeParams[param.WireName()]++
 					}
 				}
 			}
@@ -590,6 +683,9 @@ func Profile(s *spec.APISpec) *APIProfile {
 			}
 			if sinceParam, _ := detectEndpointSinceParamAndFormat(endpoint, s.Types); sinceParam != "" {
 				sinceParams[sinceParam]++
+			}
+			if sortParam, sortValue := detectEndpointSyncSort(endpoint); sortParam != "" && sortValue != "" {
+				sortSpecs[sortParam+"\x00"+sortValue]++
 			}
 			for _, param := range endpoint.Params {
 				name := strings.ToLower(param.Name)
@@ -641,6 +737,16 @@ func Profile(s *spec.APISpec) *APIProfile {
 	for name, resource := range s.Resources {
 		walk(name, resource, "", "")
 	}
+	if hasGenericSearchCandidate {
+		// Do not retarget a longer endpoint when the shortest bindable path
+		// has no recognized search parameter, and do not invent "q" for it.
+		if param, fields, ok := resolveGenericSearchQuery(genericSearchCandidate); ok {
+			p.SearchEndpointPath = genericSearchCandidate.Path
+			p.SearchEndpointMethod = strings.ToUpper(genericSearchCandidate.Method)
+			p.SearchQueryParam = param
+			p.SearchBodyFields = fields
+		}
+	}
 	applySyncCandidates(syncable, syncCandidates)
 	applyPathDerivedIDFields(syncable, pathDerivedIDFields, s.Types)
 	applyPathDerivedIDFieldsToParameterized(parameterized, pathDerivedIDFields, s.Types)
@@ -663,30 +769,27 @@ func Profile(s *spec.APISpec) *APIProfile {
 
 	p.DependentSyncResources = detectDependentResources(parameterized, syncable, shardedSubResources)
 	p.DependentSyncResources = applySpecWalkers(s, p.DependentSyncResources, syncable, s.Types, resourceNameIndex)
+	// Unresolved collections are syncable names too. Reserving them first
+	// forces a colliding dependent onto a suffix instead of aborting later.
 	addUnresolvedPathTemplateCollections(syncable, parameterized, p.DependentSyncResources)
+	uniquifyDependentResourceNames(p.DependentSyncResources, syncable)
+	sortDependentResources(p.DependentSyncResources, nil)
+	// Two placeholders that resolve to the same parent field would send that
+	// value twice. Drop those children; explicit walkers stay.
+	p.DependentSyncResources = dropUnbindableMultiPlaceholderDependents(s, p.DependentSyncResources)
 	p.SyncableResources = sortedSyncableResources(syncable)
-	// Flat tenant-scoped reconcile: a flat resource is reconcilable only when it
-	// is tenant-discriminated (its rows carry a tenant column) AND has a stable
-	// PK AND will not mis-route items through a discriminator dispatcher. All
-	// other flat resources stay "none". flat_global is intentionally unreachable.
-	for i := range p.SyncableResources {
-		sr := &p.SyncableResources[i]
-		if sr.TenantScopeColumn != "" && sr.IDField != "" && sr.Discriminator.Field == "" {
-			sr.ReconcileMode = "flat"
-		} else {
-			sr.ReconcileMode = "none"
-		}
-	}
+	warnUndeterminablePagination(p.SyncableResources, p.DependentSyncResources)
+	classifyFlatReconcileModes(p.SyncableResources, specHasTenantScopeColumn(s))
 	// Populate reconcile metadata for each dependent resource.
 	// per_parent is safe only for a single-path-param dependent with a PK.
 	for i := range p.DependentSyncResources {
 		dep := &p.DependentSyncResources[i]
 		if len(dep.PathParams) == 1 && dep.IDField != "" {
-			dep.ReconcileMode = "per_parent"
-			dep.ParentScopeColumn = dep.ParentResource + "_id"
-			dep.GenericScopeJSONPath = "$." + singularParentField(dep.ParentResource)
+			dep.ReconcileMode = ReconcileModePerParent
+			dep.ParentScopeColumn = ParentFKColumnName(dep.ParentResource)
+			dep.GenericScopeJSONPath = genericScopeJSONPath(s, *dep)
 		} else {
-			dep.ReconcileMode = "none"
+			dep.ReconcileMode = ReconcileModeNone
 		}
 	}
 	for resource, fields := range searchable {
@@ -695,17 +798,66 @@ func Profile(s *spec.APISpec) *APIProfile {
 
 	p.Domain = detectDomainSignals(s)
 
+	sortParam, sortValue := mostCommonSort(sortSpecs)
 	p.Pagination = PaginationProfile{
 		CursorParam:     mostCommon(cursorParams, "after"),
 		CursorType:      mostCommon(cursorTypes, ""),
 		PageSizeParam:   mostCommon(pageSizeParams, "limit"),
 		SinceParam:      mostCommon(sinceParams, ""),
+		SortParam:       sortParam,
+		SortValue:       sortValue,
 		DateRangeParam:  mostCommon(dateRangeParams, ""),
 		ItemsKey:        mostCommon(responsePaths, ""),
-		DefaultPageSize: 100,
+		DefaultPageSize: generatorSyncPageSize,
 	}
 
 	return p
+}
+
+func flatResourceReconcilable(sr SyncableResource) bool {
+	return sr.IDField != "" && sr.Discriminator.Field == ""
+}
+
+func specHasTenantScopeColumn(s *spec.APISpec) bool {
+	if s == nil {
+		return false
+	}
+	return resourceTreeHasTenantScopeColumn(s.Resources)
+}
+
+func resourceTreeHasTenantScopeColumn(resources map[string]spec.Resource) bool {
+	for _, resource := range resources {
+		for _, endpoint := range resource.Endpoints {
+			if endpoint.TenantScopeColumn != "" {
+				return true
+			}
+		}
+		if resourceTreeHasTenantScopeColumn(resource.SubResources) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyFlatReconcileModes assigns ReconcileMode for each flat resource.
+// Tenant-discriminated resources with a stable PK and no discriminator are
+// "flat". flat_global (whole table is the partition) is emitted only when
+// the print has zero TenantScopeColumn annotations anywhere — a mixed print
+// that carries any tenant column (flat or parameterized/dependent) keeps
+// unscoped siblings at "none", even if no tenant-scoped flat resource
+// itself qualifies as reconcilable. Everything else stays "none".
+func classifyFlatReconcileModes(resources []SyncableResource, hasTenantScope bool) {
+	for i := range resources {
+		sr := &resources[i]
+		switch {
+		case sr.TenantScopeColumn != "" && flatResourceReconcilable(*sr):
+			sr.ReconcileMode = ReconcileModeFlat
+		case !hasTenantScope && flatResourceReconcilable(*sr):
+			sr.ReconcileMode = ReconcileModeFlatGlobal
+		default:
+			sr.ReconcileMode = ReconcileModeNone
+		}
+	}
 }
 
 func (p *APIProfile) ToVisionaryPlan(apiName string) *vision.VisionaryPlan {
@@ -838,6 +990,44 @@ func (p *APIProfile) TenantScopedParents() []TenantScopedParent {
 	return out
 }
 
+// MembershipScopedParent names a parent table and its boolean membership field.
+type MembershipScopedParent struct {
+	Parent string
+	Field  string
+}
+
+// MembershipScopedParents lists dependent-parent tables that declare a
+// membership field (x-pp-membership-field), for the generated
+// membershipScopedParents map. Only parents that actually have dependents are
+// included. Sorted by parent for deterministic output.
+func (p *APIProfile) MembershipScopedParents() []MembershipScopedParent {
+	seen := map[string]string{}
+	for _, sr := range p.SyncableResources {
+		if sr.MembershipField == "" {
+			continue
+		}
+		for _, dep := range p.DependentSyncResources {
+			if dep.ParentResource == sr.Name {
+				seen[sr.Name] = sr.MembershipField
+			}
+		}
+	}
+	out := make([]MembershipScopedParent, 0, len(seen))
+	for parent, field := range seen {
+		out = append(out, MembershipScopedParent{Parent: parent, Field: field})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Parent < out[j].Parent })
+	return out
+}
+
+// ParentFKColumnName is the typed child-table FK column for a parent
+// resource. The schema builder, dependent sync, and the store write-through
+// backfill all key on it, so a hyphenated parent ("agent-runners") must map to
+// the same "agent_runners_id" column everywhere.
+func ParentFKColumnName(parentResource string) string {
+	return strings.ReplaceAll(parentResource, "-", "_") + "_id"
+}
+
 // ChildScopeSource maps a typed child scope column to the body field it is
 // derived from (the singular parent reference). Drives deriveScopeColumns.
 type ChildScopeSource struct {
@@ -853,7 +1043,7 @@ func (p *APIProfile) ChildScopeColumnSources() []ChildScopeSource {
 	for _, dep := range p.DependentSyncResources {
 		col := dep.ParentScopeColumn
 		if col == "" {
-			col = dep.ParentResource + "_id"
+			col = ParentFKColumnName(dep.ParentResource)
 		}
 		src := singularParentField(dep.ParentResource)
 		if src == "" {
@@ -968,14 +1158,43 @@ func dataFit(v bool) int {
 var (
 	pageSizeParamCandidates = map[string]bool{
 		"limit": true, "per_page": true, "page_size": true, "pagesize": true,
-		"perpage": true, "first": true, "count": true, "max_results": true,
-		"maxrecords": true, "max_records": true, "page[size]": true,
+		"perpage": true, "first": true, "count": true, "take": true, "max_results": true,
+		"maxrecords": true, "max_records": true, "page[size]": true, "top": true,
 	}
 	cursorParamCandidates = map[string]bool{
-		"after": true, "cursor": true, "page_token": true, "offset": true, "skip": true,
+		"after": true, "cursor": true, "page_token": true, "page_key": true, "offset": true, "skip": true,
 		"page": true, "before": true, "starting_after": true, "page[cursor]": true,
 	}
 )
+
+// paginationParamKey compares flag names and OData wire names ($top) against
+// the same candidate set.
+func paginationParamKey(name string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "$")
+}
+
+func countTypeIsPageSize(typ string) bool {
+	typ = strings.TrimSpace(typ)
+	if typ == "" || strings.EqualFold(typ, "long") {
+		return true
+	}
+	return isNumericParamType(typ)
+}
+
+// isSyncPageSizeParam reports whether param is a page-size query. OData
+// $count is a boolean include-count switch, not a page length; an integer
+// count still is.
+func isSyncPageSizeParam(param spec.Param) bool {
+	nameKey := paginationParamKey(param.Name)
+	wireKey := paginationParamKey(param.WireName())
+	if !pageSizeParamCandidates[nameKey] && !pageSizeParamCandidates[wireKey] {
+		return false
+	}
+	if nameKey == "count" || wireKey == "count" {
+		return countTypeIsPageSize(param.Type)
+	}
+	return true
+}
 
 // pathTemplatePlaceholderRE matches {placeholder} tokens in a path. Identifier
 // shape mirrors templateVarPattern in the emitted url.go.tmpl so client-side
@@ -1018,6 +1237,14 @@ func hasRequiredDependentScopeParams(endpoint spec.Endpoint) bool {
 }
 
 func hasRequiredScopeParamsForSync(endpoint spec.Endpoint, allowEnumExpansion bool) bool {
+	return hasRequiredScopeParamsForSyncExcluding(endpoint, allowEnumExpansion, "")
+}
+
+func hasUnsatisfiedDependentScopeParams(endpoint spec.Endpoint, satisfiedParam string) bool {
+	return hasRequiredScopeParamsForSyncExcluding(endpoint, false, satisfiedParam)
+}
+
+func hasRequiredScopeParamsForSyncExcluding(endpoint spec.Endpoint, allowEnumExpansion bool, satisfiedParam string) bool {
 	temporalOrFormatParams := map[string]bool{
 		"since": true, "updated_after": true, "modified_since": true, "since_id": true,
 		"from": true, "to": true, "start_date": true, "end_date": true,
@@ -1026,24 +1253,74 @@ func hasRequiredScopeParamsForSync(endpoint spec.Endpoint, allowEnumExpansion bo
 		"key": true, "format": true,
 	}
 	for _, param := range endpoint.Params {
+		// Headers are transport inputs, not caller-supplied resource scope.
+		// They were historically absent from parsed endpoint params; preserve
+		// that sync classification now that OpenAPI header params are retained.
+		if loc := strings.TrimSpace(param.In); loc != "" && !strings.EqualFold(loc, "query") {
+			continue
+		}
+		if satisfiedParam != "" && strings.EqualFold(param.Name, satisfiedParam) {
+			continue
+		}
 		if param.Required && !param.Positional && !param.PathParam {
 			if param.GlobalScope && strings.EqualFold(param.Type, "string") {
 				continue
 			}
-			lower := strings.ToLower(param.Name)
-			if pageSizeParamCandidates[lower] || cursorParamCandidates[lower] || temporalOrFormatParams[lower] {
+			nameKey := paginationParamKey(param.Name)
+			wireKey := paginationParamKey(param.WireName())
+			if isSyncPageSizeParam(param) || cursorParamCandidates[nameKey] || cursorParamCandidates[wireKey] || temporalOrFormatParams[nameKey] {
 				continue
 			}
-			// Enum params with 2+ values are handled by enum expansion, not scope
-			// for flat resources. Dependent sync has no per-parent enum expansion
-			// path, so required enum filters are still unsatisfied there.
-			if allowEnumExpansion && len(param.Enum) >= 2 {
-				continue
+			// Only the entity-type enum findEntityTypeEnum would expand is
+			// satisfied by fan-out. Other required enums stay unscoped so
+			// default sync does not 400.
+			if allowEnumExpansion {
+				if enumParam := findEntityTypeEnum(endpoint); enumParam != nil && strings.EqualFold(param.Name, enumParam.Name) {
+					continue
+				}
 			}
 			return true
 		}
 	}
 	return false
+}
+
+func requiredQueryParentKeyCandidates(endpoint spec.Endpoint) []string {
+	var out []string
+	for _, param := range endpoint.Params {
+		if loc := strings.TrimSpace(param.In); loc != "" && !strings.EqualFold(loc, "query") {
+			continue
+		}
+		if !param.Required || param.Positional || param.PathParam || param.GlobalScope {
+			continue
+		}
+		nameKey := paginationParamKey(param.Name)
+		wireKey := paginationParamKey(param.WireName())
+		if isSyncPageSizeParam(param) || cursorParamCandidates[nameKey] || cursorParamCandidates[wireKey] {
+			continue
+		}
+		if !looksLikeParentKeyParam(param.Name) {
+			continue
+		}
+		out = append(out, param.Name)
+	}
+	return out
+}
+
+func looksLikeParentKeyParam(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if strings.HasSuffix(name, "_id") || strings.HasSuffix(name, "Id") || strings.HasSuffix(name, "ID") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "tenant", "workspace", "organization", "organisation", "org", "account", "region":
+		return true
+	default:
+		return false
+	}
 }
 
 // samplerPathSegments mark endpoints that return a non-deterministic sample
@@ -1116,6 +1393,27 @@ func isActionGetEndpoint(path string) bool {
 	}
 	last := actionSegmentBase(segments[len(segments)-1])
 	return nonListActionSegments[last]
+}
+
+// An unscoped search index has no corpus boundary, and a required param
+// on that index is a lookup key rather than a parent scope. /query stays
+// because it is the shared SQL collection read. POST searches stay.
+// syncable: true is the opt-in. Matching is a whole segment, so
+// findByStatus is not find.
+func liveSearchIndexExcludedFromSync(endpoint spec.Endpoint) bool {
+	if endpoint.Syncable {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(endpoint.Method), "GET") {
+		return false
+	}
+	for _, segment := range staticPathSegments(endpoint.Path) {
+		switch actionSegmentBase(segment) {
+		case "search", "find", "lookup":
+			return true
+		}
+	}
+	return false
 }
 
 func trimVersionPathSegments(segments []string) []string {
@@ -1310,13 +1608,13 @@ func findEntityTypeEnum(endpoint spec.Endpoint) *spec.Param {
 // the catch-all syncable-resource heuristic so that singleton getters like
 // "get" or "show" are excluded.
 func looksLikeCollectionEndpoint(nameLower string) bool {
-	return containsAny(nameLower, collectionEndpointTerms)
+	return nameHasAnyToken(nameLower, collectionEndpointTerms)
 }
 
 var collectionEndpointTerms = []string{"list", "all", "index", "search", "query", "browse", "find"}
 
 func looksLikeBasicGetListEndpoint(nameLower string) bool {
-	return containsAny(nameLower, basicGetListEndpointTerms)
+	return nameHasAnyToken(nameLower, basicGetListEndpointTerms)
 }
 
 var basicGetListEndpointTerms = []string{"list", "all"}
@@ -1487,6 +1785,93 @@ func containsAny(s string, needles []string) bool {
 	return false
 }
 
+func nameHasAnyToken(name string, needles []string) bool {
+	tokens := collectionNameTokens(name)
+	for _, needle := range needles {
+		needle = normalizeName(needle)
+		for _, token := range tokens {
+			if token == needle || strings.HasPrefix(token, needle) || hasListVerbSuffix(token, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasListVerbSuffix(token string, needle string) bool {
+	if !strings.HasSuffix(token, needle) || len(token) == len(needle) {
+		return false
+	}
+	prefix := strings.TrimSuffix(token, needle)
+	switch prefix {
+	case "get", "fetch", "find", "list", "search", "query", "browse":
+		return true
+	default:
+		return false
+	}
+}
+
+func collectionNameTokens(name string) []string {
+	var tokens []string
+	seen := map[string]bool{}
+	add := func(token string) {
+		token = normalizeName(token)
+		if token == "" || seen[token] {
+			return
+		}
+		seen[token] = true
+		tokens = append(tokens, token)
+	}
+	for _, part := range splitNameParts(name) {
+		add(part)
+		for _, token := range splitCamelNamePart(part) {
+			add(token)
+		}
+	}
+	return tokens
+}
+
+func splitNameParts(name string) []string {
+	return strings.FieldsFunc(name, func(r rune) bool {
+		return r == '-' || r == '_' || r == ' ' || r == '/' || r == '.'
+	})
+}
+
+func splitCamelNamePart(part string) []string {
+	if part == "" {
+		return nil
+	}
+	var tokens []string
+	start := 0
+	runes := []rune(part)
+	for i := 1; i < len(runes); i++ {
+		prev := runes[i-1]
+		cur := runes[i]
+		var next rune
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		if isNameUpper(cur) && (isNameLower(prev) || isNameDigit(prev) || (isNameUpper(prev) && next != 0 && isNameLower(next))) {
+			tokens = append(tokens, string(runes[start:i]))
+			start = i
+		}
+	}
+	tokens = append(tokens, string(runes[start:]))
+	return tokens
+}
+
+func isNameUpper(r rune) bool {
+	return r >= 'A' && r <= 'Z'
+}
+
+func isNameLower(r rune) bool {
+	return r >= 'a' && r <= 'z'
+}
+
+func isNameDigit(r rune) bool {
+	return r >= '0' && r <= '9'
+}
+
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -1538,6 +1923,94 @@ func detectDependentResources(parameterized map[string]parameterizedEntry, synca
 	return deps
 }
 
+func uniquifyDependentResourceNames(deps []DependentResource, syncable map[string]syncableMeta) {
+	originalNames := make([]string, len(deps))
+	counts := make(map[string]int, len(deps))
+	for i, dep := range deps {
+		originalNames[i] = dep.Name
+		counts[dep.Name]++
+	}
+
+	used := make(map[string]bool, len(syncable)+len(deps))
+	for name := range syncable {
+		used[name] = true
+	}
+	// flatSyncResources drops flat entries whose names match a dependent, so a
+	// singleton that reuses a top-level name has to be renamed like a duplicate.
+	for name, count := range counts {
+		if _, collides := syncable[name]; count == 1 && !collides {
+			used[name] = true
+		}
+	}
+
+	for _, name := range sortedKeys(counts) {
+		_, collides := syncable[name]
+		if counts[name] < 2 && !collides {
+			continue
+		}
+		indices := make([]int, 0, counts[name])
+		for i := range deps {
+			if deps[i].Name == name {
+				indices = append(indices, i)
+			}
+		}
+		sort.Slice(indices, func(i, j int) bool {
+			left, right := deps[indices[i]], deps[indices[j]]
+			if left.Path != right.Path {
+				return left.Path < right.Path
+			}
+			return left.Method < right.Method
+		})
+
+		for _, index := range indices {
+			candidate := dependentPathResourceName(deps[index])
+			if candidate == "" {
+				candidate = name
+			}
+			if used[candidate] {
+				base := candidate
+				if method := strings.ToLower(strings.TrimSpace(deps[index].Method)); method != "" {
+					candidate = base + "_" + spec.ToSnakeCase(method)
+				}
+				for suffix := 2; used[candidate]; suffix++ {
+					candidate = fmt.Sprintf("%s_%d", base, suffix)
+				}
+			}
+			deps[index].Name = candidate
+			used[candidate] = true
+		}
+	}
+	updateDependentParentNames(deps, originalNames)
+}
+
+func updateDependentParentNames(deps []DependentResource, originalNames []string) {
+	for i := range deps {
+		if deps[i].parentPathLock || deps[i].parentPath == "" {
+			continue
+		}
+		for j := range deps {
+			if originalNames[j] != deps[i].ParentResource || deps[j].Path != deps[i].parentPath {
+				continue
+			}
+			deps[i].ParentResource = deps[j].Name
+			break
+		}
+	}
+}
+
+func dependentPathResourceName(dep DependentResource) string {
+	segments := staticPathSegments(dep.Path)
+	if len(segments) == 0 {
+		return ""
+	}
+	return spec.ToSnakeCase(strings.Join(segments, "_"))
+}
+
+func metaSkipDependentSyncFanout(meta syncableMeta) bool {
+	format := strings.ToLower(strings.TrimSpace(meta.ResponseFormat))
+	return format == spec.ResponseFormatBinary || format == spec.ResponseFormatText
+}
+
 func addUnresolvedPathTemplateCollections(syncable map[string]syncableMeta, parameterized map[string]parameterizedEntry, deps []DependentResource) {
 	dependentPaths := make(map[string]struct{}, len(deps))
 	for _, dep := range deps {
@@ -1548,7 +2021,7 @@ func addUnresolvedPathTemplateCollections(syncable map[string]syncableMeta, para
 		if _, ok := dependentPaths[entry.meta.Path]; ok {
 			continue
 		}
-		if !isPathTemplateCollection(entry.meta.Path) {
+		if !isPathTemplateCollection(entry.meta.Path) && len(entry.queryKeyParams) == 0 {
 			continue
 		}
 		meta := entry.meta
@@ -1594,6 +2067,9 @@ func sortDependentResources(deps []DependentResource, knownDepths map[string]int
 }
 
 func dependentResourceFromEntry(entry parameterizedEntry, knownParents map[string]bool, syncable map[string]syncableMeta, shardedSubResources spec.SubResourceShards) (DependentResource, bool) {
+	if metaSkipDependentSyncFanout(entry.meta) {
+		return DependentResource{}, false
+	}
 	ctx, ok := dependentPathContext(entry, knownParents, shardedSubResources)
 	if !ok {
 		return DependentResource{}, false
@@ -1601,30 +2077,37 @@ func dependentResourceFromEntry(entry parameterizedEntry, knownParents map[strin
 	keyField := parentIDFieldForDependent(ctx.parentResource, syncable)
 
 	return DependentResource{
-		Name:                  ctx.name,
-		ParentResource:        ctx.parentResource,
-		ParentIDParam:         dependentParentIDParam(entry.meta.Path, ctx.parentPathSegment, ctx.firstParam),
-		Path:                  entry.meta.Path,
-		Method:                entry.meta.Method,
-		Tier:                  entry.meta.Tier,
-		PathParams:            dependentPathParams(entry.meta.Path, ctx.parentPathSegment, ctx.firstParam, keyField),
-		IDField:               entry.meta.IDField,
-		Critical:              entry.meta.Critical,
-		SinceParam:            entry.meta.SinceParam,
-		SinceParamFormat:      entry.meta.SinceParamFormat,
-		SupportsPagination:    entry.meta.SupportsPagination,
-		PaginationCursorParam: entry.meta.PaginationCursorParam,
-		PaginationCursorType:  entry.meta.PaginationCursorType,
-		PaginationLimitParam:  entry.meta.PaginationLimitParam,
-		PaginationPageSize:    entry.meta.PaginationPageSize,
-		UsesHTMLResponse:      entry.meta.UsesHTMLResponse,
-		HTMLExtract:           entry.meta.HTMLExtract,
-		BodyFields:            entry.meta.BodyFields,
-		IDWalkFilterParam:     entry.meta.IDWalkFilterParam,
-		IDWalkLimitParam:      entry.meta.IDWalkLimitParam,
-		IDWalkPageSize:        entry.meta.IDWalkPageSize,
-		FieldSelector:         entry.meta.FieldSelector,
-		Discriminator:         entry.meta.Discriminator,
+		Name:                     ctx.name,
+		ParentResource:           ctx.parentResource,
+		ParentIDParam:            dependentParentIDParam(entry.meta.Path, ctx.parentPathSegment, ctx.firstParam),
+		Path:                     entry.meta.Path,
+		Method:                   entry.meta.Method,
+		Tier:                     entry.meta.Tier,
+		PathParams:               dependentPathParams(entry.meta.Path, ctx.parentPathSegment, ctx.firstParam, keyField),
+		parentPath:               dependentParentPath(entry.meta.Path, ctx.parentPathSegment),
+		IDField:                  entry.meta.IDField,
+		Critical:                 entry.meta.Critical,
+		SinceParam:               entry.meta.SinceParam,
+		SinceParamFormat:         entry.meta.SinceParamFormat,
+		SupportsPagination:       entry.meta.SupportsPagination,
+		PaginationCursorParam:    entry.meta.PaginationCursorParam,
+		PaginationCursorType:     entry.meta.PaginationCursorType,
+		PaginationNextCursorPath: entry.meta.PaginationNextCursorPath,
+		PaginationLimitParam:     entry.meta.PaginationLimitParam,
+		PaginationPageSize:       entry.meta.PaginationPageSize,
+		PaginationInitialCursor:  entry.meta.PaginationInitialCursor,
+		ResponseFormat:           entry.meta.ResponseFormat,
+		UsesHTMLResponse:         entry.meta.UsesHTMLResponse,
+		HTMLExtract:              entry.meta.HTMLExtract,
+		BodyFields:               entry.meta.BodyFields,
+		QueryParamDefaults:       entry.meta.QueryParamDefaults,
+		RequiredQueryParams:      dropPathSatisfiedRequiredParams(entry.meta.Path, entry.meta.RequiredQueryParams),
+		HiddenHistoryDefaults:    entry.meta.HiddenHistoryDefaults,
+		IDWalkFilterParam:        entry.meta.IDWalkFilterParam,
+		IDWalkLimitParam:         entry.meta.IDWalkLimitParam,
+		IDWalkPageSize:           entry.meta.IDWalkPageSize,
+		FieldSelector:            entry.meta.FieldSelector,
+		Discriminator:            entry.meta.Discriminator,
 	}, true
 }
 
@@ -1648,7 +2131,7 @@ type dependentContext struct {
 func dependentPathContext(entry parameterizedEntry, knownParents map[string]bool, shardedSubResources spec.SubResourceShards) (dependentContext, bool) {
 	firstParam, ok := firstPathParam(entry.meta.Path)
 	if !ok {
-		return dependentContext{}, false
+		return queryParamDependentContext(entry, knownParents)
 	}
 
 	segments := pathSegments(entry.meta.Path)
@@ -1694,6 +2177,29 @@ func dependentPathContext(entry parameterizedEntry, knownParents map[string]bool
 		parentResource:    parentResource,
 		parentPathSegment: parentSegment,
 		firstParam:        firstParam,
+	}, true
+}
+
+func queryParamDependentContext(entry parameterizedEntry, knownParents map[string]bool) (dependentContext, bool) {
+	if len(entry.queryKeyParams) != 1 {
+		return dependentContext{}, false
+	}
+	paramName := entry.queryKeyParams[0]
+	parentResource := resolveParentResourceName(entry.parentName, paramName, knownParents)
+	if parentResource == "" {
+		return dependentContext{}, false
+	}
+	parentSegment := parentResource
+	if entry.parentName != "" {
+		if candidate := spec.ToSnakeCase(entry.parentName); knownParents[candidate] {
+			parentSegment = candidate
+		}
+	}
+	return dependentContext{
+		name:              spec.ToSnakeCase(entry.name),
+		parentResource:    parentResource,
+		parentPathSegment: parentSegment,
+		firstParam:        paramName,
 	}, true
 }
 
@@ -1790,9 +2296,17 @@ func applySpecWalkers(s *spec.APISpec, deps []DependentResource, syncable map[st
 			if e.Walker == nil {
 				continue
 			}
+			if optIn, _ := spec.EffectiveSyncMembership(r, e); optIn {
+				e.Syncable = true
+			}
+			// A walker names the parent to iterate. It does not turn a
+			// search index into a bulk collection.
+			if liveSearchIndexExcludedFromSync(e) {
+				continue
+			}
 			parent := strings.ToLower(strings.TrimSpace(e.Walker.Parent))
 			if _, ok := syncable[parent]; !ok {
-				fmt.Fprintf(os.Stderr,
+				writeProfilerWarning(
 					"warning: walker on %s.%s: parent %q is not a syncable resource; ignoring\n",
 					resourceName, endpointName, e.Walker.Parent)
 				continue
@@ -1806,12 +2320,12 @@ func applySpecWalkers(s *spec.APISpec, deps []DependentResource, syncable map[st
 						keyParam = p
 					}
 				case 0:
-					fmt.Fprintf(os.Stderr,
+					writeProfilerWarning(
 						"warning: walker on %s.%s: path %q has no {placeholder}; declare key_param explicitly\n",
 						resourceName, endpointName, e.Path)
 					continue
 				default:
-					fmt.Fprintf(os.Stderr,
+					writeProfilerWarning(
 						"warning: walker on %s.%s: path %q has %d placeholders; declare key_param explicitly\n",
 						resourceName, endpointName, e.Path, placeholders)
 					continue
@@ -1824,6 +2338,8 @@ func applySpecWalkers(s *spec.APISpec, deps []DependentResource, syncable map[st
 			lookupKey := "GET " + e.Path
 			if idx, ok := byPath[lookupKey]; ok {
 				deps[idx].ParentResource = parent
+				deps[idx].parentPath = ""
+				deps[idx].parentPathLock = true
 				if keyParam != "" {
 					deps[idx].ParentIDParam = keyParam
 				}
@@ -1832,32 +2348,42 @@ func applySpecWalkers(s *spec.APISpec, deps []DependentResource, syncable map[st
 				continue
 			}
 			meta := metaFromEndpoint(s, resourceName, r, e, types, resourceNameIndex)
+			if metaSkipDependentSyncFanout(meta) {
+				continue
+			}
 			deps = append(deps, DependentResource{
-				Name:                  spec.ToSnakeCase(resourceName),
-				ParentResource:        parent,
-				ParentIDParam:         keyParam,
-				Path:                  e.Path,
-				Method:                meta.Method,
-				Tier:                  meta.Tier,
-				PathParams:            dependentPathParams(e.Path, parent, keyParam, keyField),
-				IDField:               meta.IDField,
-				Critical:              meta.Critical,
-				SinceParam:            meta.SinceParam,
-				SinceParamFormat:      meta.SinceParamFormat,
-				SupportsPagination:    meta.SupportsPagination,
-				PaginationCursorParam: meta.PaginationCursorParam,
-				PaginationCursorType:  meta.PaginationCursorType,
-				PaginationLimitParam:  meta.PaginationLimitParam,
-				PaginationPageSize:    meta.PaginationPageSize,
-				UsesHTMLResponse:      meta.UsesHTMLResponse,
-				HTMLExtract:           meta.HTMLExtract,
-				BodyFields:            meta.BodyFields,
-				IDWalkFilterParam:     meta.IDWalkFilterParam,
-				IDWalkLimitParam:      meta.IDWalkLimitParam,
-				IDWalkPageSize:        meta.IDWalkPageSize,
-				FieldSelector:         meta.FieldSelector,
-				Discriminator:         meta.Discriminator,
-				KeyField:              keyField,
+				Name:                     spec.ToSnakeCase(resourceName),
+				ParentResource:           parent,
+				ParentIDParam:            keyParam,
+				Path:                     e.Path,
+				parentPathLock:           true,
+				Method:                   meta.Method,
+				Tier:                     meta.Tier,
+				PathParams:               dependentPathParams(e.Path, parent, keyParam, keyField),
+				IDField:                  meta.IDField,
+				Critical:                 meta.Critical,
+				SinceParam:               meta.SinceParam,
+				SinceParamFormat:         meta.SinceParamFormat,
+				SupportsPagination:       meta.SupportsPagination,
+				PaginationCursorParam:    meta.PaginationCursorParam,
+				PaginationCursorType:     meta.PaginationCursorType,
+				PaginationNextCursorPath: meta.PaginationNextCursorPath,
+				PaginationLimitParam:     meta.PaginationLimitParam,
+				PaginationPageSize:       meta.PaginationPageSize,
+				PaginationInitialCursor:  meta.PaginationInitialCursor,
+				ResponseFormat:           meta.ResponseFormat,
+				UsesHTMLResponse:         meta.UsesHTMLResponse,
+				HTMLExtract:              meta.HTMLExtract,
+				BodyFields:               meta.BodyFields,
+				QueryParamDefaults:       meta.QueryParamDefaults,
+				RequiredQueryParams:      dropPathSatisfiedRequiredParams(e.Path, meta.RequiredQueryParams),
+				HiddenHistoryDefaults:    meta.HiddenHistoryDefaults,
+				IDWalkFilterParam:        meta.IDWalkFilterParam,
+				IDWalkLimitParam:         meta.IDWalkLimitParam,
+				IDWalkPageSize:           meta.IDWalkPageSize,
+				FieldSelector:            meta.FieldSelector,
+				Discriminator:            meta.Discriminator,
+				KeyField:                 keyField,
 			})
 			byPath[lookupKey] = len(deps) - 1
 		}
@@ -1874,12 +2400,9 @@ func applySpecWalkers(s *spec.APISpec, deps []DependentResource, syncable map[st
 
 func dependentPathParams(path, parentResource, keyParam, keyField string) []DependentPathParam {
 	placeholders := orderedPathPlaceholders(path)
-	if len(placeholders) == 0 {
-		return nil
-	}
-
 	fields := dependentPathParamFields(path, parentResource)
-	params := make([]DependentPathParam, 0, len(placeholders))
+	params := make([]DependentPathParam, 0, len(placeholders)+1)
+	seen := make(map[string]bool, len(placeholders)+1)
 	for _, placeholder := range placeholders {
 		field := fields[placeholder]
 		if placeholder == keyParam && keyField != "" {
@@ -1890,6 +2413,20 @@ func dependentPathParams(path, parentResource, keyParam, keyField string) []Depe
 		}
 		params = append(params, DependentPathParam{
 			Param: placeholder,
+			Field: field,
+		})
+		seen[placeholder] = true
+	}
+	// key_param that is not a {placeholder} is a query (or matrix) parent
+	// key. Keep it on the dependent so generated sync can put the value
+	// into the request params map instead of dropping it.
+	if keyParam != "" && !seen[keyParam] {
+		field := "id"
+		if keyField != "" {
+			field = spec.ToSnakeCase(keyField)
+		}
+		params = append(params, DependentPathParam{
+			Param: keyParam,
 			Field: field,
 		})
 	}
@@ -1903,6 +2440,15 @@ func dependentParentIDParam(path, parentResource, fallback string) string {
 		}
 	}
 	return fallback
+}
+
+func dependentParentPath(path, parentSegment string) string {
+	segments := pathSegments(path)
+	index := lastStaticSegmentIndex(segments, spec.ToSnakeCase(parentSegment))
+	if index < 0 {
+		return ""
+	}
+	return "/" + strings.Join(segments[:index+1], "/")
 }
 
 // parentFieldIrregulars maps plural parent resource names whose singular form a
@@ -1938,6 +2484,149 @@ func singularParentField(parentResource string) string {
 		return strings.TrimSuffix(parentResource, "ies") + "y"
 	}
 	return strings.TrimSuffix(parentResource, "s")
+}
+
+// genericScopeJSONPath is the child JSON path per-parent reconcile filters on.
+// Sync always stamps parent_id. The singular parent name is only a real column
+// when the child item schema declares that field as a scalar.
+func genericScopeJSONPath(s *spec.APISpec, dep DependentResource) string {
+	if name := declaredScalarScopeField(s, dep); name != "" {
+		return "$." + name
+	}
+	return "$.parent_id"
+}
+
+func declaredScalarScopeField(s *spec.APISpec, dep DependentResource) string {
+	singular := singularParentField(dep.ParentResource)
+	if s == nil || singular == "" {
+		return ""
+	}
+	item := responseItemForPath(s, dep.Path, dep.Method)
+	typ, ok := s.Types[item]
+	if !ok {
+		return ""
+	}
+	for _, field := range typ.Fields {
+		if strings.EqualFold(field.Name, singular) && scalarSchemaType(field.Type) {
+			return field.Name
+		}
+	}
+	return ""
+}
+
+func scalarSchemaType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "", "string", "int", "integer", "number", "float", "float32", "float64", "double", "bool", "boolean", "int32", "int64", "long":
+		return true
+	default:
+		return false
+	}
+}
+
+func responseItemForPath(s *spec.APISpec, path, method string) string {
+	ep, ok := endpointByPathMethod(s, path, method)
+	if !ok {
+		return ""
+	}
+	return ep.Response.Item
+}
+
+func endpointByPathMethod(s *spec.APISpec, path, method string) (spec.Endpoint, bool) {
+	if s == nil || path == "" {
+		return spec.Endpoint{}, false
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	var found spec.Endpoint
+	var ok bool
+	var walk func(spec.Resource)
+	walk = func(r spec.Resource) {
+		names := make([]string, 0, len(r.Endpoints))
+		for name := range r.Endpoints {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ep := r.Endpoints[name]
+			if ep.Path != path {
+				continue
+			}
+			if method != "" && ep.Method != "" && strings.ToUpper(ep.Method) != method {
+				continue
+			}
+			if !ok {
+				found = ep
+				ok = true
+			}
+		}
+		subNames := make([]string, 0, len(r.SubResources))
+		for name := range r.SubResources {
+			subNames = append(subNames, name)
+		}
+		sort.Strings(subNames)
+		for _, name := range subNames {
+			walk(r.SubResources[name])
+		}
+	}
+	resourceNames := make([]string, 0, len(s.Resources))
+	for name := range s.Resources {
+		resourceNames = append(resourceNames, name)
+	}
+	sort.Strings(resourceNames)
+	for _, name := range resourceNames {
+		walk(s.Resources[name])
+	}
+	return found, ok
+}
+
+// dropUnbindableMultiPlaceholderDependents removes auto-detected children
+// whose path placeholders collapse onto one parent field. Distinct fields
+// stay, including fields the parent response does not declare. Explicit
+// walkers stay.
+func dropUnbindableMultiPlaceholderDependents(s *spec.APISpec, deps []DependentResource) []DependentResource {
+	kept := make([]DependentResource, 0, len(deps))
+	for _, dep := range deps {
+		placeholders := pathPlaceholdersForBinding(s, dep.Path)
+		bound := distinctPathFields(dep, placeholders)
+		if dep.parentPathLock || len(placeholders) < 2 || bound >= len(placeholders) {
+			kept = append(kept, dep)
+			continue
+		}
+		writeProfilerWarning(
+			"warning: dependent sync on %s: path %q has %d placeholders and %d can be bound from parent %q; declare x-pp-sync-walker with key_param\n",
+			dep.Name, dep.Path, len(placeholders), bound, dep.ParentResource)
+	}
+	return kept
+}
+
+func pathPlaceholdersForBinding(s *spec.APISpec, path string) []string {
+	names := orderedPathPlaceholders(path)
+	if s == nil || len(s.EndpointTemplateVars) == 0 {
+		return names
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if s.IsEndpointTemplateVar(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+func distinctPathFields(dep DependentResource, placeholders []string) int {
+	fieldByParam := make(map[string]string, len(dep.PathParams))
+	for _, pathParam := range dep.PathParams {
+		fieldByParam[pathParam.Param] = pathParam.Field
+	}
+	seen := map[string]struct{}{}
+	for _, name := range placeholders {
+		field := fieldByParam[name]
+		if field == "" {
+			continue
+		}
+		seen[field] = struct{}{}
+	}
+	return len(seen)
 }
 
 func dependentPathParamFields(path, parentResource string) map[string]string {
@@ -2135,34 +2824,48 @@ func resolveParentResourceName(walkParent, paramName string, knownParents map[st
 // is still selecting between candidates (e.g., flat vs. paginated). It is
 // converted into a SyncableResource at the end of Profile().
 type syncableMeta struct {
-	Path                  string
-	Method                string
-	Tier                  string
-	SkipDefaultSync       bool
-	IDField               string
-	Critical              bool
-	SinceParam            string
-	SinceParamFormat      string
-	SupportsPagination    bool
-	PaginationCursorParam string
-	PaginationCursorType  string
-	PaginationLimitParam  string
-	PaginationPageSize    int
-	UsesHTMLResponse      bool
-	HTMLExtract           *spec.HTMLExtract
-	BodyFields            []SyncBodyField
-	IDWalkFilterParam     string
-	IDWalkLimitParam      string
-	IDWalkPageSize        int
-	FieldSelector         FieldSelector
-	Discriminator         DiscriminatorDispatch
-	ResponseItem          string
-	QueryEntity           string
-	TenantScopeColumn     string
+	Path                     string
+	Method                   string
+	Tier                     string
+	SkipDefaultSync          bool
+	SkipAutoRefresh          bool
+	IDField                  string
+	Critical                 bool
+	SinceParam               string
+	SinceParamFormat         string
+	SupportsPagination       bool
+	PaginationCursorParam    string
+	PaginationCursorType     string
+	PaginationNextCursorPath string
+	PaginationLimitParam     string
+	PaginationPageSize       int
+	PaginationInitialCursor  string
+	PaginationSortParam      string
+	PaginationSortValue      string
+	PaginationSortField      string
+	ResponseFormat           string
+	UsesHTMLResponse         bool
+	HTMLExtract              *spec.HTMLExtract
+	BodyFields               []SyncBodyField
+	QueryParamDefaults       []SyncQueryParamDefault
+	RequiredQueryParams      []string
+	HiddenHistoryDefaults    []SyncQueryParamDefault
+	IDWalkFilterParam        string
+	IDWalkLimitParam         string
+	IDWalkPageSize           int
+	FieldSelector            FieldSelector
+	Discriminator            DiscriminatorDispatch
+	ResponseItem             string
+	QueryEntity              string
+	TenantScopeColumn        string
+	HydratePath              string
+	HydrateIDParam           string
+	MembershipField          string
 }
 
 type syncableCandidate struct {
-	meta syncableMeta
+	endpointName string
+	meta         syncableMeta
 }
 
 // parameterizedEntry pairs a parameterized list endpoint with the parent
@@ -2170,9 +2873,10 @@ type syncableCandidate struct {
 // empty for top-level resources whose paths happen to be parameterized;
 // detectDependentResources then falls back to the path-param heuristic.
 type parameterizedEntry struct {
-	name       string
-	parentName string
-	meta       syncableMeta
+	name           string
+	parentName     string
+	meta           syncableMeta
+	queryKeyParams []string
 }
 
 // metaFromEndpoint extracts the IDField and Critical fields a parser populated
@@ -2183,32 +2887,203 @@ func metaFromEndpoint(s *spec.APISpec, resourceName string, resource spec.Resour
 	idWalkFilterParam, idWalkLimitParam, idWalkPageSize := detectIDWalkParams(e)
 	sinceParam, sinceParamFormat := detectEndpointSinceParamAndFormat(e, types)
 	paginationCursorParam, paginationCursorType, paginationLimitParam, paginationPageSize := syncPaginationDefaultsFromEndpoint(e)
-	return syncableMeta{
-		Path:                  e.Path,
-		Method:                strings.ToUpper(e.Method),
-		Tier:                  s.EffectiveTier(resource, e),
-		SkipDefaultSync:       isAuthTaggedEndpoint(e) || hasTypedResponseWithoutRuntimeID(resourceName, e, types),
-		IDField:               e.IDField,
-		Critical:              e.Critical,
-		SinceParam:            sinceParam,
-		SinceParamFormat:      sinceParamFormat,
-		SupportsPagination:    endpointSupportsPagination(e),
-		PaginationCursorParam: paginationCursorParam,
-		PaginationCursorType:  paginationCursorType,
-		PaginationLimitParam:  paginationLimitParam,
-		PaginationPageSize:    paginationPageSize,
-		UsesHTMLResponse:      e.UsesHTMLResponse(),
-		HTMLExtract:           e.HTMLExtract,
-		BodyFields:            syncBodyFieldsFromEndpoint(e),
-		IDWalkFilterParam:     idWalkFilterParam,
-		IDWalkLimitParam:      idWalkLimitParam,
-		IDWalkPageSize:        idWalkPageSize,
-		FieldSelector:         detectEndpointFieldSelector(e),
-		Discriminator:         discriminatorDispatchForEndpoint(e, types, resourceNameIndex),
-		ResponseItem:          e.Response.Item,
-		QueryEntity:           queryEntityForEndpoint(s, e),
-		TenantScopeColumn:     e.TenantScopeColumn,
+	paginationSortParam, paginationSortValue := detectEndpointSyncSort(e)
+	paginationSortField := temporalSortField(paginationSortValue)
+	nextCursorPath := ""
+	if e.Pagination != nil {
+		nextCursorPath = strings.TrimSpace(e.Pagination.NextCursorPath)
 	}
+	hydratePath, hydrateIDParam := scalarIDHydrationTarget(s, resourceName, e, types)
+	syncOwned := syncOwnedParams{
+		cursor:     paginationCursorParam,
+		cursorType: paginationCursorType,
+		limit:      paginationLimitParam,
+		idWalk:     idWalkLimitParam,
+		since:      sinceParam,
+		sort:       paginationSortParam,
+		dateRange:  syncDateRangeParamNames,
+	}
+	queryParamSeed := syncQueryParamSeedFromEndpoint(e, syncOwned)
+	_, optOut := spec.EffectiveSyncMembership(resource, e)
+	skipDefault := isAuthTaggedEndpoint(e) || hasTypedResponseWithoutRuntimeID(resourceName, e, types) || e.LacksJSONSyncEnumeration()
+	if optOut {
+		skipDefault = true
+	}
+	return syncableMeta{
+		Path:                     e.Path,
+		Method:                   strings.ToUpper(e.Method),
+		Tier:                     s.EffectiveTier(resource, e),
+		SkipDefaultSync:          skipDefault,
+		SkipAutoRefresh:          optOut,
+		IDField:                  e.IDField,
+		Critical:                 e.Critical,
+		SinceParam:               sinceParam,
+		SinceParamFormat:         sinceParamFormat,
+		SupportsPagination:       endpointSupportsPagination(e),
+		PaginationCursorParam:    paginationCursorParam,
+		PaginationCursorType:     paginationCursorType,
+		PaginationNextCursorPath: nextCursorPath,
+		PaginationLimitParam:     paginationLimitParam,
+		PaginationPageSize:       paginationPageSize,
+		PaginationInitialCursor:  syncPaginationInitialCursorFromEndpoint(e, paginationCursorParam, paginationCursorType),
+		PaginationSortParam:      paginationSortParam,
+		PaginationSortValue:      paginationSortValue,
+		PaginationSortField:      paginationSortField,
+		ResponseFormat:           e.EffectiveResponseFormat(),
+		UsesHTMLResponse:         e.UsesHTMLResponse(),
+		HTMLExtract:              e.HTMLExtract,
+		BodyFields:               syncBodyFieldsFromEndpoint(e),
+		QueryParamDefaults:       queryParamSeed.Defaults,
+		RequiredQueryParams:      requiredSyncQueryParamsFromEndpoint(e, syncOwned, e.Path),
+		HiddenHistoryDefaults:    queryParamSeed.HiddenHistory,
+		IDWalkFilterParam:        idWalkFilterParam,
+		IDWalkLimitParam:         idWalkLimitParam,
+		IDWalkPageSize:           idWalkPageSize,
+		FieldSelector:            detectEndpointFieldSelector(e),
+		Discriminator:            discriminatorDispatchForEndpoint(e, types, resourceNameIndex),
+		ResponseItem:             e.Response.Item,
+		QueryEntity:              queryEntityForEndpoint(s, e),
+		TenantScopeColumn:        e.TenantScopeColumn,
+		HydratePath:              hydratePath,
+		HydrateIDParam:           hydrateIDParam,
+		MembershipField:          e.MembershipField,
+	}
+}
+
+func hasScalarIDHydrationTarget(s *spec.APISpec, resourceName string, endpoint spec.Endpoint, types map[string]spec.TypeDef) bool {
+	path, _ := scalarIDHydrationTarget(s, resourceName, endpoint, types)
+	return path != ""
+}
+
+func scalarIDHydrationTarget(s *spec.APISpec, resourceName string, endpoint spec.Endpoint, types map[string]spec.TypeDef) (string, string) {
+	if s == nil || !isScalarIDListShape(endpoint, types) {
+		return "", ""
+	}
+	type candidate struct {
+		path  string
+		param string
+		score int
+	}
+	var candidates []candidate
+	walkResources(s.Resources, func(name string, resource spec.Resource) {
+		for _, epName := range sortedKeys(resource.Endpoints) {
+			ep := resource.Endpoints[epName]
+			if strings.EqualFold(ep.Path, endpoint.Path) || !strings.EqualFold(ep.Method, "GET") {
+				continue
+			}
+			placeholders := orderedPathPlaceholders(ep.Path)
+			if len(placeholders) != 1 || ep.Response.Type != "object" {
+				continue
+			}
+			score := hydrationTargetScore(resourceName, name, epName, ep)
+			if score == 0 {
+				continue
+			}
+			candidates = append(candidates, candidate{
+				path:  ep.Path,
+				param: placeholders[0],
+				score: score,
+			})
+		}
+	})
+	if len(candidates) == 0 {
+		return "", ""
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].path < candidates[j].path
+	})
+	return candidates[0].path, candidates[0].param
+}
+
+func isScalarIDListShape(endpoint spec.Endpoint, types map[string]spec.TypeDef) bool {
+	if !strings.EqualFold(endpoint.Method, "GET") {
+		return false
+	}
+	if isScalarItemArray(endpoint.Response) {
+		return true
+	}
+	if endpoint.Response.Type != "object" || endpoint.Response.Item == "" || endpoint.IDField != "" {
+		return false
+	}
+	typeDef, ok := lookupTypeDef(endpoint.Response.Item, types)
+	if !ok {
+		return false
+	}
+	for _, field := range typeDef.Fields {
+		if strings.EqualFold(field.Name, "items") && strings.EqualFold(field.Type, "array") {
+			return true
+		}
+	}
+	return false
+}
+
+func hydrationTargetScore(listResourceName, targetResourceName, endpointName string, endpoint spec.Endpoint) int {
+	score := 0
+	targetNames := append(hydrationNameVariants(listResourceName), "item")
+	for _, segment := range staticPathSegments(endpoint.Path) {
+		pathMatched := false
+		for _, variant := range hydrationNameVariants(segment) {
+			if slices.Contains(targetNames, variant) || variant == "item" {
+				pathMatched = true
+				break
+			}
+		}
+		if pathMatched {
+			score += 4
+			break
+		}
+	}
+	for _, value := range []string{targetResourceName, endpointName} {
+		for _, variant := range hydrationNameVariants(value) {
+			if slices.Contains(targetNames, variant) || variant == "item" {
+				score += 2
+				break
+			}
+		}
+	}
+	if score > 0 && endpoint.IDField != "" {
+		score++
+	}
+	return score
+}
+
+func hydrationNameVariants(name string) []string {
+	seen := map[string]struct{}{}
+	var variants []string
+	for _, variant := range nameVariants(name) {
+		addHydrationVariant(variant, seen, &variants)
+		if stem := stripHydrationVerbPrefix(variant); stem != variant {
+			for _, stemVariant := range nameVariants(stem) {
+				addHydrationVariant(stemVariant, seen, &variants)
+			}
+		}
+	}
+	return variants
+}
+
+func addHydrationVariant(variant string, seen map[string]struct{}, variants *[]string) {
+	normalized := normalizeSyncResourceSegment(variant)
+	if normalized == "" {
+		return
+	}
+	if _, ok := seen[normalized]; ok {
+		return
+	}
+	seen[normalized] = struct{}{}
+	*variants = append(*variants, normalized)
+}
+
+func stripHydrationVerbPrefix(name string) string {
+	normalized := normalizeSyncResourceSegment(name)
+	for _, verb := range []string{"list", "get", "fetch", "find", "search", "query", "browse"} {
+		if after, ok := strings.CutPrefix(normalized, verb+"-"); ok && after != "" {
+			return after
+		}
+	}
+	return normalized
 }
 
 // queryEntityForEndpoint returns the SQL-query entity name for a list endpoint
@@ -2355,6 +3230,352 @@ func syncBodyFieldsFromEndpoint(endpoint spec.Endpoint) []SyncBodyField {
 	return fields
 }
 
+// syncOwnedParams names the query keys the generated syncer assigns itself.
+// Sync decides per run whether to send each one, and several are assigned only
+// inside a conditional: the since filter and its companion sort go on the wire
+// only when an incremental watermark applies, the date range only when the
+// operator passed one, and a token cursor only after page one. A spec default
+// seeded into one of those keys would survive the branch where sync withheld
+// it. Offset and page cursors are the exception: when the parameter is
+// required or declares a default, page one must send that position, so the
+// default stays seedable and the page loop advances from the same value.
+type syncOwnedParams struct {
+	cursor     string
+	cursorType string
+	limit      string
+	idWalk     string
+	since      string
+	sort       string
+	dateRange  []string
+}
+
+// keys flattens the reserved names to the lowercased form the seeding filter
+// compares against.
+func (o syncOwnedParams) keys() map[string]struct{} {
+	names := []string{o.limit, o.idWalk, o.since, o.sort}
+	if !o.seedsFirstPageCursor() {
+		names = append(names, o.cursor)
+	}
+	names = append(names, o.dateRange...)
+	return lowerSyncParamNames(names)
+}
+
+// alwaysAssignedKeys are the paging keys the page loop puts on every request.
+// Offset and page cursors stay off this set: page one sends them only when
+// the parameter is required or has a default, so a required one must remain
+// in the missing-param guard. Token cursors stay included so a required
+// opaque cursor does not skip the resource; page one still omits the token.
+// since, sort, and date-range stay off this set because sync only sends them
+// inside a conditional.
+func (o syncOwnedParams) alwaysAssignedKeys() map[string]struct{} {
+	names := []string{o.limit, o.idWalk}
+	if !o.seedsFirstPageCursor() {
+		names = append(names, o.cursor)
+	}
+	return lowerSyncParamNames(names)
+}
+
+func (o syncOwnedParams) seedsFirstPageCursor() bool {
+	return o.cursorType == "offset" || o.cursorType == "page"
+}
+
+func (o syncOwnedParams) isFirstPageCursorParam(param spec.Param) bool {
+	if !o.seedsFirstPageCursor() {
+		return false
+	}
+	cursor := strings.TrimSpace(o.cursor)
+	if cursor == "" {
+		return false
+	}
+	return strings.EqualFold(param.Name, cursor) || strings.EqualFold(param.WireName(), cursor)
+}
+
+func lowerSyncParamNames(names []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {
+			out[key] = struct{}{}
+		}
+	}
+	return out
+}
+
+// syncDateRangeParamNames lists the spellings the profiler recognizes as the
+// date-range filter, kept beside the detection that populates DateRangeParam so
+// the two cannot drift.
+var syncDateRangeParamNames = []string{"dates", "date_range", "daterange"}
+
+type syncQueryParamSeed struct {
+	Defaults      []SyncQueryParamDefault
+	HiddenHistory []SyncQueryParamDefault
+}
+
+// syncQueryParamDefaultsFromEndpoint collects the query params this list
+// endpoint declares a `default:` for, rendered as the strings sync must put on
+// the wire. Header, path, and positional params are excluded because they are
+// not query keys. Sync-owned keys are excluded, except an offset or page
+// cursor whose default is the first request position. History-hiding
+// status/state=open defaults are replaced by the spec's all-history enum
+// value when one exists; Endpoint.SyncParams overlay last so a spec can opt
+// into (or keep) a slice.
+func syncQueryParamDefaultsFromEndpoint(endpoint spec.Endpoint, syncOwned syncOwnedParams) []SyncQueryParamDefault {
+	return syncQueryParamSeedFromEndpoint(endpoint, syncOwned).Defaults
+}
+
+func requiredSyncQueryParamsFromEndpoint(endpoint spec.Endpoint, syncOwned syncOwnedParams, path string) []string {
+	// Drop paging keys the page loop always assigns. Offset and page cursors
+	// are not in that set: a required one is still missing until the
+	// first-page seed fills it. since, sort, and date-range are conditional
+	// and stay in this guard.
+	reserved := syncOwned.alwaysAssignedKeys()
+	satisfied := queryNamesInPath(path)
+	var out []string
+	seen := map[string]struct{}{}
+	for _, param := range endpoint.Params {
+		if loc := strings.TrimSpace(param.In); loc != "" && !strings.EqualFold(loc, "query") {
+			continue
+		}
+		if !param.Required || param.Positional || param.PathParam {
+			continue
+		}
+		if param.GlobalScope {
+			continue
+		}
+		wireName := param.WireName()
+		if wireName == "" {
+			continue
+		}
+		key := paginationParamKey(wireName)
+		lowerWire := strings.ToLower(wireName)
+		nameKey := paginationParamKey(param.Name)
+		if _, owned := reserved[key]; owned {
+			continue
+		}
+		if _, owned := reserved[lowerWire]; owned {
+			continue
+		}
+		if _, owned := reserved[nameKey]; owned {
+			continue
+		}
+		if _, owned := reserved[strings.ToLower(param.Name)]; owned {
+			continue
+		}
+		if isSyncPageSizeParam(param) || cursorParamCandidates[key] || cursorParamCandidates[nameKey] {
+			if !syncOwned.isFirstPageCursorParam(param) {
+				continue
+			}
+		}
+		if _, ok := satisfied[key]; ok {
+			continue
+		}
+		if _, ok := satisfied[lowerWire]; ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, wireName)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func queryNamesInPath(path string) map[string]struct{} {
+	_, query, ok := strings.Cut(path, "?")
+	if !ok || query == "" {
+		return nil
+	}
+	out := map[string]struct{}{}
+	for part := range strings.SplitSeq(query, "&") {
+		name, _, _ := strings.Cut(part, "=")
+		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {
+			out[key] = struct{}{}
+		}
+	}
+	return out
+}
+
+func dropPathSatisfiedRequiredParams(path string, params []string) []string {
+	satisfied := queryNamesInPath(path)
+	if len(satisfied) == 0 {
+		return params
+	}
+	out := make([]string, 0, len(params))
+	for _, name := range params {
+		if _, ok := satisfied[strings.ToLower(name)]; ok {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+func syncQueryParamSeedFromEndpoint(endpoint spec.Endpoint, syncOwned syncOwnedParams) syncQueryParamSeed {
+	reserved := syncOwned.keys()
+	paramsByKey := map[string]spec.Param{}
+	var out []SyncQueryParamDefault
+	seen := map[string]struct{}{}
+	for _, param := range endpoint.Params {
+		if param.Positional || param.PathParam {
+			continue
+		}
+		if location := strings.TrimSpace(param.In); location != "" && !strings.EqualFold(location, "query") {
+			continue
+		}
+		wireName := param.WireName()
+		if wireName == "" {
+			continue
+		}
+		key := strings.ToLower(wireName)
+		if _, owned := reserved[key]; owned {
+			continue
+		}
+		if _, owned := reserved[strings.ToLower(param.Name)]; owned {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		paramsByKey[key] = param
+		value, ok := syncQueryParamDefaultValue(param)
+		if !ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, SyncQueryParamDefault{Name: wireName, Value: value})
+	}
+
+	explicit := map[string]struct{}{}
+	for name := range endpoint.SyncParams {
+		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {
+			explicit[key] = struct{}{}
+		}
+	}
+
+	var hidden []SyncQueryParamDefault
+	for i := range out {
+		key := strings.ToLower(out[i].Name)
+		if _, ok := explicit[key]; ok {
+			continue
+		}
+		param := paramsByKey[key]
+		if !syncHistoryHidingFilter(param, out[i].Value) {
+			continue
+		}
+		if widened, ok := syncHistoryWidenValue(param.Enum); ok {
+			out[i].Value = widened
+			continue
+		}
+		hidden = append(hidden, out[i])
+	}
+
+	out = overlaySyncParams(out, endpoint.SyncParams, reserved)
+	return syncQueryParamSeed{Defaults: out, HiddenHistory: hidden}
+}
+
+func overlaySyncParams(defaults []SyncQueryParamDefault, syncParams map[string]string, reserved map[string]struct{}) []SyncQueryParamDefault {
+	if len(syncParams) == 0 {
+		return defaults
+	}
+	index := map[string]int{}
+	for i, item := range defaults {
+		index[strings.ToLower(item.Name)] = i
+	}
+	names := make([]string, 0, len(syncParams))
+	for name := range syncParams {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		wireName := strings.TrimSpace(name)
+		value := strings.TrimSpace(syncParams[name])
+		if wireName == "" || value == "" {
+			continue
+		}
+		key := strings.ToLower(wireName)
+		if _, owned := reserved[key]; owned {
+			continue
+		}
+		if i, ok := index[key]; ok {
+			defaults[i].Value = value
+			continue
+		}
+		index[key] = len(defaults)
+		defaults = append(defaults, SyncQueryParamDefault{Name: wireName, Value: value})
+	}
+	return defaults
+}
+
+func syncHistoryHidingFilter(param spec.Param, defaultValue string) bool {
+	if !syncHistoryHidingParamName(param.WireName()) && !syncHistoryHidingParamName(param.Name) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(defaultValue), "open")
+}
+
+func syncHistoryHidingParamName(name string) bool {
+	normalized := spec.ToSnakeCase(strings.TrimSpace(name))
+	return normalized == "status" || normalized == "state" ||
+		strings.HasSuffix(normalized, "_status") || strings.HasSuffix(normalized, "_state")
+}
+
+func syncHistoryWidenValue(enum []string) (string, bool) {
+	var anyValue string
+	for _, raw := range enum {
+		value := strings.TrimSpace(raw)
+		switch strings.ToLower(value) {
+		case "all":
+			return value, true
+		case "any":
+			if anyValue == "" {
+				anyValue = value
+			}
+		}
+	}
+	if anyValue != "" {
+		return anyValue, true
+	}
+	return "", false
+}
+
+// syncQueryParamDefaultValue renders a param default as the query-string value
+// a request should carry. Formatting mirrors the generated formatCLIParamValue
+// so the sync path and the endpoint command put identical bytes on the wire.
+func syncQueryParamDefaultValue(param spec.Param) (string, bool) {
+	switch value := param.Default.(type) {
+	case nil:
+		return "", false
+	case string:
+		if value == "" {
+			return "", false
+		}
+		return value, true
+	case bool:
+		return strconv.FormatBool(value), true
+	case float64:
+		return strconv.FormatFloat(value, 'f', -1, 64), true
+	case float32:
+		return strconv.FormatFloat(float64(value), 'f', -1, 64), true
+	case int:
+		return strconv.Itoa(value), true
+	case int64:
+		return strconv.FormatInt(value, 10), true
+	case map[string]any, []any:
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return "", false
+		}
+		return string(encoded), true
+	default:
+		rendered := fmt.Sprintf("%v", value)
+		if rendered == "" {
+			return "", false
+		}
+		return rendered, true
+	}
+}
+
 func syncBodyDefault(param spec.Param) (any, bool) {
 	if param.Default != nil {
 		return param.Default, true
@@ -2390,21 +3611,34 @@ func detectIDWalkParams(endpoint spec.Endpoint) (string, string, int) {
 	if !hasLimit || filterParam == "" {
 		return "", "", 0
 	}
-	pageSize := 100
+	pageSize := generatorSyncPageSize
 	if defaultSize, ok := paginationLimitDefault(endpoint, resolvedLimitParam); ok {
 		pageSize = defaultSize
 	}
+	// Clamp to the body limit param's declared maximum, same as the cursor/page
+	// sync path — an ID-walk POST search endpoint that caps its limit below 100
+	// would otherwise be rejected with a validation error on every page.
+	if maxSize, ok := paginationLimitMaximum(endpoint, resolvedLimitParam); ok && pageSize > maxSize {
+		pageSize = maxSize
+	}
 	return filterParam, resolvedLimitParam, pageSize
+}
+
+func paginationParamMatches(param spec.Param, want string) bool {
+	key := paginationParamKey(want)
+	if key == "" {
+		return false
+	}
+	return paginationParamKey(param.Name) == key || paginationParamKey(param.WireName()) == key
 }
 
 func paginationLimitDefault(endpoint spec.Endpoint, limitParam string) (int, bool) {
 	if strings.TrimSpace(limitParam) == "" {
 		return 0, false
 	}
-	limitName := strings.ToLower(limitParam)
 	params := append(append([]spec.Param{}, endpoint.Params...), endpoint.Body...)
 	for _, param := range params {
-		if strings.ToLower(param.Name) != limitName {
+		if !paginationParamMatches(param, limitParam) {
 			continue
 		}
 		value, ok := syncBodyDefault(param)
@@ -2424,6 +3658,41 @@ func paginationLimitDefault(endpoint spec.Endpoint, limitParam string) (int, boo
 			if v > 0 {
 				return int(v), true
 			}
+		}
+	}
+	return 0, false
+}
+
+// paginationLimitMaximum returns the largest page size the pagination limit
+// param permits, if it declares an upper bound. Sync uses it to clamp the
+// requested page size below an API-enforced ceiling. An inclusive `maximum: N`
+// yields floor(N); an exclusive bound (OpenAPI 3.1 `exclusiveMaximum: N`, or
+// 3.0 `maximum: N` + `exclusiveMaximum: true`) yields ceil(N)-1 so the returned
+// value is always the largest legal integer strictly below the bound.
+func paginationLimitMaximum(endpoint spec.Endpoint, limitParam string) (int, bool) {
+	if strings.TrimSpace(limitParam) == "" {
+		return 0, false
+	}
+	params := append(append([]spec.Param{}, endpoint.Params...), endpoint.Body...)
+	for _, param := range params {
+		if !paginationParamMatches(param, limitParam) {
+			continue
+		}
+		// A param may declare both an inclusive `maximum` and an exclusive bound
+		// (independent assertions in OpenAPI 3.1). Take the most restrictive.
+		effMax, have := 0, false
+		if param.Maximum != nil {
+			if m := int(math.Floor(*param.Maximum)); m > 0 {
+				effMax, have = m, true
+			}
+		}
+		if param.ExclusiveMaximum != nil {
+			if m := int(math.Ceil(*param.ExclusiveMaximum)) - 1; m > 0 && (!have || m < effMax) {
+				effMax, have = m, true
+			}
+		}
+		if have {
+			return effMax, true
 		}
 	}
 	return 0, false
@@ -2451,38 +3720,185 @@ func syncPaginationDefaultsFromEndpoint(endpoint spec.Endpoint) (string, string,
 		}
 	}
 	if cursorType == "" {
-		cursorType = inferPaginationType(cursorParam)
+		// The request uses the wire name. A custom wire name (start, pageIndex)
+		// is not itself an offset or page token, so the class comes from the
+		// flag name that matched the candidate list.
+		cursorType = inferPaginationTypeForCursor(endpoint, cursorParam)
 	}
-	pageSize := 100
-	if defaultSize, ok := paginationLimitDefault(endpoint, limitParam); ok {
+	// Canonical page and offset parameter names are stronger evidence than an
+	// inconsistent explicit type. Letting a page-named cursor reach offset
+	// arithmetic silently repeats page one or skips pages, and the inverse
+	// mismatch makes offset APIs advance with the wrong strategy.
+	inferredType := inferPaginationType(cursorParam)
+	if (inferredType == "page" || inferredType == "offset") &&
+		(cursorType == "page" || cursorType == "offset") {
+		cursorType = inferredType
+	}
+	// Known token names are stronger than the offset type applied when a
+	// limit was seen before the cursor parameter was known. Otherwise the
+	// first request sends that token as a number (starting_after=0). A
+	// custom cursor name with an explicit offset type stays offset.
+	if cursorParamCandidates[paginationParamKey(cursorParam)] &&
+		inferredType != "page" && inferredType != "offset" &&
+		(cursorType == "page" || cursorType == "offset") {
+		cursorType = inferredType
+	}
+	return cursorParam, cursorType, limitParam, syncPageSizeFromEndpoint(endpoint, cursorParam, limitParam)
+}
+
+// syncPaginationInitialCursorFromEndpoint is the position page one must send
+// for offset and page pagination. Token cursors return empty so the first
+// request stays token-free. A 1-based offset uses its minimum (or an
+// exclusive bound normalized to that minimum) instead of the zero fallback.
+func syncPaginationInitialCursorFromEndpoint(endpoint spec.Endpoint, cursorParam, cursorType string) string {
+	if cursorType != "offset" && cursorType != "page" {
+		return ""
+	}
+	param, ok := syncPaginationCursorParam(endpoint, cursorParam)
+	if !ok {
+		return ""
+	}
+	value, hasDefault := syncQueryParamDefaultValue(param)
+	if !param.Required && !hasDefault {
+		return ""
+	}
+	if hasDefault {
+		return value
+	}
+	if param.Minimum != nil {
+		if seeded, ok := firstSyncPageInteger(*param.Minimum); ok {
+			return seeded
+		}
+	}
+	if cursorType == "offset" {
+		return "0"
+	}
+	return "1"
+}
+
+func syncPaginationCursorParam(endpoint spec.Endpoint, cursorParam string) (spec.Param, bool) {
+	cursorKey := strings.ToLower(strings.TrimSpace(cursorParam))
+	if cursorKey == "" {
+		return spec.Param{}, false
+	}
+	params := append(append([]spec.Param{}, endpoint.Params...), endpoint.Body...)
+	for _, param := range params {
+		if param.Positional || param.PathParam {
+			continue
+		}
+		if location := strings.TrimSpace(param.In); location != "" && !strings.EqualFold(location, "query") && !strings.EqualFold(location, "body") {
+			continue
+		}
+		if strings.EqualFold(param.Name, cursorKey) || strings.EqualFold(param.WireName(), cursorKey) {
+			return param, true
+		}
+	}
+	return spec.Param{}, false
+}
+
+func firstSyncPageInteger(value float64) (string, bool) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return "", false
+	}
+	return strconv.Itoa(int(math.Ceil(value))), true
+}
+
+// A spec-declared page-size default is the server's no-param fallback, not a
+// client request size. Copying it onto a cursorless resource caps the first
+// (and only) page at that conservative number.
+func syncPageSizeFromEndpoint(endpoint spec.Endpoint, cursorParam, limitParam string) int {
+	maxSize, hasMax := paginationLimitMaximum(endpoint, limitParam)
+	defaultSize, hasDefault := paginationLimitDefault(endpoint, limitParam)
+
+	if strings.TrimSpace(cursorParam) == "" {
+		if hasMax {
+			return maxSize
+		}
+		if hasDefault && defaultSize > generatorSyncPageSize {
+			return defaultSize
+		}
+		return generatorSyncPageSize
+	}
+
+	pageSize := generatorSyncPageSize
+	if hasDefault {
 		pageSize = defaultSize
 	}
-	return cursorParam, cursorType, limitParam, pageSize
+	// Clamp to the limit param's declared maximum so sync never requests a
+	// page size the API rejects with a validation error. An API-declared cap
+	// always wins over the default (e.g. Granola's public API caps page_size
+	// at 30, and a spec may declare a maximum without any default).
+	if hasMax && pageSize > maxSize {
+		pageSize = maxSize
+	}
+	return pageSize
+}
+
+func isLimitWithoutCursor(cursorParam, limitParam string) bool {
+	return strings.TrimSpace(limitParam) != "" && strings.TrimSpace(cursorParam) == ""
+}
+
+func warnUndeterminablePagination(resources []SyncableResource, deps []DependentResource) {
+	for _, resource := range resources {
+		warnLimitWithoutCursor(resource.Name, resource.PaginationCursorParam, resource.PaginationLimitParam)
+	}
+	for _, dep := range deps {
+		name := dep.Name
+		if dep.ParentResource != "" {
+			name = dep.ParentResource + "/" + dep.Name
+		}
+		warnLimitWithoutCursor(name, dep.PaginationCursorParam, dep.PaginationLimitParam)
+	}
+}
+
+func warnLimitWithoutCursor(resourceName, cursorParam, limitParam string) {
+	if !isLimitWithoutCursor(cursorParam, limitParam) {
+		return
+	}
+	writeProfilerWarning(
+		"warning: %s: resource %q declares page-size parameter %q without a cursor, page, or offset parameter; sync cannot page beyond the first request\n",
+		warningPaginationUndeterminable, resourceName, limitParam)
 }
 
 func inferPaginationParamsFromEndpoint(endpoint spec.Endpoint) (string, string) {
 	var cursorParam string
 	var limitParam string
+	var countLimit string
 	for _, param := range endpoint.Params {
-		if param.PathParam || param.Positional {
+		if !isSyncQueryParam(param) {
 			continue
 		}
-		lower := strings.ToLower(param.Name)
-		if cursorParam == "" && cursorParamCandidates[lower] {
-			cursorParam = param.Name
+		nameKey := paginationParamKey(param.Name)
+		wireKey := paginationParamKey(param.WireName())
+		// A calendar value cannot carry a page token.
+		if cursorParam == "" && (cursorParamCandidates[nameKey] || cursorParamCandidates[wireKey]) && !param.HasDateFormat() {
+			cursorParam = param.WireName()
 		}
-		if limitParam == "" && pageSizeParamCandidates[lower] {
-			limitParam = param.Name
+		if !isSyncPageSizeParam(param) {
+			continue
 		}
+		wire := param.WireName()
+		if nameKey == "count" || wireKey == "count" {
+			if countLimit == "" {
+				countLimit = wire
+			}
+			continue
+		}
+		if limitParam == "" {
+			limitParam = wire
+		}
+	}
+	if limitParam == "" {
+		limitParam = countLimit
 	}
 	return cursorParam, limitParam
 }
 
 func inferPaginationType(cursorParam string) string {
-	switch strings.ToLower(strings.TrimSpace(cursorParam)) {
+	switch paginationParamKey(cursorParam) {
 	case "":
 		return ""
-	case "page", "page_number", "pagenumber":
+	case "page", "page_number", "pagenumber", "page[number]":
 		return "page"
 	case "offset", "skip":
 		return "offset"
@@ -2493,21 +3909,141 @@ func inferPaginationType(cursorParam string) string {
 	}
 }
 
-func detectEndpointSinceParamAndFormat(endpoint spec.Endpoint, types map[string]spec.TypeDef) (string, string) {
-	for _, p := range endpoint.Params {
-		name := strings.ToLower(p.Name)
-		if isEndpointSinceParamName(name) {
-			return p.Name, strings.ToLower(strings.TrimSpace(p.Format))
-		}
+func inferPaginationTypeForCursor(endpoint spec.Endpoint, cursorParam string) string {
+	param, ok := syncPaginationCursorParam(endpoint, cursorParam)
+	if !ok {
+		return inferPaginationType(cursorParam)
 	}
-	for _, p := range endpoint.Params {
-		if strings.EqualFold(strings.TrimSpace(p.Name), "conditions") {
-			if field := detectODataConditionsTimestampField(endpoint, types); field != "" {
-				return p.Name, "odata-conditions:" + field
+	wireType := inferPaginationType(param.WireName())
+	if paginationTypeIsClass(wireType) {
+		return wireType
+	}
+	// A recognized token on the wire (after, cursor) stays a cursor. An
+	// unrecognized wire name takes the class of the flag (offset → start).
+	if cursorParamCandidates[paginationParamKey(param.WireName())] {
+		return wireType
+	}
+	nameType := inferPaginationType(param.Name)
+	if paginationTypeIsClass(nameType) {
+		return nameType
+	}
+	if nameType != "" {
+		return nameType
+	}
+	return wireType
+}
+
+func paginationTypeIsClass(typ string) bool {
+	return typ == "page" || typ == "offset" || typ == "page_token"
+}
+
+// detectEndpointSyncSort finds a spec-declared ordering that makes an
+// incremental page walk safe to checkpoint at the newest stored record. It
+// intentionally requires both temporal and ascending-order evidence; a plain
+// sort parameter is not enough to prove that a capped sync has a monotonic
+// watermark.
+func detectEndpointSyncSort(endpoint spec.Endpoint) (string, string) {
+	sinceParam, _ := detectEndpointSinceParamAndFormat(endpoint, nil)
+	if sinceParam == "" {
+		return "", ""
+	}
+	sinceField := temporalSinceField(sinceParam)
+	for _, param := range endpoint.Params {
+		if param.PathParam || param.Positional || !isSyncSortParamName(param.Name) {
+			continue
+		}
+		defaultValue, hasDefault := stringParamDefault(param.Default)
+		values := make([]string, 0, len(param.Enum)+1)
+		if hasDefault {
+			values = append(values, defaultValue)
+		}
+		values = append(values, param.Enum...)
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
 			}
+			// The wire value must name the temporal field itself. Prose on the
+			// endpoint or sort parameter cannot prove that a generic value such
+			// as name:asc orders by the field used by the since filter.
+			sortField := temporalSortField(value)
+			if sortField == "" || !describesLastModifiedSort(sortField) || !isAscendingSortValue(value) {
+				continue
+			}
+			if !temporalFieldsMatch(sortField, sinceField) {
+				continue
+			}
+			return param.WireName(), value
 		}
 	}
 	return "", ""
+}
+
+func temporalSinceField(name string) string {
+	normalized := normalizeTemporalFieldName(name)
+	for _, suffix := range []string{"after", "since", "gte", "gt", "lte", "lt"} {
+		if prefix, ok := strings.CutSuffix(normalized, suffix); ok {
+			return prefix
+		}
+	}
+	if normalized == "since" {
+		return ""
+	}
+	return normalized
+}
+
+func temporalSortField(value string) string {
+	parts := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(value)), func(r rune) bool {
+		return r == ':' || r == ',' || r == ' ' || r == '\t'
+	})
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.TrimLeft(parts[0], "+-")
+}
+
+func temporalFieldsMatch(a, b string) bool {
+	a = normalizeTemporalFieldName(a)
+	b = normalizeTemporalFieldName(b)
+	if a == b {
+		return true
+	}
+	for _, suffix := range []string{"at", "date", "time"} {
+		if strings.TrimSuffix(a, suffix) == b || strings.TrimSuffix(b, suffix) == a {
+			return true
+		}
+	}
+	return false
+}
+
+func isSyncSortParamName(name string) bool {
+	switch normalizeTemporalFieldName(name) {
+	case "sort", "sortby", "order", "orderby", "ordering":
+		return true
+	default:
+		return false
+	}
+}
+
+func stringParamDefault(value any) (string, bool) {
+	if value == nil {
+		return "", false
+	}
+	text, ok := value.(string)
+	return text, ok && strings.TrimSpace(text) != ""
+}
+
+func describesLastModifiedSort(text string) bool {
+	return containsAny(text, []string{
+		"updated", "modified", "last changed", "lastchanged", "last_modified", "lastmodified",
+	})
+}
+
+func isAscendingSortValue(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	return lower == "asc" || strings.Contains(lower, "ascending") ||
+		strings.Contains(lower, ":asc") || strings.HasSuffix(lower, "_asc") ||
+		strings.HasPrefix(lower, "+") || strings.Contains(lower, "oldest")
 }
 
 func detectODataConditionsTimestampField(endpoint spec.Endpoint, types map[string]spec.TypeDef) string {
@@ -2642,7 +4178,7 @@ func endpointSupportsPagination(endpoint spec.Endpoint) bool {
 		if param.PathParam || param.Positional {
 			continue
 		}
-		if pageSizeParamCandidates[strings.ToLower(param.Name)] {
+		if isSyncPageSizeParam(param) {
 			return true
 		}
 	}
@@ -2662,10 +4198,18 @@ func applySyncCandidates(syncable map[string]syncableMeta, candidates map[string
 	for _, resourceName := range resourceNames {
 		entries := candidates[resourceName]
 		sort.SliceStable(entries, func(i, j int) bool {
-			if len(entries[i].meta.Path) != len(entries[j].meta.Path) {
-				return len(entries[i].meta.Path) < len(entries[j].meta.Path)
+			iRank := syncCandidateRank(entries[i])
+			jRank := syncCandidateRank(entries[j])
+			if iRank != jRank {
+				return iRank < jRank
 			}
-			return entries[i].meta.Path < entries[j].meta.Path
+			if entries[i].endpointName != entries[j].endpointName {
+				return entries[i].endpointName < entries[j].endpointName
+			}
+			if entries[i].meta.Path != entries[j].meta.Path {
+				return entries[i].meta.Path < entries[j].meta.Path
+			}
+			return entries[i].meta.Method < entries[j].meta.Method
 		})
 		if len(entries) == 0 {
 			continue
@@ -2686,6 +4230,16 @@ func applySyncCandidates(syncable map[string]syncableMeta, candidates map[string
 			addSyncableIfUnique(syncable, name, entry.meta)
 		}
 	}
+}
+
+func syncCandidateRank(candidate syncableCandidate) int {
+	if strings.EqualFold(strings.TrimSpace(candidate.endpointName), "list") {
+		return 0
+	}
+	if candidate.meta.SkipDefaultSync {
+		return 2
+	}
+	return 1
 }
 
 func applyPathDerivedIDFields(syncable map[string]syncableMeta, pathDerivedIDFields map[string]string, types map[string]spec.TypeDef) {
@@ -2901,30 +4455,43 @@ func sortedSyncableResources(m map[string]syncableMeta) []SyncableResource {
 	for i, name := range names {
 		meta := m[name]
 		resources[i] = SyncableResource{
-			Name:                  name,
-			Path:                  meta.Path,
-			Method:                meta.Method,
-			Tier:                  meta.Tier,
-			SkipDefaultSync:       meta.SkipDefaultSync,
-			IDField:               meta.IDField,
-			Critical:              meta.Critical,
-			SinceParam:            meta.SinceParam,
-			SinceParamFormat:      meta.SinceParamFormat,
-			SupportsPagination:    meta.SupportsPagination,
-			PaginationCursorParam: meta.PaginationCursorParam,
-			PaginationCursorType:  meta.PaginationCursorType,
-			PaginationLimitParam:  meta.PaginationLimitParam,
-			PaginationPageSize:    meta.PaginationPageSize,
-			UsesHTMLResponse:      meta.UsesHTMLResponse,
-			HTMLExtract:           meta.HTMLExtract,
-			BodyFields:            meta.BodyFields,
-			IDWalkFilterParam:     meta.IDWalkFilterParam,
-			IDWalkLimitParam:      meta.IDWalkLimitParam,
-			IDWalkPageSize:        meta.IDWalkPageSize,
-			FieldSelector:         meta.FieldSelector,
-			Discriminator:         meta.Discriminator,
-			QueryEntity:           meta.QueryEntity,
-			TenantScopeColumn:     meta.TenantScopeColumn,
+			Name:                     name,
+			Path:                     meta.Path,
+			Method:                   meta.Method,
+			Tier:                     meta.Tier,
+			SkipDefaultSync:          meta.SkipDefaultSync,
+			SkipAutoRefresh:          meta.SkipAutoRefresh,
+			IDField:                  meta.IDField,
+			Critical:                 meta.Critical,
+			SinceParam:               meta.SinceParam,
+			SinceParamFormat:         meta.SinceParamFormat,
+			SupportsPagination:       meta.SupportsPagination,
+			PaginationCursorParam:    meta.PaginationCursorParam,
+			PaginationCursorType:     meta.PaginationCursorType,
+			PaginationNextCursorPath: meta.PaginationNextCursorPath,
+			PaginationLimitParam:     meta.PaginationLimitParam,
+			PaginationPageSize:       meta.PaginationPageSize,
+			PaginationInitialCursor:  meta.PaginationInitialCursor,
+			PaginationSortParam:      meta.PaginationSortParam,
+			PaginationSortValue:      meta.PaginationSortValue,
+			PaginationSortField:      meta.PaginationSortField,
+			ResponseFormat:           meta.ResponseFormat,
+			UsesHTMLResponse:         meta.UsesHTMLResponse,
+			HTMLExtract:              meta.HTMLExtract,
+			BodyFields:               meta.BodyFields,
+			QueryParamDefaults:       meta.QueryParamDefaults,
+			RequiredQueryParams:      dropPathSatisfiedRequiredParams(meta.Path, meta.RequiredQueryParams),
+			HiddenHistoryDefaults:    meta.HiddenHistoryDefaults,
+			IDWalkFilterParam:        meta.IDWalkFilterParam,
+			IDWalkLimitParam:         meta.IDWalkLimitParam,
+			IDWalkPageSize:           meta.IDWalkPageSize,
+			FieldSelector:            meta.FieldSelector,
+			Discriminator:            meta.Discriminator,
+			QueryEntity:              meta.QueryEntity,
+			TenantScopeColumn:        meta.TenantScopeColumn,
+			HydratePath:              meta.HydratePath,
+			HydrateIDParam:           meta.HydrateIDParam,
+			MembershipField:          meta.MembershipField,
 		}
 	}
 	return resources
@@ -3053,10 +4620,31 @@ func mostCommon(counts map[string]int, fallback string) string {
 	best := fallback
 	bestCount := 0
 	for k, v := range counts {
-		if v > bestCount {
+		// Equal counts resolve to the smallest key so the result does not
+		// depend on map iteration order.
+		if v > bestCount || (v == bestCount && v > 0 && k < best) {
 			best = k
 			bestCount = v
 		}
 	}
 	return best
+}
+
+func mostCommonSort(counts map[string]int) (string, string) {
+	best := ""
+	bestCount := 0
+	for key, count := range counts {
+		if count > bestCount || (count == bestCount && count > 0 && (best == "" || key < best)) {
+			best = key
+			bestCount = count
+		}
+	}
+	if best == "" {
+		return "", ""
+	}
+	param, value, ok := strings.Cut(best, "\x00")
+	if !ok {
+		return "", ""
+	}
+	return param, value
 }

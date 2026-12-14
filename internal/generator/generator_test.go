@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -48,6 +51,8 @@ func TestGenerateProjectsCompile(t *testing.T) {
 	mustInclude := []string{
 		"go.mod",
 		"Makefile",
+		".gitignore",
+		".goreleaser.yaml",
 		"AGENTS.md",
 		"CLAUDE.md",
 		"README.md",
@@ -56,8 +61,16 @@ func TestGenerateProjectsCompile(t *testing.T) {
 		"internal/cli/version.go",
 		"internal/cli/which.go",
 		"internal/cli/profile.go",
+		"internal/cli/platform_client.go",
+		"internal/cli/platform_cli_test.go",
+		"internal/cli/platform_window.go",
+		"internal/cli/platform_window_test.go",
 		"internal/cli/feedback.go",
+		"internal/cli/deliver_download_test.go",
+		"internal/cli/deliver_spacefast.go",
+		"internal/cli/deliver_spacefast_test.go",
 		"internal/cli/agent_context.go",
+		"internal/cli/pagecursor.go",
 		"internal/cli/root_test.go",
 		"internal/cli/sync_hint.go",
 		"internal/cli/sync_hint_test.go",
@@ -76,14 +89,34 @@ func TestGenerateProjectsCompile(t *testing.T) {
 		"internal/cliutil/duration_test.go",
 		"internal/cliutil/odata_date.go",
 		"internal/cliutil/odata_date_test.go",
+		"internal/cliutil/query.go",
+		"internal/cliutil/query_test.go",
+		"internal/cliutil/envassign.go",
+		"internal/cliutil/envassign_test.go",
 		"internal/cliutil/cliutil_test.go",
 		"internal/client/client.go",
 		"internal/client/client_test.go",
+		"internal/client/platform_rate_limit_test.go",
 		"internal/client/client_verify_short_circuit_test.go",
 		"internal/config/config.go",
+		"internal/cli/resource_paths.go",
 		"internal/store/extras.go",
+		"internal/platform/profile.go",
+		"internal/platform/perms_unix.go",
+		"internal/platform/perms_windows.go",
+		"internal/platform/gate.go",
+		"internal/platform/metadata.go",
+		"internal/platform/migration.go",
+		"internal/platform/ratelimit.go",
+		"internal/platform/receipt.go",
+		"internal/platform/testdata/receipt-status-golden.json",
+		"internal/platform/doctor.go",
+		"internal/platform/conformance_test.go",
+		"internal/client/platform_budget_test.go",
 		"internal/mcp/bound/bound.go",
 		"internal/mcp/bound/bound_test.go",
+		"internal/mcp/platform_gate.go",
+		"internal/mcp/platform_gate_test.go",
 		"internal/mcp/cobratree/walker.go",
 		"internal/mcp/cobratree/classify.go",
 		"internal/mcp/cobratree/typemap.go",
@@ -91,6 +124,20 @@ func TestGenerateProjectsCompile(t *testing.T) {
 		"internal/mcp/cobratree/shellout_test.go",
 		"internal/mcp/cobratree/cli_path.go",
 		"internal/mcp/cobratree/names.go",
+		"internal/mcp/mirror_property_names_test.go",
+		"internal/cliutil/testenv/testenv.go",
+		"internal/cliutil/testenv/sandbox_unix.go",
+		"internal/cliutil/testenv/sandbox_windows.go",
+		"internal/cliutil/filelock.go",
+		"internal/cliutil/filelock_unix.go",
+		"internal/cliutil/filelock_windows.go",
+		"internal/cliutil/windows_account.go",
+		"internal/cliutil/filelock_test.go",
+		"internal/cliutil/creds_perms_eval.go",
+		"internal/cliutil/darwin_acl.go",
+		"internal/cliutil/darwin_acl_darwin.go",
+		"internal/cliutil/darwin_acl_test.go",
+		"internal/cliutil/darwin_acl_live_test.go",
 	}
 
 	tests := []struct {
@@ -102,9 +149,50 @@ func TestGenerateProjectsCompile(t *testing.T) {
 		// Bump it AND add to mustInclude above when adding always-emitted
 		// templates. Per-spec dynamic files (per-resource command files,
 		// generated tests) account for the difference between fixtures.
-		{name: "stytch", specPath: filepath.Join("..", "..", "testdata", "stytch.yaml"), expectedFiles: 80},
-		{name: "clerk", specPath: filepath.Join("..", "..", "testdata", "clerk.yaml"), expectedFiles: 84},
-		{name: "loops", specPath: filepath.Join("..", "..", "testdata", "loops.yaml"), expectedFiles: 82},
+		// Counts include the default-on learn loop tree + forced store.
+		// +4 vs prior baseline: the read-time creds-perms guard emits 4 auth-gated
+		// files (creds_perms_eval.go, _eval_test.go, _unix.go, _windows.go) for every
+		// token-bearing spec. All three of these fixtures persist a token.
+		// +1 more (A3): config_perms_test.go, the behavioral test proving the
+		// read-time guard is wired into config.Load — also auth-gated, so it lands
+		// for every token-bearing spec.
+		// +1 more (A4): credentials_perms_test.go, the behavioral test proving the
+		// read-time guard is wired into cliutil.LoadCredentials — also auth-gated,
+		// so it lands for every token-bearing spec.
+		// +12: shared platform multitenancy runtime, CLI integration, migration,
+		// receipt goldens, and
+		// black-box/conformance coverage emitted for every printed CLI.
+		// +2: MCP tenant-gate middleware and its single-gate conformance tests.
+		// +1: fail-closed endpoint-budget lookup conformance coverage.
+		// +2: command and MCP platform-window adoption plus conformance tests.
+		// +1: internal/cliutil/testenv, the sandbox helper every emitted test
+		// routes its HOME/USERPROFILE isolation through.
+		// +2: platform-specific private-file permission helpers.
+		// +1: cmd/<cli>-pp-mcp/http_auth_test.go for the HTTP caller-auth contract.
+		// +4: cliutil.WithFileLock (filelock.go + unix/windows + test) so
+		// learn-loop audit/teach.log rotation is cross-process safe.
+		// +1: root .gitignore so local binaries are ignored without hiding cmd/<name>/.
+		// +1: internal/cli/deliver_download_test.go, private download-path coverage.
+		// +1: internal/cli/export_perms_test.go when export is emitted.
+		// +1: internal/mcp/mirror_property_names_test.go, the root-command
+		// property-name grammar check for cobratree mirrors.
+		// +4: store_adopt_{linux,darwin,windows,other}.go. Not always-emitted:
+		// only a local store plus credential auth. All three fixtures qualify.
+		// +2: cliutil.EncodeQuery and its test.
+		// +1: creds_perms_windows_test.go, the Windows SDDL alias resolver
+		// test. Auth-gated, so it lands for every token-bearing spec.
+		// +4: darwin ACL judgment (darwin_acl.go, darwin_acl_darwin.go,
+		// darwin_acl_test.go, darwin_acl_live_test.go). Always emitted:
+		// profile checks exist when auth is none.
+		// +1: cliutil/windows_account.go, the shared Windows SID helpers.
+		// +1: internal/cli/local_data.go, the always-emitted local-data purge.
+		// +2: cliutil.EnvAssignHint and its GOOS test.
+		// +2: internal/cli/deliver_spacefast.go and its test, the always-emitted
+		// spacefast:<name> deliver sink.
+		// +1: internal/cli/pagecursor.go, the single-page cursor helper mcp-sync rewrites.
+		{name: "stytch", specPath: filepath.Join("..", "..", "testdata", "stytch.yaml"), expectedFiles: 199},
+		{name: "clerk", specPath: filepath.Join("..", "..", "testdata", "clerk.yaml"), expectedFiles: 203},
+		{name: "loops", specPath: filepath.Join("..", "..", "testdata", "loops.yaml"), expectedFiles: 200},
 	}
 
 	for _, tt := range tests {
@@ -132,6 +220,7 @@ func TestGenerateProjectsCompile(t *testing.T) {
 
 			runGoCommand(t, outputDir, "mod", "tidy")
 			runGoCommand(t, outputDir, "build", "./...")
+			runGoCommand(t, outputDir, "test", "./internal/platform", "./internal/cli", "./internal/client")
 		})
 	}
 }
@@ -279,7 +368,7 @@ func TestGenerateStreamingWebSocketSurface(t *testing.T) {
 	assert.Contains(t, storeSrc, "func (s *Store) RecordRebaseEvent")
 
 	goMod := readGeneratedFile(t, outputDir, "go.mod")
-	assert.Contains(t, goMod, "github.com/gorilla/websocket")
+	assertFixedWebsocketRequire(t, goMod)
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "test", "./internal/wsclient", "./internal/store", "./internal/cli")
@@ -302,7 +391,7 @@ func TestGenerateCliutilPackage(t *testing.T) {
 
 	// All cliutil files must be emitted.
 	cliutilDir := filepath.Join(outputDir, "internal", "cliutil")
-	for _, name := range []string{"fanout.go", "text.go", "extractnumber.go", "extractnumber_test.go", "cliutil_test.go"} {
+	for _, name := range []string{"fanout.go", "text.go", "extractnumber.go", "extractnumber_test.go", "cliutil_test.go", "query.go", "query_test.go", "filelock.go", "filelock_unix.go", "filelock_windows.go", "windows_account.go", "filelock_test.go", "darwin_acl.go", "darwin_acl_darwin.go", "darwin_acl_test.go", "darwin_acl_live_test.go"} {
 		_, err := os.Stat(filepath.Join(cliutilDir, name))
 		require.NoError(t, err, "expected %s to be emitted", name)
 	}
@@ -325,11 +414,33 @@ func TestGenerateCliutilPackage(t *testing.T) {
 		{"extractnumber.go", "func ExtractInt("},
 		{"jwtshape.go", "func LooksLikeJWT("},
 		{"jwtshape.go", "func FindJWTInCookieJar("},
+		{"query.go", "func EncodeQuery("},
+		{"filelock.go", "func WithFileLock("},
+		{"filelock.go", "func TryWithFileLock("},
+		{"filelock_unix.go", "syscall.LOCK_NB"},
+		{"filelock_windows.go", "golang.org/x/sys/windows"},
+		{"filelock_windows.go", "windows.LockFileEx("},
+		{"filelock_windows.go", "windows.LOCKFILE_FAIL_IMMEDIATELY"},
+		{"filelock_windows.go", "currentUserSID()"},
+		{"windows_account.go", "func currentUserSID("},
+		{"windows_account.go", "func resolveSDDLAlias("},
+		{"darwin_acl.go", "func CheckDarwinPrivateFileACL("},
+		{"darwin_acl.go", "chmod -N"},
+		{"darwin_acl_darwin.go", "unix.SYS_FGETATTRLIST"},
+		{"darwin_acl_darwin.go", "/usr/bin/dsmemberutil"},
+		{"darwin_acl_live_test.go", "func TestDarwinACLLive("},
 	} {
 		data, err := os.ReadFile(filepath.Join(cliutilDir, probe.file))
 		require.NoError(t, err)
 		assert.Contains(t, string(data), probe.snippet, "%s missing %q", probe.file, probe.snippet)
 	}
+
+	winLock, err := os.ReadFile(filepath.Join(cliutilDir, "filelock_windows.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(winLock), "syscall.LockFileEx",
+		"Windows file lock must use golang.org/x/sys/windows, not syscall.LockFileEx")
+	assert.NotContains(t, string(winLock), "func trustCurrentUserSID")
+	assert.NotContains(t, string(winLock), "func trustResolveSDDLAlias")
 
 	textSrc, err := os.ReadFile(filepath.Join(cliutilDir, "text.go"))
 	require.NoError(t, err)
@@ -338,11 +449,11 @@ func TestGenerateCliutilPackage(t *testing.T) {
 
 	cliutilTestSrc, err := os.ReadFile(filepath.Join(cliutilDir, "cliutil_test.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(cliutilTestSrc), "token=abc.def-ghi",
+	assert.Contains(t, string(cliutilTestSrc), "token=your-token-here",
 		"emitted cliutil tests must cover token=<value> credential redaction")
 
 	// The generated cliutil package must compile and its tests must pass.
-	runGoCommand(t, outputDir, "mod", "tidy")
+	requireGeneratedCompiles(t, outputDir)
 	runGoCommand(t, outputDir, "test", "./internal/cliutil/...")
 }
 
@@ -368,6 +479,10 @@ func TestGenerateNoUnscopedStoreOpen(t *testing.T) {
 	apiSpec.Cache.Enabled = true
 	apiSpec.Share.Enabled = true
 	apiSpec.Share.SnapshotTables = []string{"items"}
+	// Post-flip: opt out so this guard keeps covering the non-learn emission
+	// points; the learn path's lazy store.Open opener in root.go is a
+	// deliberate ctx-less telemetry opener, not a regression of this guard.
+	apiSpec.Learn.Disabled = true
 
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
 	gen := New(apiSpec, outputDir)
@@ -459,8 +574,8 @@ func TestGenerateDedupesResourceRegistryMapEntries(t *testing.T) {
 }
 
 // TestGenerate_EmitsReconcile verifies that, for a spec with a single-path-param
-// dependent resource, the generator emits the ReconcilePartition wiring in both
-// store.go and sync.go, and that the generated code compiles successfully.
+// dependent resource, the generator emits ReconcilePartition and ReconcileAll
+// wiring in store.go and sync.go, and that the generated code compiles.
 func TestGenerate_EmitsReconcile(t *testing.T) {
 	t.Parallel()
 	apiSpec := minimalSpec("emits-reconcile")
@@ -490,7 +605,11 @@ func TestGenerate_EmitsReconcile(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, string(storeSrc), "func (s *Store) ReconcilePartition")
+	assert.Contains(t, string(storeSrc), "func (s *Store) ReconcileAll")
 	assert.Contains(t, string(syncSrc), "ReconcilePartition(")
+	assert.Contains(t, string(syncSrc), "ReconcileAll(")
+	assert.Contains(t, string(syncSrc), `"flat_global"`,
+		"no-tenant-scope print must emit a reconcilable whole-table mode")
 	assert.Contains(t, string(syncSrc), "partitionOutcome")
 	assert.Contains(t, string(syncSrc), "reconcile_skipped")
 
@@ -610,10 +729,13 @@ func TestGenerateFreshnessHelperEmitted(t *testing.T) {
 		assert.Contains(t, src, snippet, "auto_refresh.go missing %q", snippet)
 	}
 	optOutIndex := strings.Index(src, "env_opt_out")
+	openROIndex := strings.Index(src, "store.OpenReadOnlyContext(ctx, dbPath)")
 	openStoreIndex := strings.Index(src, "store.OpenWithContext(ctx, dbPath)")
 	require.NotEqual(t, -1, optOutIndex, "auto_refresh.go must report env opt-out")
+	require.NotEqual(t, -1, openROIndex, "auto_refresh.go must probe the store read-only before migrating")
 	require.NotEqual(t, -1, openStoreIndex, "auto_refresh.go must open the store after opt-out checks")
-	assert.Less(t, optOutIndex, openStoreIndex, "env opt-out must be checked before opening/migrating the store")
+	assert.Less(t, optOutIndex, openROIndex, "env opt-out must be checked before opening/migrating the store")
+	assert.Less(t, openROIndex, openStoreIndex, "freshness check must use OpenReadOnly before a write-open for refresh")
 
 	// auto_refresh_test.go covers the structured cache_warning emitter so a
 	// Go syntax error in auto_refresh_test.go.tmpl is caught at generation
@@ -753,11 +875,139 @@ func TestGenerateShareEmittedWhenEnabled(t *testing.T) {
 	assert.Contains(t, string(rootSrc), "rootCmd.AddCommand(newShareCmd(flags))",
 		"root.go must register newShareCmd when share is enabled")
 
+	// Security hardening: the share command tree and every subcommand are
+	// hidden from the MCP surface so an MCP client cannot drive git export or
+	// subscribe to an attacker-chosen remote.
+	shareCmdsStr := string(data)
+	assert.GreaterOrEqual(t, strings.Count(shareCmdsStr, `"mcp:hidden": "true"`), 5,
+		"share parent and all four subcommands must carry mcp:hidden")
+
+	// Security hardening: the share git/path layer must validate option-like
+	// values, pass end-of-options separators to git, and confine manifest
+	// table files and names.
+	shareSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "share", "share.go"))
+	require.NoError(t, err)
+	for _, snippet := range []string{
+		"func (o Options) validate() error",
+		`"clone", "--", opts.Remote, opts.RepoPath`,
+		"filepath.IsLocal(relPath)",
+		"isSnapshotTable(table.Name)",
+	} {
+		assert.Contains(t, string(shareSrc), snippet, "share.go missing hardening %q", snippet)
+	}
+
 	// The generated share package tests must compile and pass; this is
 	// the round-trip safety net for the Unit 5 contract.
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "build", "./...")
 	runGoCommand(t, outputDir, "test", "./internal/share/...")
+
+	// With no share.default_repo there is no remote: subscribe refuses and
+	// the caller cannot supply one.
+	binaryPath := filepath.Join(outputDir, naming.CLI(apiSpec.Name))
+	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/"+naming.CLI(apiSpec.Name))
+	env := shareDecoyEnv(t)
+	out, err := runGeneratedCLI(t, binaryPath, env, "share", "subscribe", "--repo", filepath.Join(t.TempDir(), "sub"))
+	require.Error(t, err, out)
+	assert.Contains(t, out, "generated without share.default_repo")
+	out, err = runGeneratedCLI(t, binaryPath, env, "share", "subscribe", "--remote", "https://example.invalid/x.git")
+	require.Error(t, err, out)
+	assert.Contains(t, out, "unknown flag: --remote")
+}
+
+// TestGenerateSharePinsRemoteToDefaultRepo drives a share-enabled binary whose
+// spec names a default repo (a local bare repo here): publish and subscribe take
+// no --remote, publish pushes to the default repo, subscribe hydrates from it,
+// and a --repo checkout whose origin is any other remote is refused before git
+// fetches or pushes.
+func TestGenerateSharePinsRemoteToDefaultRepo(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	work := t.TempDir()
+	pinned := filepath.Join(work, "pinned.git")
+	gitInWork := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = work
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitInWork("init", "--bare", pinned)
+
+	apiSpec, err := spec.Parse(filepath.Join("..", "..", "testdata", "stytch.yaml"))
+	require.NoError(t, err)
+	apiSpec.Cache = spec.CacheConfig{Enabled: true, StaleAfter: "6h"}
+	apiSpec.Share = spec.ShareConfig{
+		Enabled:        true,
+		SnapshotTables: []string{"users", "sync_state"},
+		DefaultRepo:    pinned,
+	}
+
+	outputDir, binaryPath := buildGeneratedBinary(t, apiSpec)
+	shareSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "share", "share.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(shareSrc), fmt.Sprintf("const DefaultRemote = %q", pinned))
+	cmdSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "share_commands.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(cmdSrc), `"remote", `, "share commands must not register a --remote flag")
+
+	env := shareDecoyEnv(t)
+	for _, sub := range []string{"publish", "subscribe"} {
+		out, err := runGeneratedCLI(t, binaryPath, env, "share", sub, "--remote", filepath.Join(work, "other.git"))
+		require.Error(t, err, out)
+		assert.Contains(t, out, "unknown flag: --remote", "share %s must not accept a caller-supplied remote", sub)
+	}
+
+	// A --repo checkout whose origin is some other remote is refused.
+	other := filepath.Join(work, "other.git")
+	gitInWork("init", "--bare", other)
+	foreign := filepath.Join(work, "foreign")
+	gitInWork("clone", "--", other, foreign)
+	out, err := runGeneratedCLI(t, binaryPath, env, "share", "publish", "--repo", foreign)
+	require.Error(t, err, out)
+	assert.Contains(t, out, "not the pinned remote")
+	refs := exec.Command("git", "--git-dir", other, "for-each-ref")
+	refsOut, err := refs.CombinedOutput()
+	require.NoError(t, err, string(refsOut))
+	assert.Empty(t, strings.TrimSpace(string(refsOut)), "nothing may be pushed to a remote other than the pinned one")
+
+	// publish clones the pinned default repo and pushes the snapshot to it.
+	out, err = runGeneratedCLI(t, binaryPath, env, "share", "publish", "--repo", filepath.Join(work, "pub"))
+	require.NoError(t, err, out)
+	assert.Contains(t, out, pinned)
+	manifest := exec.Command("git", "--git-dir", pinned, "show", "main:manifest.json")
+	manifestOut, err := manifest.CombinedOutput()
+	require.NoError(t, err, string(manifestOut))
+	assert.Contains(t, string(manifestOut), naming.CLI(apiSpec.Name))
+
+	// subscribe hydrates from the same pinned remote.
+	out, err = runGeneratedCLI(t, binaryPath, env, "share", "subscribe", "--repo", filepath.Join(work, "sub"))
+	require.NoError(t, err, out)
+	assert.Contains(t, out, pinned)
+}
+
+// shareDecoyEnv returns an environment whose home and XDG dirs point at a
+// fresh temp dir and whose git identity is fixed, so share commands run by a
+// generated binary never touch the real profile.
+func shareDecoyEnv(t *testing.T) []string {
+	t.Helper()
+	home := t.TempDir()
+	return append(os.Environ(),
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
+		"XDG_STATE_HOME="+filepath.Join(home, ".local", "state"),
+		"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
 }
 
 // TestGenerateShareSkippedWhenDisabled confirms share is not emitted for
@@ -832,6 +1082,7 @@ func TestGenerateAgentContextCommand(t *testing.T) {
 		"agentContextSchemaVersion",
 		`"schema_version"`,
 		"collectAgentCommands",
+		"Runnable: sub.Runnable()",
 		`"pretty"`,
 	} {
 		assert.Contains(t, src, snippet, "agent_context.go missing %q", snippet)
@@ -1207,7 +1458,7 @@ func TestGenerateBearerRefreshDoctorCommand(t *testing.T) {
 	configContent := string(configGo)
 	assert.Regexp(t, `\bBearerTokenRefreshedAt\s+time\.Time\b`, configContent)
 	assert.Contains(t, configContent, "func (c *Config) SaveBearerToken(")
-	assert.Contains(t, configContent, `c.AuthSource = "bearer_refresh"`)
+	assert.Contains(t, configContent, `c.stampAuthSourceExact("bearer_refresh")`)
 	assert.Contains(t, configContent, "c.RefreshbearerPublicBearer = \"\"")
 
 	readme, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
@@ -1323,7 +1574,7 @@ func TestGenerateComposedApiKeyPlusBearerEmitsAdditionalHeader(t *testing.T) {
 	configSrc := string(configBytes)
 	assert.Regexp(t, `StAppKey\s+string`, configSrc,
 		"Config struct must carry a field for the sibling apiKey env var")
-	assert.Contains(t, configSrc, `os.Getenv("ST_APP_KEY")`,
+	assert.Contains(t, configSrc, `cliutil.EnvOverride("ST_APP_KEY")`,
 		"Load() must read ST_APP_KEY from env")
 	assert.Contains(t, configSrc, `cfg.StAppKey = v`,
 		"Load() must assign ST_APP_KEY into the Config field")
@@ -1337,12 +1588,22 @@ func TestGenerateComposedApiKeyPlusBearerEmitsAdditionalHeader(t *testing.T) {
 	doctorBytes, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "doctor.go"))
 	require.NoError(t, err)
 	doctorSrc := string(doctorBytes)
-	assert.Contains(t, doctorSrc, `recordAdditionalAuthEnv("ST_APP_KEY", configuredValue)`,
+	assert.Contains(t, doctorSrc, `recordAdditionalAuthEnv("ST_APP_KEY", configuredValue, true)`,
 		"doctor must check the sibling apiKey env var")
 	assert.Contains(t, doctorSrc, `configuredValue = cfg.StAppKey`,
 		"doctor must accept sibling apiKey credentials from config files")
-	assert.Contains(t, doctorSrc, `} else if authConfigured {`,
-		"doctor must apply the config fallback consistently for sibling apiKey credentials")
+	assert.Contains(t, doctorSrc, `if os.Getenv(name) != "" || configuredValue != "" {`,
+		"doctor must treat a missing additional required auth var as missing even when the primary token is configured")
+	assert.NotContains(t, doctorSrc, `} else if authConfigured {
+					authSource, _ := report["auth_source"].(string)
+					if authSource == "" {
+						authSource = "config"
+					}
+					authEnvInfo = append(authEnvInfo, "credentials available from "+authSource)
+				} else {
+					authEnvRequiredMissing = append(authEnvRequiredMissing, name)
+				}`,
+		"primary-token coverage must not excuse a missing additional required auth variable")
 	assert.Contains(t, doctorSrc, `OK %d/%d available", len(authEnvSet), 3`,
 		"doctor must include sibling apiKey credentials in the env-var count")
 
@@ -1357,6 +1618,7 @@ func TestGenerateComposedApiKeyPlusBearerEmitsAdditionalHeader(t *testing.T) {
 	mcpSrc := string(mcpBytes)
 	assert.Contains(t, mcpSrc, `"ST_APP_KEY"`,
 		"MCP context must expose sibling apiKey credentials to agents")
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGenerateComposedHeaderApiKeyDerivesMissingSiblingEnvVar(t *testing.T) {
@@ -1406,7 +1668,7 @@ paths:
 	require.NoError(t, err)
 	configSrc := string(configBytes)
 	assert.Regexp(t, `DispatchStAppKey\s+string`, configSrc)
-	assert.Contains(t, configSrc, `os.Getenv("DISPATCH_ST_APP_KEY")`)
+	assert.Contains(t, configSrc, `cliutil.EnvOverride("DISPATCH_ST_APP_KEY")`)
 	assert.Contains(t, configSrc, `cfg.DispatchStAppKey = v`)
 
 	clientBytes, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
@@ -1465,7 +1727,7 @@ paths:
 	configSrc := string(configBytes)
 	assert.Regexp(t, `TrelloToken\s+string`, configSrc,
 		"Config struct must carry a field for the sibling query apiKey env var")
-	assert.Contains(t, configSrc, `os.Getenv("TRELLO_TOKEN")`,
+	assert.Contains(t, configSrc, `cliutil.EnvOverride("TRELLO_TOKEN")`,
 		"Load() must read TRELLO_TOKEN from env")
 	assert.Contains(t, configSrc, `cfg.TrelloToken = v`,
 		"Load() must assign TRELLO_TOKEN into the Config field")
@@ -1483,7 +1745,7 @@ paths:
 	doctorBytes, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "doctor.go"))
 	require.NoError(t, err)
 	doctorSrc := string(doctorBytes)
-	assert.Contains(t, doctorSrc, `recordAdditionalAuthEnv("TRELLO_TOKEN", configuredValue)`,
+	assert.Contains(t, doctorSrc, `recordAdditionalAuthEnv("TRELLO_TOKEN", configuredValue, true)`,
 		"doctor must check the sibling query apiKey env var")
 	assert.Contains(t, doctorSrc, `OK %d/%d available", len(authEnvSet), 2`,
 		"doctor must include sibling query apiKey credentials in the env-var count")
@@ -1619,6 +1881,14 @@ func TestGenerateOAuth2ClientCredentialsAuthTemplate(t *testing.T) {
 		"client-id defaults to first env var")
 	assert.Contains(t, body, `os.Getenv("CCGRANT_SECRET_KEY")`,
 		"client-secret defaults to second env var")
+	assert.Contains(t, body, `clientIDFromFlag := clientID != ""`,
+		"auth login captures flag provenance before env fallback")
+	assert.Contains(t, body, `clientSecretFromFlag := clientSecret != ""`,
+		"auth login captures secret flag provenance before env fallback")
+	assert.Less(t, strings.Index(body, `clientIDFromFlag := clientID != ""`), strings.Index(body, `os.Getenv("CCGRANT_API_KEY")`),
+		"flag provenance must be captured before the env fallback overwrites clientID")
+	assert.Contains(t, body, `cfg.MarkCredentialsExplicit(clientIDFromFlag, clientSecretFromFlag)`,
+		"auth login declares explicit credentials before SaveTokens")
 	// Verify-env short-circuit is present so the side-effect classifier
 	// doesn't false-positive during shipcheck.
 	assert.Contains(t, body, `cliutil.IsVerifyEnv()`,
@@ -1705,11 +1975,11 @@ func TestGenerateOAuth2LoginVerifyEnvShortCircuitBeforeBrowserLaunch(t *testing.
 	require.NoError(t, err)
 	body := string(authBytes)
 
-	verifyIdx := strings.Index(body, "if cliutil.IsVerifyEnv() {")
+	verifyIdx := strings.Index(body, "dryRunOK(flags) || requiredInputWaived()")
 	wouldLaunchIdx := strings.Index(body, `fmt.Fprintf(w, "would launch: %s\n",`)
 	openBrowserIdx := strings.Index(body, "openBrowser(fullURL)")
 	listenIdx := strings.Index(body, `net.Listen("tcp"`)
-	require.NotEqual(t, -1, verifyIdx, "oauth2 login must short-circuit in verify mode")
+	require.NotEqual(t, -1, verifyIdx, "oauth2 login must short-circuit in verify mode and on --dry-run")
 	require.NotEqual(t, -1, wouldLaunchIdx, "oauth2 login verify short-circuit must print launch URL")
 	require.NotEqual(t, -1, openBrowserIdx, "oauth2 login should still launch browser outside verify mode")
 	require.NotEqual(t, -1, listenIdx, "oauth2 login binds a callback listener outside verify mode")
@@ -1847,13 +2117,31 @@ func TestGenerateOAuth2DeviceCodeAuth(t *testing.T) {
 	assert.Contains(t, authGo, `fmt.Fprintln(w, "  deviceauth-pp-cli auth poll")`, "headless login resumes without exposing the raw device_code")
 	assert.NotContains(t, authGo, `auth poll --device-code`, "raw device_code must not be printed into shell commands")
 	assert.Contains(t, authGo, `cfg.AuthHeaderVal = ""`, "OAuth token saves must clear stale manual auth headers")
+	assert.Contains(t, authGo, `w = cmd.ErrOrStderr()`, "machine-mode device login progress must not corrupt the JSON failure envelope")
 	assert.Contains(t, authGo, `deviceAuthorizationURL := cfg.DeviceAuthorizationURL`, "login honors device endpoint overrides")
 	assert.Contains(t, authGo, `"https://login.example.com/device"`, "login falls back to the configured device endpoint")
 	assert.Contains(t, authGo, `"public-client-id"`, "login uses the spec default client id")
 	assert.Contains(t, authGo, `os.Getenv("DEVICEAUTH_CLIENT_ID")`, "client id can be overridden by env var")
+	assert.Contains(t, authGo, `clientIDFromFlag := clientID != ""`, "auth login captures flag provenance before env fallback")
+	assert.Less(t, strings.Index(authGo, `clientIDFromFlag := clientID != ""`), strings.Index(authGo, `os.Getenv("DEVICEAUTH_CLIENT_ID")`),
+		"flag provenance must be captured before the env fallback overwrites clientID")
+	assert.Contains(t, authGo, `cfg.MarkCredentialsExplicit(clientIDFromFlag, false)`,
+		"auth login declares explicit client ID before SaveTokens")
+	assert.Contains(t, authGo, `ClientIDFromFlag: clientIDFromFlag,`,
+		"deferred device-code state keeps flag provenance for auth poll")
+	assert.Contains(t, authGo, `cfg.MarkCredentialsExplicit(state.ClientIDFromFlag, false)`,
+		"auth poll reapplies login flag provenance before SaveTokens")
 	assert.Contains(t, authGo, `cliutil.IsVerifyEnv()`, "login and refresh short-circuit in verify mode")
+	assert.Equal(t, 3, strings.Count(authGo, "return authTransportErr(err)"),
+		"device poll and refresh must classify a plaintext credential refusal as a config error")
+	assert.Equal(t, 3, strings.Count(authGo, "flags.oauthHTTPClient(cfg)"),
+		"device login, poll, and refresh must build the trust-aware token client")
+	assert.NotContains(t, oauthGo, "http.DefaultClient")
+	assert.Contains(t, oauthGo, "oauth http client is required")
 	assert.Contains(t, authGo, `Annotations: map[string]string{"mcp:hidden": "true"}`, "interactive auth commands stay out of MCP")
 	assert.Contains(t, oauthGo, `const DeviceCodeGrant = "urn:ietf:params:oauth:grant-type:device_code"`)
+	assert.Contains(t, oauthGo, "cliutil.OAuthTokenHTTPClient(httpClient).Do(req)",
+		"device-code token POSTs must use the same-origin token client")
 	assert.Contains(t, oauthGo, `case "slow_down":`, "poller handles slow_down backoff")
 	assert.Contains(t, configGo, `if c.AccessToken != ""`, "config auth uses stored OAuth access token")
 	assert.Contains(t, configGo, `DeviceAuthorizationURL string`, "config supports device endpoint overrides")
@@ -2010,7 +2298,7 @@ func TestGenerateOAuth2ClientCredentialsClientRefresh(t *testing.T) {
 	body := string(clientBytes)
 	mintBlock := generatedSourceBlock(t, body, "func (c *Client) mintClientCredentials", "func (c *Client) refreshAccessToken")
 
-	assert.Contains(t, body, "func needsClientCredentialsMint",
+	assert.Contains(t, body, "func (c *Client) needsClientCredentialsMint",
 		"client_credentials spec emits the safety-window helper")
 	assert.Contains(t, body, "func resolveClientCredentials",
 		"client_credentials spec emits the env-var-fallback resolver")
@@ -2024,22 +2312,32 @@ func TestGenerateOAuth2ClientCredentialsClientRefresh(t *testing.T) {
 		"refresh path must not send client_secret in the form body")
 	assert.Contains(t, mintBlock, "req.SetBasicAuth(clientID, clientSecret)",
 		"refresh path authenticates the token request via HTTP Basic")
+	assert.Contains(t, mintBlock, "cliutil.OAuthTokenHTTPClient(c.HTTPClient).Do(req)",
+		"token mint must use the same-origin token client, not the shared API client")
+	assert.NotContains(t, mintBlock, "c.HTTPClient.Do(req)",
+		"token mint must not follow the shared API CheckRedirect policy")
 	assert.Contains(t, mintBlock, "req.Header.Set(\"User-Agent\", resolveClientCredentialsUserAgent())",
 		"refresh path sets a descriptive user agent")
 	assert.Contains(t, body, `"https://api.example.com/oauth/token"`,
 		"mint POSTs to the spec's TokenURL")
-	assert.Contains(t, body, "time.Until(cfg.TokenExpiry) < 60*time.Second",
+	assert.Contains(t, body, "const tokenRefreshSkew = 60 * time.Second",
 		"60-second proactive refresh window")
+	assert.Contains(t, body, "return accessTokenNearExpiry(cfg.TokenExpiry)",
+		"client_credentials mint shares the auth-code refresh window")
 	assert.Contains(t, body, `os.Getenv("CCCLIENT_API_KEY")`,
 		"client-id resolver falls back to first env var")
 	assert.Contains(t, body, `os.Getenv("CCCLIENT_SECRET_KEY")`,
 		"client-secret resolver falls back to second env var")
 	assert.Contains(t, body, "ccMu *sync.Mutex",
 		"client_credentials spec emits a shared mutex to serialize concurrent mints")
-	assert.Contains(t, body, "ccMu:       &sync.Mutex{}",
+	assert.Contains(t, body, "ccMu:                  &sync.Mutex{}",
 		"client_credentials spec initializes the shared mint mutex")
+	assert.Contains(t, body, "ccMintedUnknownExpiry: &atomic.Bool{}",
+		"client_credentials spec initializes the shared unknown-expiry cap")
 	assert.Contains(t, body, "c.ccMu.Lock()",
-		"authHeader takes the mint mutex before re-checking the window")
+		"client_credentials mint and header read share ccMu")
+	assert.Contains(t, body, "!c.DryRun && c.needsClientCredentialsMint()",
+		"--dry-run must not mint a client-credentials token")
 }
 
 func TestGenerateOAuth2AuthorizationCodeClientRefreshUnchanged(t *testing.T) {
@@ -2078,6 +2376,8 @@ func TestGenerateOAuth2AuthorizationCodeClientRefreshUnchanged(t *testing.T) {
 
 	assert.Contains(t, body, `"grant_type":    {"refresh_token"}`,
 		"authorization_code spec keeps refresh_token grant in refresh path")
+	assert.Contains(t, body, "cliutil.OAuthTokenHTTPClient(c.HTTPClient).Do(req)",
+		"token refresh must use the same-origin token client, not the shared API client")
 	assert.NotContains(t, body, "func mintClientCredentials",
 		"authorization_code spec must NOT emit client_credentials helpers")
 	assert.NotContains(t, body, "func needsClientCredentialsMint",
@@ -2422,6 +2722,7 @@ func TestGenerateHTTPBasicAuthAllowsOptionalBlankPasswordAndSetCredentials(t *te
 	require.Contains(t, authSrc, `"set-credentials <username> [password]"`)
 	require.Contains(t, authSrc, `requires 1 or 2 args: <username> [password]`)
 	require.NotContains(t, authSrc, "cmd.AddCommand(newAuthSetTokenCmd(flags))")
+	require.NotContains(t, authSrc, "func newAuthSetTokenCmd")
 
 	const inlineTest = `package config
 
@@ -2473,26 +2774,89 @@ func countFiles(t *testing.T, root string) int {
 
 func runGoCommand(t *testing.T, dir string, args ...string) {
 	t.Helper()
+	runGoCommandWithEnv(t, dir, nil, args...)
+}
+
+func runGoCommandWithEnv(t *testing.T, dir string, extraEnv []string, args ...string) {
+	t.Helper()
 	if testing.Short() && len(args) > 0 && (args[0] == "build" || args[0] == "test") {
 		t.Skip("generated CLI compile tests run in the full generated-test CI lane")
 	}
-	runGoCommandRequired(t, dir, args...)
+	output, err := runGoCommandOutputWithEnv(t, dir, extraEnv, args...)
+	require.NoError(t, err, output)
 }
 
 func requireGeneratedCompiles(t *testing.T, dir string) {
 	t.Helper()
+	requireGeneratedCompilesWithEnv(t, dir, nil)
+}
+
+func requireGeneratedCompilesWithEnv(t *testing.T, dir string, extraEnv []string) {
+	t.Helper()
 	// No-op in this test harness; module resolution is exercised via -mod=mod.
-	runGoCommand(t, dir, "mod", "tidy")
-	runGoCommand(t, dir, "build", "./...")
+	runGoCommandWithEnv(t, dir, extraEnv, "mod", "tidy")
+	runGoCommandWithEnv(t, dir, extraEnv, "build", "./...")
+}
+
+const go127Toolchain = "go1.27.0"
+
+var (
+	go127Once   sync.Once
+	go127Avail  bool
+	go127Reason string
+)
+
+func go127ToolchainAvailable(t *testing.T) bool {
+	t.Helper()
+	go127Once.Do(func() {
+		cmd := exec.Command("go", "version")
+		cmd.Env = append(os.Environ(), "GOTOOLCHAIN="+go127Toolchain)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			go127Reason = strings.TrimSpace(string(out) + " " + err.Error())
+			return
+		}
+		go127Avail = strings.Contains(string(out), "go1.27")
+		if !go127Avail {
+			go127Reason = strings.TrimSpace(string(out))
+		}
+	})
+	if !go127Avail && go127Reason != "" {
+		t.Logf("Go 1.27 toolchain unavailable: %s", go127Reason)
+	}
+	return go127Avail
+}
+
+func requireGeneratedCompilesGo127(t *testing.T, dir string) {
+	t.Helper()
+	if !go127ToolchainAvailable(t) {
+		t.Skip("Go 1.27 toolchain not available to typecheck enetx/http2's go1.27-tagged source")
+	}
+	requireGeneratedCompilesWithEnv(t, dir, []string{"GOTOOLCHAIN=" + go127Toolchain})
 }
 
 func runGoCommandRequired(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	output, err := runGoCommandOutput(t, dir, args...)
+	require.NoError(t, err, output)
+}
+
+// runGoCommandOutput runs a go command in a generated module and hands
+// back its combined output and exit status. Callers that expect the
+// command to fail use this directly; runGoCommandRequired wraps it for
+// the usual must-succeed case.
+func runGoCommandOutput(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	return runGoCommandOutputWithEnv(t, dir, nil, args...)
+}
+
+func runGoCommandOutputWithEnv(t *testing.T, dir string, extraEnv []string, args ...string) (string, error) {
 	t.Helper()
 
 	// Generated-project compile tests exercise module resolution via -mod=mod;
 	// production Validate still owns the go mod tidy quality gate.
 	if len(args) >= 2 && args[0] == "mod" && args[1] == "tidy" {
-		return
+		return "", nil
 	}
 	if len(args) > 0 && (args[0] == "build" || args[0] == "test") {
 		args = append([]string{args[0], "-mod=mod"}, args[1:]...)
@@ -2500,11 +2864,43 @@ func runGoCommandRequired(t *testing.T, dir string, args ...string) {
 
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
-	cacheDir, err := goBuildCacheDir(dir)
-	require.NoError(t, err)
-	cmd.Env = append(os.Environ(), "GOCACHE="+cacheDir)
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	var output []byte
+	err := withGoBuildCache(dir, func(cacheDir string) error {
+		cmd.Env = append(os.Environ(), "GOCACHE="+cacheDir)
+		cmd.Env = append(cmd.Env, sandboxHomeEnv(t)...)
+		cmd.Env = append(cmd.Env, extraEnv...)
+		var runErr error
+		output, runErr = cmd.CombinedOutput()
+		return runErr
+	})
+	return string(output), err
+}
+
+// sandboxHomeEnv points a generated module's test run at a throwaway
+// home. Emitted tests resolve user directories from HOME on Unix and
+// USERPROFILE on Windows, so a run that inherits the real values reads
+// and writes the operator's own config, state, and data dirs. GOPATH
+// and GOMODCACHE stay on their real values: relocating them would
+// re-download the module cache on every case.
+func sandboxHomeEnv(t *testing.T) []string {
+	t.Helper()
+	home := t.TempDir()
+	env := []string{"HOME=" + home, "USERPROFILE=" + home}
+	for _, name := range []string{"GOPATH", "GOMODCACHE"} {
+		if value := goEnvValue(t, name); value != "" {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
+}
+
+func goEnvValue(t *testing.T, name string) string {
+	t.Helper()
+	out, err := exec.Command("go", "env", name).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func runGeneratedBinary(t *testing.T, binaryPath string, args ...string) (string, string) {
@@ -2522,14 +2918,17 @@ func runGeneratedBinary(t *testing.T, binaryPath string, args ...string) (string
 // --- Unit 1: Template Regression Tests ---
 
 func TestGenerateWithNoAuth(t *testing.T) {
-	t.Parallel()
+	// Validate runs the generated module's quality gates. Live govulncheck is
+	// skipped unless PP_LIVE_GOVULNCHECK=1, but go test, vet, and build still
+	// spawn real toolchain processes. Keep this test serial so those processes
+	// do not race the other generated-module tests.
 
 	apiSpec := &spec.APISpec{
 		Name:    "noauth",
 		Version: "0.1.0",
 		BaseURL: "https://api.example.com",
 		Auth: spec.AuthConfig{
-			Type:    "",
+			Type:    "none",
 			EnvVars: nil,
 		},
 		Config: spec.ConfigSpec{
@@ -2607,7 +3006,7 @@ func TestGenerate403HintsFollowAuthMode(t *testing.T) {
 				want: []string{
 					"Your credentials are valid but lack access",
 					"Check that your credentials have the required permissions and match the API's expected auth scheme.",
-					`Set your API key with: export MYAPI_TOKEN=\"your-token-here\"`,
+					`"Set your API key with: "+cliutil.EnvAssignHint(true, "MYAPI_TOKEN", "your-token-here")`,
 				},
 				reject: []string{"This API is configured without credentials"},
 			},
@@ -2615,7 +3014,7 @@ func TestGenerate403HintsFollowAuthMode(t *testing.T) {
 				want: []string{
 					"your credentials are valid but lack access",
 					"match the API's expected auth scheme",
-					`Set your API key with: export MYAPI_TOKEN=\"your-token-here\"`,
+					`"Set your API key with: " + cliutil.EnvAssignHint(true, "MYAPI_TOKEN", "your-token-here")`,
 				},
 				reject: []string{"this API is configured without credentials"},
 			},
@@ -2627,17 +3026,19 @@ func TestGenerate403HintsFollowAuthMode(t *testing.T) {
 				EnvVars: []string{"MYAPI_TOKEN"},
 			},
 			helpers: snippetCheck{
-				want: []string{"Your token may lack required scopes", "auth login"},
+				want: []string{"Your token may lack required scopes", "auth setup"},
 				reject: []string{
 					"This API is configured without credentials",
 					"Check that your API key has the required permissions",
+					"auth login",
 				},
 			},
 			mcp: snippetCheck{
-				want: []string{"your token may lack required scopes", "auth login"},
+				want: []string{"your token may lack required scopes", "auth setup"},
 				reject: []string{
 					"this API is configured without credentials",
 					"your credentials are valid but lack access",
+					"auth login",
 				},
 			},
 		},
@@ -2695,21 +3096,92 @@ func TestGenerateBrowserChromeTransport(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(gomod), "go "+currentGoDirectiveVersion()+"\n")
 	assert.Contains(t, string(gomod), "toolchain "+currentGoToolchainVersion())
-	assert.Contains(t, string(gomod), "github.com/enetx/surf")
+	assert.Contains(t, string(gomod), "github.com/refraction-networking/utls "+chromeUTLSVersion)
+	assert.NotContains(t, string(gomod), "github.com/enetx/")
+	assert.NotContains(t, string(gomod), "github.com/quic-go/quic-go")
 
-	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
-	require.NoError(t, err)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
-	assert.Contains(t, string(clientGo), "Impersonate()")
-	assert.Contains(t, string(clientGo), "Chrome()")
-	assert.Contains(t, string(clientGo), "ForceHTTP2()")
-	assert.NotContains(t, string(clientGo), "ForceHTTP3()")
+	clientGo := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
+	assert.NotContains(t, clientGo, "github.com/enetx/")
+	assert.Contains(t, clientGo, "return chromeClient(timeout, jar, resolved)")
+
+	chromeGo := readGeneratedFile(t, outputDir, "internal", "client", "chrome.go")
+	assert.Contains(t, chromeGo, `chromeALPN = []string{"h2", "http/1.1"}`)
+	assert.Contains(t, chromeGo, "chromeHeaderTripper{")
+	assert.Contains(t, chromeGo, "context.AfterFunc")
+	assert.Contains(t, chromeGo, "httpproxy.FromEnvironment()")
+	assert.Contains(t, chromeGo, `case "http", "https":`)
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome_h3.go"))
+
+	profileGo := readGeneratedFile(t, outputDir, "internal", "client", "chrome_profile.go")
+	assert.Contains(t, profileGo, "utls.HelloChrome_Auto")
+	assert.Contains(t, profileGo, `chromeMajor = "145"`)
+	assert.Contains(t, profileGo, `Chrome/" + chromeMajor + ".0.0.0`)
+	assert.Contains(t, profileGo, `{name: "Accept", value: chromeAccept}`)
 
 	readme, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
 	require.NoError(t, err)
 	assert.Contains(t, string(readme), "Chrome-compatible HTTP transport")
-	// The H3 sibling below compiles the same surf-backed client path; this
-	// test stays focused on the non-H3 rendering branch.
+	assert.NotContains(t, string(readme), "Surf")
+
+	requireGeneratedCompiles(t, outputDir)
+	requireGeneratedCompilesGo127(t, outputDir)
+}
+
+const chromeUTLSVersion = "v1.8.2"
+
+func TestPrintedChromeModulesBanEnetx(t *testing.T) {
+	t.Parallel()
+
+	banned := []string{"github.com/enetx/surf", "github.com/enetx/g", "github.com/enetx/http", "github.com/enetx/http2", "github.com/enetx/http3"}
+	for _, tc := range []struct {
+		name      string
+		transport string
+		wantQUIC  bool
+	}{
+		{name: "h2", transport: spec.HTTPTransportBrowserChromeH2},
+		{name: "h3", transport: spec.HTTPTransportBrowserChromeH3, wantQUIC: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			apiSpec := minimalSpec("banenetx" + tc.name)
+			apiSpec.BaseURL = "https://www.example.com"
+			apiSpec.Auth = spec.AuthConfig{Type: "none"}
+			apiSpec.HTTPTransport = tc.transport
+			outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+			require.NoError(t, New(apiSpec, outputDir).Generate())
+
+			require.NoError(t, filepath.WalkDir(outputDir, func(path string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				if filepath.Ext(path) != ".go" && filepath.Base(path) != "go.mod" {
+					return nil
+				}
+				content, readErr := os.ReadFile(path)
+				if readErr != nil {
+					return readErr
+				}
+				for _, mod := range banned {
+					assert.NotContains(t, string(content), mod, path)
+				}
+				return nil
+			}))
+
+			gomod := readGeneratedFile(t, outputDir, "go.mod")
+			assert.Equal(t, tc.wantQUIC, strings.Contains(gomod, "github.com/quic-go/quic-go v0.60.0\n"), gomod)
+
+			if testing.Short() {
+				t.Skip("dependency graph resolution runs in the full generated-test CI lane")
+			}
+			deps, err := runGoCommandOutput(t, outputDir, "list", "-mod=mod", "-deps", "./...")
+			require.NoError(t, err, deps)
+			for _, mod := range banned {
+				assert.NotContains(t, deps, mod)
+			}
+			assert.Equal(t, tc.wantQUIC, strings.Contains(deps, "github.com/quic-go/quic-go"))
+			assert.Contains(t, deps, "github.com/refraction-networking/utls")
+		})
+	}
 }
 
 func TestGenerateBrowserChromeH3Transport(t *testing.T) {
@@ -2743,36 +3215,23 @@ func TestGenerateBrowserChromeH3Transport(t *testing.T) {
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
 
-	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
-	require.NoError(t, err)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
-	assert.Contains(t, string(clientGo), "ForceHTTP3()")
-	// surf's Chrome impersonation manages the Accept header alongside
-	// User-Agent on the H3 transport too; the generator must not emit a
-	// competing default.
-	assert.NotContains(t, string(clientGo), `req.Header.Set("Accept",`)
+	clientGo := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
+	assert.NotContains(t, clientGo, "github.com/enetx/")
+	assert.Contains(t, clientGo, "return chromeClient(timeout, jar, resolved)")
+	assert.NotContains(t, clientGo, `req.Header.Set("Accept",`,
+		"chrome header overlay owns Accept on the H3 path")
 
-	// ResponseHeaderTimeout override must emit on the H3 path too —
-	// surf's per-stage timeout (10s default) caps any browser-impersonate
-	// transport regardless of the H2/H3 variant. Without these asserts a
-	// future refactor could silently strip the override from the H3
-	// branch and slow-streaming H3 endpoints would fail at surf's default
-	// with no test catching it. Mirrors the assertions in
-	// TestBrowserTransport_OverridesResponseHeaderTimeout (which exercises
-	// the H2 default).
-	assert.Contains(t, string(clientGo), `enetxhttp "github.com/enetx/http"`)
-	assert.Contains(t, string(clientGo), "surfClient.GetTransport().(*enetxhttp.Transport)")
-	assert.Contains(t, string(clientGo), "t.ResponseHeaderTimeout = timeout")
+	chromeH3 := readGeneratedFile(t, outputDir, "internal", "client", "chrome_h3.go")
+	assert.Contains(t, chromeH3, "http3.Transport{")
+
+	gomod := readGeneratedFile(t, outputDir, "go.mod")
+	assert.Contains(t, gomod, "github.com/quic-go/quic-go v0.60.0\n")
+	assert.NotContains(t, gomod, "github.com/enetx/")
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "test", "./internal/client")
 }
 
-// TestGenerateBrowserChromeH2Transport pins the explicit
-// browser-chrome-h2 enum: the client emits ForceHTTP2() and no
-// ForceHTTP3(). Separate from the bare browser-chrome case (no version
-// force) so a future refactor cannot collapse the two without a failing
-// test.
 func TestGenerateBrowserChromeH2Transport(t *testing.T) {
 	t.Parallel()
 
@@ -2799,17 +3258,16 @@ func TestGenerateBrowserChromeH2Transport(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), "websurfaceh2-pp-cli")
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
-	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
-	require.NoError(t, err)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
-	assert.Contains(t, string(clientGo), "ForceHTTP2()")
-	assert.NotContains(t, string(clientGo), "ForceHTTP3()")
+	chromeGo := readGeneratedFile(t, outputDir, "internal", "client", "chrome.go")
+	assert.Contains(t, chromeGo, `chromeALPN = []string{"h2"}`)
+	assert.NotContains(t, chromeGo, `"http/1.1"`)
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome_h3.go"))
+	assert.NotContains(t, readGeneratedFile(t, outputDir, "go.mod"), "github.com/quic-go/quic-go")
+
+	runGoCommand(t, outputDir, "mod", "tidy")
+	runGoCommand(t, outputDir, "test", "./internal/client")
 }
 
-// TestGenerateBrowserChromeNoVersionForce pins the bare browser-chrome
-// enum (no -h2 / -h3 suffix): the surf client is used but no
-// ForceHTTPN() call is emitted, so Chrome's negotiated version wins.
-// Operators who want an explicit H/2 force must set browser-chrome-h2.
 func TestGenerateBrowserChromeNoVersionForce(t *testing.T) {
 	t.Parallel()
 
@@ -2836,11 +3294,21 @@ func TestGenerateBrowserChromeNoVersionForce(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), "websurfacenoforce-pp-cli")
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
-	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
-	require.NoError(t, err)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
-	assert.NotContains(t, string(clientGo), "ForceHTTP2()")
-	assert.NotContains(t, string(clientGo), "ForceHTTP3()")
+	chromeGo := readGeneratedFile(t, outputDir, "internal", "client", "chrome.go")
+	assert.Contains(t, chromeGo, `chromeALPN = []string{"h2", "http/1.1"}`)
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome_h3.go"))
+	assert.NotContains(t, readGeneratedFile(t, outputDir, "go.mod"), "github.com/quic-go/quic-go")
+	runGoCommand(t, outputDir, "mod", "tidy")
+	runGoCommand(t, outputDir, "test", "./internal/client")
+}
+
+func TestChromeOverlayOwnsUserAgent(t *testing.T) {
+	t.Parallel()
+
+	chrome := &spec.APISpec{HTTPTransport: spec.HTTPTransportBrowserChrome}
+	assert.True(t, (&clientTemplateData{APISpec: chrome, UseChromeImpersonation: true}).ChromeOverlayOwnsUserAgent())
+	assert.False(t, (&clientTemplateData{APISpec: chrome, UseChromeImpersonation: false}).ChromeOverlayOwnsUserAgent())
+	assert.False(t, (&clientTemplateData{APISpec: &spec.APISpec{}, UseChromeImpersonation: true}).ChromeOverlayOwnsUserAgent())
 }
 
 func TestGenerateBrowserHTTPTransportDisablesHTTP2(t *testing.T) {
@@ -2875,13 +3343,63 @@ func TestGenerateBrowserHTTPTransportDisablesHTTP2(t *testing.T) {
 
 	clientGo := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
 	assert.Contains(t, clientGo, `"crypto/tls"`)
-	assert.Contains(t, clientGo, `transport := http.DefaultTransport.(*http.Transport).Clone()`)
+	assert.Contains(t, clientGo, `cloneDefaultHTTPTransport()`)
+	assert.Contains(t, clientGo, `transport.TLSClientConfig.NextProtos = []string{"http/1.1"}`)
 	assert.Contains(t, clientGo, `transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)`)
-	assert.NotContains(t, clientGo, `"github.com/enetx/surf"`)
-	assert.NotContains(t, clientGo, `Impersonate()`)
+	assert.NotContains(t, clientGo, "github.com/enetx/")
+	assert.NotContains(t, clientGo, "chromeClient(")
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome.go"))
 
 	gomod := readGeneratedFile(t, outputDir, "go.mod")
-	assert.NotContains(t, gomod, "github.com/enetx/surf")
+	assert.NotContains(t, gomod, "github.com/enetx/")
+	assert.NotContains(t, gomod, "github.com/refraction-networking/utls")
+	requireGeneratedCompiles(t, outputDir)
+
+	runtimeTest := `package client
+
+import (
+	"crypto/tls"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestBrowserHTTPTransportRejectsH2ALPN(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	defaultTransport := http.DefaultTransport.(*http.Transport)
+	originalTLSConfig := defaultTransport.TLSClientConfig
+	defaultTransport.TLSClientConfig = &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2", "http/1.1"},
+	}
+	t.Cleanup(func() { defaultTransport.TLSClientConfig = originalTLSConfig })
+
+	client, err := newHTTPClient(time.Second, nil, tlsSettings{})
+	if err != nil {
+		t.Fatalf("newHTTPClient: %v", err)
+	}
+	resp, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatalf("browser-http request failed after inherited h2 ALPN: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 1 {
+		t.Fatalf("browser-http negotiated HTTP/%d, want HTTP/1.x", resp.ProtoMajor)
+	}
+}
+`
+	require.NoError(t, os.WriteFile(
+		filepath.Join(outputDir, "internal", "client", "browser_http_runtime_test.go"),
+		[]byte(runtimeTest), 0o600))
+	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "TestBrowserHTTPTransportRejectsH2ALPN", "-count=1")
 }
 
 // TestGenerateCookieAuthEmitsSetTokenSubcommand verifies that the
@@ -2995,6 +3513,7 @@ func TestGenerateCookieAuthDerivesCookieDomainFromBaseURL(t *testing.T) {
 		Type:    "cookie",
 		Header:  "Cookie",
 		In:      "cookie",
+		Cookies: []string{"session"},
 		EnvVars: []string{"COOKIEDOMAINDERIVE_COOKIES"},
 		// CookieDomain intentionally left empty — the generator must derive it.
 	}
@@ -3038,6 +3557,9 @@ func TestGenerateNoAuthPersistedQueryOmitsSetToken(t *testing.T) {
 	require.NoError(t, gen.Generate())
 
 	authGo := readGeneratedFile(t, outputDir, "internal", "cli", "auth.go")
+	helpersGo := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
+	assert.NotContains(t, helpersGo, "func readSecretFromStdin(",
+		"auth.type=none persisted-query refresh does not read a stdin secret")
 	assert.NotContains(t, authGo, "newAuthSetTokenCmd",
 		"auth.type=none should not emit a set-token subcommand")
 	assert.NotContains(t, authGo, "cliutil.LooksLikeJWT",
@@ -3079,13 +3601,15 @@ func TestGenerateCookieHTMLDefaultsBrowserChromeTransport(t *testing.T) {
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
 	gomod := readGeneratedFile(t, outputDir, "go.mod")
-	assert.Contains(t, gomod, "github.com/enetx/surf")
+	assert.Contains(t, gomod, "github.com/refraction-networking/utls")
+	assert.NotContains(t, gomod, "github.com/enetx/")
 
+	chromeGo := readGeneratedFile(t, outputDir, "internal", "client", "chrome.go")
+	assert.Contains(t, chromeGo, "chromeHeaderTripper{")
 	clientGo := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
-	assert.Contains(t, clientGo, `"github.com/enetx/surf"`)
-	assert.Contains(t, clientGo, "Impersonate()")
-	assert.Contains(t, clientGo, "Chrome()")
 	assert.NotContains(t, clientGo, `req.Header.Set("User-Agent", "cookiehtml-pp-cli/0.1.0")`)
+
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
@@ -3232,13 +3756,13 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 	require.FileExists(t, filepath.Join(outputDir, "internal", "cli", "html_extract.go"))
 	gomod, err := os.ReadFile(filepath.Join(outputDir, "go.mod"))
 	require.NoError(t, err)
-	assert.Contains(t, string(gomod), "golang.org/x/net v0.55.0")
+	assert.Contains(t, string(gomod), "golang.org/x/net "+safeXNetVersion)
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	binaryPath := filepath.Join(outputDir, "webhtml-pp-cli")
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/webhtml-pp-cli")
 
-	cmd := exec.Command(binaryPath, "posts", "list", "--json")
+	cmd := exec.Command(binaryPath, "posts", "--json")
 	cmd.Env = append(os.Environ(), "WEBHTML_BASE_URL="+server.URL)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3265,7 +3789,7 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 	// Anchor without noscript still produces a clean image URL.
 	assert.Contains(t, links[1]["image"], "instant-db.jpg")
 
-	cmd = exec.Command(binaryPath, "posts", "list", "--dry-run", "--json")
+	cmd = exec.Command(binaryPath, "posts", "--dry-run", "--json")
 	cmd.Env = append(os.Environ(), "WEBHTML_BASE_URL="+server.URL)
 	out, err = cmd.Output()
 	require.NoError(t, err, string(out))
@@ -3276,7 +3800,7 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 		assert.Equal(t, true, results["dry_run"])
 	}
 
-	cmd = exec.Command(binaryPath, "docs", "page", "--json")
+	cmd = exec.Command(binaryPath, "docs", "--json")
 	cmd.Env = append(os.Environ(), "WEBHTML_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3284,7 +3808,7 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 	require.Len(t, envelope.Results, 1)
 	assert.Equal(t, server.URL+"/docs/child", envelope.Results[0]["url"])
 
-	cmd = exec.Command(binaryPath, "makers", "list", "--json")
+	cmd = exec.Command(binaryPath, "makers", "--json")
 	cmd.Env = append(os.Environ(), "WEBHTML_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3306,7 +3830,7 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 	assert.Contains(t, envelope.Results[1]["image"], "bob-1x.jpg",
 		"first srcset URL should be selected when src is absent; got %v", envelope.Results[1]["image"])
 
-	cmd = exec.Command(binaryPath, "latin", "list", "--json")
+	cmd = exec.Command(binaryPath, "latin", "--json")
 	cmd.Env = append(os.Environ(), "WEBHTML_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3315,7 +3839,7 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 	assert.Equal(t, "Caf\u00e9", envelope.Results[0]["name"])
 
 	shiftJISEnv := append(os.Environ(), "WEBHTML_BASE_URL="+server.URL, "HOME="+t.TempDir())
-	cmd = exec.Command(binaryPath, "shiftjis", "list", "--json")
+	cmd = exec.Command(binaryPath, "shiftjis", "--json")
 	cmd.Env = shiftJISEnv
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3324,7 +3848,7 @@ func TestGenerateHTMLExtractionEndpoint(t *testing.T) {
 	assert.Equal(t, "東京", envelope.Results[0]["name"])
 
 	server.Close()
-	cmd = exec.Command(binaryPath, "shiftjis", "list", "--json")
+	cmd = exec.Command(binaryPath, "shiftjis", "--json")
 	cmd.Env = shiftJISEnv
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3521,7 +4045,7 @@ func TestSyncDependentResourceContinuesAfterHTMLExtractionError(t *testing.T) {
 		dependentHTMLSyncClient{},
 		db,
 		dependentResourceDef{Name: "messages", ParentTable: "channels", ParentIDParam: "channelId", PathTemplate: "/channels/{channelId}/messages"},
-		"", false, 1, false, false, nil, nil,
+		"", false, 1, false, false, nil, nil, 1,
 	)
 	if res.Err != nil {
 		t.Fatalf("syncDependentResource error: %v", res.Err)
@@ -3706,7 +4230,7 @@ func TestGenerateHTMLExtractionEmbeddedJSONMode(t *testing.T) {
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/embeddedjson-pp-cli")
 
 	// Default selector + dot-notation path: returns the recipes array.
-	cmd := exec.Command(binaryPath, "recipes", "list", "--json")
+	cmd := exec.Command(binaryPath, "recipes", "--json")
 	cmd.Env = append(os.Environ(), "EMBEDDEDJSON_BASE_URL="+server.URL)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3722,7 +4246,7 @@ func TestGenerateHTMLExtractionEmbeddedJSONMode(t *testing.T) {
 	// The extracted shape `{"items":[...]}` is a single-key wrapper that
 	// wrapWithProvenance unwraps, so the envelope's `results` is the
 	// inner array — consistent .results[] shape across APIs.
-	cmd = exec.Command(binaryPath, "articles", "list", "--json")
+	cmd = exec.Command(binaryPath, "articles", "--json")
 	cmd.Env = append(os.Environ(), "EMBEDDEDJSON_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3736,7 +4260,7 @@ func TestGenerateHTMLExtractionEmbeddedJSONMode(t *testing.T) {
 
 	// Attribute selector: returns schema.org JSON-LD blocks such as restaurants,
 	// products, and recipes.
-	cmd = exec.Command(binaryPath, "jsonld", "show", "--json")
+	cmd = exec.Command(binaryPath, "jsonld", "--json")
 	cmd.Env = append(os.Environ(), "EMBEDDEDJSON_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3748,7 +4272,7 @@ func TestGenerateHTMLExtractionEmbeddedJSONMode(t *testing.T) {
 	assert.Equal(t, "El Farolito", jsonLDEnv.Results["name"])
 
 	// Class selector: returns state blobs emitted as classed script tags.
-	cmd = exec.Command(binaryPath, "stateview", "show", "--json")
+	cmd = exec.Command(binaryPath, "stateview", "--json")
 	cmd.Env = append(os.Environ(), "EMBEDDEDJSON_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -3761,7 +4285,7 @@ func TestGenerateHTMLExtractionEmbeddedJSONMode(t *testing.T) {
 
 	// Unsupported attribute-existence selectors should fail explicitly instead
 	// of silently degrading to a broad tag-only match.
-	cmd = exec.Command(binaryPath, "badattr", "show", "--json")
+	cmd = exec.Command(binaryPath, "badattr", "--json")
 	cmd.Env = append(os.Environ(), "EMBEDDEDJSON_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.Error(t, err, string(out))
@@ -3770,7 +4294,7 @@ func TestGenerateHTMLExtractionEmbeddedJSONMode(t *testing.T) {
 
 	// Missing script tag: extractor reports an actionable error rather
 	// than silently returning empty data.
-	cmd = exec.Command(binaryPath, "missing", "list", "--json")
+	cmd = exec.Command(binaryPath, "missing", "--json")
 	cmd.Env = append(os.Environ(), "EMBEDDEDJSON_BASE_URL="+server.URL)
 	out, err = cmd.CombinedOutput()
 	require.Error(t, err, string(out))
@@ -3932,6 +4456,23 @@ func TestGenerateHTMLExtractionPerModeGating(t *testing.T) {
 		runGoCommand(t, dir, "mod", "tidy")
 		runGoCommand(t, dir, "build", "./...")
 	})
+
+	t.Run("table-only emits span-aware helpers and omits embedded-json", func(t *testing.T) {
+		t.Parallel()
+
+		dir := filepath.Join(t.TempDir(), "tableonly-pp-cli")
+		require.NoError(t, New(specWithMode("tableonly", spec.HTMLExtractModeTable), dir).Generate())
+		body := read(t, dir)
+		assert.True(t, hasFunc(body, "extractHTMLTable"))
+		assert.True(t, hasFunc(body, "expandHTMLTableHeaderKeys"))
+		assert.True(t, hasFunc(body, "htmlSpanAttr"))
+		assert.Contains(t, body, "colspan")
+		assert.Contains(t, body, "rowspan")
+		assert.False(t, hasFunc(body, "extractEmbeddedJSON"))
+		assert.False(t, hasFunc(body, "extractHTMLPageOrLinks"))
+		runGoCommand(t, dir, "mod", "tidy")
+		runGoCommand(t, dir, "build", "./...")
+	})
 }
 
 func TestGenerateStandardTransportForOfficialAPI(t *testing.T) {
@@ -3969,11 +4510,13 @@ func TestGenerateStandardTransportForOfficialAPI(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(gomod), "go "+currentGoDirectiveVersion()+"\n")
 	assert.Contains(t, string(gomod), "toolchain "+currentGoToolchainVersion())
-	assert.NotContains(t, string(gomod), "github.com/enetx/surf")
+	assert.NotContains(t, string(gomod), "github.com/enetx/")
+	assert.NotContains(t, string(gomod), "github.com/refraction-networking/utls")
 
-	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
-	require.NoError(t, err)
-	assert.NotContains(t, string(clientGo), `"github.com/enetx/surf"`)
+	clientGo := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
+	assert.NotContains(t, clientGo, "github.com/enetx/")
+	assert.NotContains(t, clientGo, "chromeClient(")
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome.go"))
 }
 
 func TestGenerateWithOwnerField(t *testing.T) {
@@ -4174,17 +4717,115 @@ func TestGenerateStoreDSNOrdersBusyTimeoutBeforeJournalMode(t *testing.T) {
 	// the read-write DSN, so a file-wide strings.Index for it always hits
 	// the read-only DSN first and the ordering check passes regardless of
 	// the read-write DSN's internal order. Scope the busy_timeout search to
-	// the read-write DSN by starting at its "?_pragma=" query prefix — the
-	// read-only DSN begins with "?mode=ro&_pragma=", so "?_pragma=" uniquely
-	// marks the read-write query string.
+	// the read-write DSN by starting at its "?_txlock=immediate" query prefix —
+	// the read-only DSN begins with "?mode=ro", so this uniquely marks the
+	// read-write query string.
 	idxJournal := strings.Index(codeOnly, "_pragma=journal_mode(WAL)")
 	require.GreaterOrEqual(t, idxJournal, 0, "read-write DSN must set journal_mode(WAL)")
-	dsnStart := strings.LastIndex(codeOnly[:idxJournal], "?_pragma=")
+	dsnStart := strings.LastIndex(codeOnly[:idxJournal], "?_txlock=immediate")
 	require.GreaterOrEqual(t, dsnStart, 0,
-		"read-write DSN must list busy_timeout(5000) before journal_mode(WAL): no ?_pragma= query prefix precedes journal_mode(WAL) (see #2926)")
+		"read-write DSN must list busy_timeout(5000) before journal_mode(WAL): no ?_txlock=immediate query prefix precedes journal_mode(WAL) (see #2926)")
 	idxBusy := strings.Index(codeOnly[dsnStart:idxJournal], "_pragma=busy_timeout(5000)")
 	require.GreaterOrEqual(t, idxBusy, 0,
 		"read-write DSN must list busy_timeout(5000) before journal_mode(WAL) so the WAL conversion runs with the busy handler active (see #2926)")
+}
+
+// Verify that generated stores choose the journal and transaction settings
+// required by each profile. Cache-enabled profiles write local state during
+// reads and must avoid WAL sidecars; the default profile retains WAL for
+// concurrent analytical reads.
+func TestGenerateStoreDSNUsesImmediateTransactionsAndProfileJournalMode(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		cache       bool
+		journalMode string
+		otherMode   string
+	}{
+		{name: "default WAL", journalMode: "WAL", otherMode: "TRUNCATE"},
+		{name: "cache rollback journal", cache: true, journalMode: "TRUNCATE", otherMode: "WAL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apiSpec := minimalSpec("dsn-concurrency-" + strings.ToLower(strings.ReplaceAll(tc.name, " ", "-")))
+			apiSpec.Cache.Enabled = tc.cache
+			outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+			gen := New(apiSpec, outputDir)
+			gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+			require.NoError(t, gen.Generate())
+
+			storeSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "store", "store.go"))
+			require.NoError(t, err)
+			codeOnly := stripGoComments(string(storeSrc))
+
+			assert.Contains(t, codeOnly, "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode("+tc.journalMode+")",
+				"read-write DSN must acquire immediate transactions and select the profile journal mode")
+			assert.NotContains(t, codeOnly, "_pragma=journal_mode("+tc.otherMode+")&_pragma=synchronous",
+				"read-write DSN must not emit the other profile journal mode")
+			if tc.cache {
+				assert.Contains(t, codeOnly, `?mode=ro&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)`,
+					"rollback-journal read-only DSN must take SHARED locks (no immutable=1)")
+				assert.NotContains(t, codeOnly, `immutable=1`,
+					"rollback-journal read-only DSN must not fall back to immutable=1")
+				assert.Contains(t, codeOnly, `?mode=ro&_pragma=busy_timeout(1000)&_pragma=mmap_size(0)`,
+					"schema preflight probe must take SHARED locks on a rollback journal")
+			} else {
+				assert.Contains(t, codeOnly, `?mode=ro&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)`,
+					"WAL read-only DSN must follow the WAL (mode=ro, no immutable=1) and keep mmap_size(0)")
+				assert.NotContains(t, codeOnly, `?mode=ro&immutable=1`,
+					"primary WAL read-only DSN must not set immutable=1; that hides committed-but-uncheckpointed rows")
+				assert.Contains(t, codeOnly, `dsn+"&immutable=1"`,
+					"WAL read-only open must retry with immutable=1 when the directory cannot create -shm")
+				assert.Contains(t, codeOnly, "readOnlyOpenNeedsImmutableFallback",
+					"WAL read-only retry must be limited to open failures that immutable=1 can recover")
+			}
+			requireGeneratedCompiles(t, outputDir)
+			runName := "^Test(OpenHardensSQLiteFilePermissions|HardenSQLiteFilesSkipsSymlinkSidecars|OpenAppliesPragmas|OpenReadOnly_SeesCommittedWALFrames|OpenReadOnly_ReadOnlyDirReadsCheckpointedDB|OpenReadOnly_BlockedWALReadsCheckpointedDB|OpenReadOnly_ConcurrentProcesses|OpenReadOnly_RollbackJournalNoTornRead|ListScanStopsEarly|TypedNewestFirstOrder)$"
+			runGoCommandRequired(t, outputDir, "test", "./internal/store", "-run", runName, "-count=1")
+		})
+	}
+}
+
+// TestGenerateStoreReadOnlyDSNFollowsWAL pins the read-only DSN that sees
+// committed WAL frames. immutable=1 would skip the WAL index and hide rows a
+// writer has committed but not checkpointed. mmap_size(0) stays. The generated
+// module must compile, and the emitted store tests must prove a reader sees
+// an uncheckpointed commit and two reader processes can share one database.
+func TestGenerateStoreReadOnlyDSNFollowsWAL(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("wal-index-ro")
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	storeSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "store", "store.go"))
+	require.NoError(t, err)
+	codeOnly := stripGoComments(string(storeSrc))
+
+	assert.Contains(t, codeOnly, `?mode=ro&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)`,
+		"read-only DSN must use mode=ro without immutable=1 so WAL commits stay visible")
+	assert.NotContains(t, codeOnly, `?mode=ro&immutable=1`,
+		"primary read-only DSN must not set immutable=1")
+	assert.Contains(t, codeOnly, `dsn+"&immutable=1"`,
+		"read-only open must retry with immutable=1 when the WAL index cannot be created")
+	assert.Contains(t, codeOnly, `?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)`,
+		"read-write DSN must keep WAL, immediate transactions, and mmap_size(0)")
+	assert.Contains(t, codeOnly, `?mode=ro&_pragma=busy_timeout(1000)&_pragma=mmap_size(0)`,
+		"schema preflight probe must follow the WAL")
+	assert.NotContains(t, codeOnly, "nolock=1",
+		"read-only DSN must not use nolock; WAL databases refuse that URI flag")
+	assert.NotContains(t, codeOnly, "vfs=unix-none",
+		"read-only DSN must not use unix-none; WAL databases refuse that VFS")
+
+	storeTestSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "store", "schema_version_test.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(storeTestSrc), "func TestOpenReadOnly_BlockedWALReadsCheckpointedDB(",
+		"checkpointed immutable fallback must be exercised without chmod")
+
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "./internal/store", "-run", "^Test(OpenAppliesPragmas|OpenReadOnly_SeesCommittedWALFrames|OpenReadOnly_ReadOnlyDirReadsCheckpointedDB|OpenReadOnly_BlockedWALReadsCheckpointedDB|OpenReadOnly_ConcurrentProcesses|OpenReadOnly_DeleteModeDBDoesNotWrite)$", "-count=1")
 }
 
 // Callers gating on existence rely on errors.Is(err, sql.ErrNoRows); the
@@ -4260,6 +4901,12 @@ func TestGenerateMCPSQLToolUsesReadOnlyStore(t *testing.T) {
 		"OpenReadOnly DSN must use the file: URI prefix with mode=ro")
 	assert.Contains(t, storeCode, `?mode=ro`,
 		"OpenReadOnly DSN must request SQLite read-only mode")
+	assert.NotContains(t, storeCode, `?mode=ro&immutable=1`,
+		"primary OpenReadOnly DSN must not set immutable=1; that hides committed WAL rows")
+	assert.Contains(t, storeCode, `dsn+"&immutable=1"`,
+		"OpenReadOnly must fall back to immutable=1 only after the WAL-following open fails")
+	assert.Contains(t, storeCode, `_pragma=mmap_size(0)`,
+		"OpenReadOnly DSN must keep mmap_size(0) so the main database file stays pread-based")
 
 	mcpSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "tools.go"))
 	require.NoError(t, err)
@@ -4385,6 +5032,71 @@ func TestGenerateMCPSQLToolSurfacesRowErrors(t *testing.T) {
 	requireGeneratedCompiles(t, outputDir)
 }
 
+func TestGenerateMCPSQLToolBoundsExecutionAndMaterialisation(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("sql-scan-bound")
+	apiSpec.Resources = map[string]spec.Resource{
+		"widgets": {
+			Description: "Manage widgets",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {Method: "GET", Path: "/widgets", Description: "List widgets"},
+			},
+		},
+	}
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Search: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	mcpSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "tools.go"))
+	require.NoError(t, err)
+	mcpCode := stripGoComments(string(mcpSrc))
+
+	assert.Regexp(t, `(?s)func handleSQL\(.*bound\.WithSQLQueryDeadline\(`, mcpCode,
+		"handleSQL must apply the shared MCP SQL query deadline before QueryContext")
+	assert.Regexp(t, `(?s)func handleSQL\(.*QueryContext\(queryCtx, query\)`, mcpCode,
+		"handleSQL must execute SQL against the deadline-bounded context")
+	assert.NotRegexp(t, `(?s)func handleSQL\(.*QueryContext\(ctx, query\)`, mcpCode,
+		"handleSQL must not execute SQL against the unbounded caller context")
+	assert.Contains(t, mcpCode, "scan := bound.NewSQLScanState(cols)",
+		"handleSQL must accumulate rows through a scan budget that includes columns")
+	assert.Contains(t, mcpCode, "scan.Add(row)",
+		"handleSQL must stop materialising rows when the scan-time budget is exhausted")
+	assert.NotContains(t, mcpCode, `results = append(results, row)`,
+		"handleSQL must not append every scanned row before encoding")
+	assert.Regexp(t, `(?s)func handleSQL\(.*queryCtx, cancel := bound\.WithSQLQueryDeadline\(ctx\).*QueryContext\(queryCtx, query\)`, mcpCode,
+		"handleSQL must thread the deadline context into QueryContext")
+	assert.Regexp(t, `(?s)func handleSQL\(.*db\.DB\(\)\.Conn\(queryCtx\).*sqlite\.Limit\(conn, sqlite3\.SQLITE_LIMIT_LENGTH, mcpSQLMaxValueBytes\).*QueryContext\(queryCtx, query\)`, mcpCode,
+		"handleSQL must set SQLITE_LIMIT_LENGTH on the same connection used for QueryContext")
+	assert.Contains(t, mcpCode, "const mcpSQLMaxValueBytes = 4 << 20",
+		"handleSQL must cap SQL values at 4 MiB before the row/byte budgets apply")
+	assert.Contains(t, mcpCode, "mcpSQLValueTooBig(err)",
+		"handleSQL must map SQLITE_TOOBIG to a cap-named error")
+	assert.NotRegexp(t, `(?s)func handleSQL\(.*query \+= .*LIMIT`, mcpCode,
+		"handleSQL must not inject SQL LIMIT text; that would change aggregate semantics")
+	assert.Regexp(t, `if err := rows\.Err\(\); err != nil`, mcpCode,
+		"handleSQL must still check rows.Err() after a bounded scan")
+	assert.Contains(t, mcpCode, `"truncated":    truncated`,
+		"SQL envelope must report truncation so agents can distinguish a bounded sample")
+
+	mcpTestSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "tools_test.go"))
+	require.NoError(t, err)
+	mcpTestCode := string(mcpTestSrc)
+	assert.Contains(t, mcpTestCode, "TestMCPSQLHugeResultStopsMaterialisation")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLCompleteResultNotTruncated")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLAggregateKeepsOriginalSemantics")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLCallerDeadlineCancelsSlowQuery")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLLongColumnNamesStaySQLEnvelope")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLOversizedValueIsRefused")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLValueOneByteUnderCapReturns")
+	assert.Contains(t, mcpTestCode, "TestMCPSQLLaterRowOversizedValueIsRefused")
+
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommand(t, outputDir, "test", "./internal/mcp", "-run", "TestMCPSQL(HugeResult|CompleteResult|Aggregate|CallerDeadline|LongColumnNames|OversizedValue|ValueOneByteUnderCap|LaterRowOversized)")
+	runGoCommand(t, outputDir, "test", "./internal/mcp/bound", "-run", "Test(WithSQLQueryDeadline|SQLScanState)")
+}
+
 func TestGenerateMCPStoreGuidanceTestsPass(t *testing.T) {
 	t.Parallel()
 
@@ -4403,7 +5115,8 @@ func TestGenerateMCPStoreGuidanceTestsPass(t *testing.T) {
 	gen.VisionSet = VisionTemplateSet{Store: true, Search: true, MCP: true}
 	require.NoError(t, gen.Generate())
 
-	runGoCommand(t, outputDir, "test", "./internal/mcp", "-run", "TestMCP(Search|SQL)(MissingStore|EmptyStore|DomainTable)|TestMCPLocalStoreMetaIncludesOldestSyncedAt")
+	runGoCommandRequired(t, outputDir, "test", "./internal/mcp", "-run", "TestMCP(Search|SQL)(MissingStore|EmptyStore|DomainTable)|TestMCPLocalStoreMetaIncludesOldestSyncedAt|TestMCPStoreStatusDistinguishesCompletedEmptyAndPartialSync|TestMCPUnmigratedCheckpointsCannotProveCompletion")
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGenerateMCPToolResultTextBudgetTestsPass(t *testing.T) {
@@ -4707,6 +5420,42 @@ func TestExtractPageItemsMongoPaginationEnvelope(t *testing.T) {
 	}
 }
 
+func TestExtractPageItemsHubSpotPagingNextAfter(t *testing.T) {
+	body := []byte(` + "`" + `{
+		"results": [{"id":"1"},{"id":"2"}],
+		"paging": {"next": {"after": "102", "link": "https://api.hubapi.com/crm/v3/objects/deals?after=102"}}
+	}` + "`" + `)
+	items, cursor, hasMore := extractPageItems(json.RawMessage(body), "after")
+	if len(items) != 2 {
+		t.Fatalf("want 2 items, got %d", len(items))
+	}
+	if cursor != "102" {
+		t.Fatalf("want cursor 102 from paging.next.after, got %q", cursor)
+	}
+	if !hasMore {
+		t.Fatalf("want hasMore=true when paging.next.after is present")
+	}
+}
+
+func TestExtractPageItemsPagingNextLinkOnly(t *testing.T) {
+	body := []byte(` + "`" + `{
+		"results": [{"id":"1"}],
+		"paging": {"next": {"link": "https://api.example.com/things?after=abc&limit=1"}}
+	}` + "`" + `)
+	_, cursor, _ := extractPageItems(json.RawMessage(body), "after")
+	if cursor != "abc" {
+		t.Fatalf("want cursor abc from paging.next.link, got %q", cursor)
+	}
+}
+
+func TestExtractPageItemsHubSpotLastPageHasNoCursor(t *testing.T) {
+	body := []byte(` + "`" + `{"results": [{"id":"1"}]}` + "`" + `)
+	_, cursor, _ := extractPageItems(json.RawMessage(body), "after")
+	if cursor != "" {
+		t.Fatalf("last page: want empty cursor, got %q", cursor)
+	}
+}
+
 func TestExtractPageItemsPipedriveAdditionalDataEnvelope(t *testing.T) {
 	body := []byte(` + "`" + `{
 		"data": [{"id":"deal-1"},{"id":"deal-2"}],
@@ -4981,11 +5730,11 @@ func TestSyncPageIntPaginationAdvancesAfterFullPage(t *testing.T) {
 				"sync.go must not synthesize page+1 when the envelope explicitly parsed has_more")
 			assert.Contains(t, src, `strconv.Itoa(currentPage + 1)`,
 				"page-int fallback must increment the integer cursor")
-			assert.Contains(t, src, `cursorType:  "page"`,
+			assert.Contains(t, src, `cursorType:     "page"`,
 				"determinePaginationDefaults must emit cursorType \"page\" when the profile selects it")
 			// CursorParam still carries the original-case param name so
 			// the HTTP request key matches the spec.
-			assert.Contains(t, src, `cursorParam: "`+tc.paramName+`"`,
+			assert.Contains(t, src, `cursorParam:    "`+tc.paramName+`"`,
 				"determinePaginationDefaults must preserve the original-case page-int param name")
 		})
 	}
@@ -5014,7 +5763,7 @@ func TestSyncIDWalkPostQueryAdvancesAfterFullPage(t *testing.T) {
 						IDField:     "id",
 						Body: []spec.Param{
 							{Name: "MaxRecords", Type: "integer", Default: 500},
-							{Name: "filter", Type: "array"},
+							{Name: "filter", Type: "array", Required: true},
 						},
 						Pagination: &spec.Pagination{
 							Type:       spec.PaginationTypeIDWalk,
@@ -5047,12 +5796,28 @@ func TestSyncIDWalkPostQueryAdvancesAfterFullPage(t *testing.T) {
 	assert.NotContains(t, queryCmd, `"all", false, "Fetch all pages"`)
 	assert.NotContains(t, queryCmd, "paginatedGet(")
 	assert.NotContains(t, queryCmd, "resolvePaginatedRead(")
+
+	syncSrc := readGeneratedFile(t, outputDir, "internal", "cli", "sync.go")
+	assert.Contains(t, syncSrc, "func seedIDWalkFilter(",
+		"POST-query id-walk sync must emit a first-page filter seed")
+	assert.Contains(t, syncSrc, `} else if err := seedIDWalkFilter(body, idWalk); err != nil {`,
+		"page 1 must seed the id-walk filter when no cursor exists")
+	assert.Contains(t, syncSrc, "int64(math.MinInt64)",
+		"first-page seed must include signed numeric IDs")
+	assert.NotContains(t, syncSrc, `coerceIDWalkValue("0")`,
+		"gte 0 would drop negative IDs")
+	assert.NotContains(t, syncSrc, `"filter": []any{}`,
+		"an empty filter array is not a valid first-page seed")
+	assert.NotContains(t, syncSrc, `"filter": []`,
+		"an empty filter array is not a valid first-page seed")
 	inlineTest := `package cli
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"` + naming.CLI(apiSpec.Name) + `/internal/store"
@@ -5135,9 +5900,86 @@ func TestSyncResourceIDWalksPostQueryPages(t *testing.T) {
 	if len(client.bodies) != 3 {
 		t.Fatalf("POST calls = %d, want 3", len(client.bodies))
 	}
-	assertIDWalkBody(t, client.bodies[0], nil)
-	assertIDWalkBody(t, client.bodies[1], int64(500))
-	assertIDWalkBody(t, client.bodies[2], int64(1000))
+	assertIDWalkBody(t, client.bodies[0], "gte", int64(math.MinInt64))
+	assertIDWalkBody(t, client.bodies[1], "gt", int64(500))
+	assertIDWalkBody(t, client.bodies[2], "gt", int64(1000))
+}
+
+func TestSyncFetchHonorsCallerIDWalkFilter(t *testing.T) {
+	client := &postQuerySyncClient{}
+	idWalk, ok := syncResourceIDWalkConfig("tickets")
+	if !ok {
+		t.Fatal("tickets must use id-walk")
+	}
+	callerFilter := ` + "`" + `[{"field":"status","op":"eq","value":"open"}]` + "`" + `
+	if _, err := syncFetch(context.Background(), client, "tickets", "/tickets/query", map[string]string{
+		"MaxRecords": "500",
+		"filter":     callerFilter,
+	}, idWalk, ""); err != nil {
+		t.Fatalf("syncFetch error: %v", err)
+	}
+	if len(client.bodies) != 1 {
+		t.Fatalf("POST calls = %d, want 1", len(client.bodies))
+	}
+	filters, ok := client.bodies[0]["filter"].([]any)
+	if !ok {
+		// Caller JSON may still be a string until a later page appends; either
+		// shape is fine as long as the seed did not replace it.
+		got, _ := client.bodies[0]["filter"].(string)
+		if got != callerFilter {
+			t.Fatalf("filter = %#v, want caller-supplied %s", client.bodies[0]["filter"], callerFilter)
+		}
+		return
+	}
+	if len(filters) != 1 {
+		t.Fatalf("filter = %#v, want the caller-supplied predicate only", filters)
+	}
+	predicate, ok := filters[0].(map[string]any)
+	if !ok {
+		t.Fatalf("filter[0] = %#v, want object", filters[0])
+	}
+	if predicate["field"] != "status" || predicate["op"] != "eq" || predicate["value"] != "open" {
+		t.Fatalf("filter[0] = %#v, want status eq open", predicate)
+	}
+}
+
+func TestSyncFetchSeedsEmptyCallerFilter(t *testing.T) {
+	client := &postQuerySyncClient{}
+	idWalk, ok := syncResourceIDWalkConfig("tickets")
+	if !ok {
+		t.Fatal("tickets must use id-walk")
+	}
+	if _, err := syncFetch(context.Background(), client, "tickets", "/tickets/query", map[string]string{
+		"MaxRecords": "500",
+		"filter":     "[]",
+	}, idWalk, ""); err != nil {
+		t.Fatalf("syncFetch error: %v", err)
+	}
+	if len(client.bodies) != 1 {
+		t.Fatalf("POST calls = %d, want 1", len(client.bodies))
+	}
+	assertIDWalkBody(t, client.bodies[0], "gte", int64(math.MinInt64))
+}
+
+func TestSyncFetchRejectsNonArrayIDWalkFilter(t *testing.T) {
+	client := &postQuerySyncClient{}
+	idWalk, ok := syncResourceIDWalkConfig("tickets")
+	if !ok {
+		t.Fatal("tickets must use id-walk")
+	}
+	_, err := syncFetch(context.Background(), client, "tickets", "/tickets/query", map[string]string{
+		"MaxRecords": "500",
+		"filter":     ` + "`" + `{"field":"status","op":"eq","value":"open"}` + "`" + `,
+	}, idWalk, "")
+	if err == nil {
+		t.Fatal("syncFetch succeeded, want invalid id-walk filter error")
+	}
+	if !strings.Contains(err.Error(), "invalid id-walk filter \"filter\"") {
+		t.Fatalf("error = %v, want invalid id-walk filter", err)
+	}
+	if len(client.bodies) != 0 {
+		t.Fatalf("POST calls = %d, want 0 after a rejected filter", len(client.bodies))
+	}
 }
 
 func TestNextIDWalkCursorPreservesLargeJSONNumber(t *testing.T) {
@@ -5152,18 +5994,12 @@ func TestNextIDWalkCursorPreservesLargeJSONNumber(t *testing.T) {
 	}
 }
 
-func assertIDWalkBody(t *testing.T, body map[string]any, wantAfter any) {
+func assertIDWalkBody(t *testing.T, body map[string]any, wantOp string, wantAfter any) {
 	t.Helper()
 	if body["MaxRecords"] != int64(500) {
 		t.Fatalf("MaxRecords = %#v, want int64(500)", body["MaxRecords"])
 	}
 	filters, ok := body["filter"].([]any)
-	if wantAfter == nil {
-		if ok && len(filters) > 0 {
-			t.Fatalf("first request filter = %#v, want empty", filters)
-		}
-		return
-	}
 	if !ok || len(filters) != 1 {
 		t.Fatalf("filter = %#v, want one id-walk predicate", body["filter"])
 	}
@@ -5171,8 +6007,8 @@ func assertIDWalkBody(t *testing.T, body map[string]any, wantAfter any) {
 	if !ok {
 		t.Fatalf("filter[0] = %#v, want object", filters[0])
 	}
-	if predicate["field"] != "id" || predicate["op"] != "gt" || predicate["value"] != wantAfter {
-		t.Fatalf("filter[0] = %#v, want id gt %v", predicate, wantAfter)
+	if predicate["field"] != "id" || predicate["op"] != wantOp || predicate["value"] != wantAfter {
+		t.Fatalf("filter[0] = %#v, want id %s %v", predicate, wantOp, wantAfter)
 	}
 }
 `
@@ -5180,7 +6016,7 @@ func assertIDWalkBody(t *testing.T, body map[string]any, wantAfter any) {
 	require.NoError(t, os.WriteFile(testPath, []byte(inlineTest), 0o644))
 
 	runGoCommandRequired(t, outputDir, "mod", "tidy")
-	runGoCommandRequired(t, outputDir, "test", "-run", "TestSyncResourceIDWalksPostQueryPages", "./internal/cli")
+	runGoCommandRequired(t, outputDir, "test", "-run", "TestSyncResourceIDWalksPostQueryPages|TestSyncFetchHonorsCallerIDWalkFilter|TestSyncFetchSeedsEmptyCallerFilter|TestSyncFetchRejectsNonArrayIDWalkFilter", "./internal/cli")
 }
 
 func generatedCLISourceContaining(t *testing.T, outputDir string, needle string) string {
@@ -5384,8 +6220,11 @@ func TestExtractPageItemsJSendNullDataEnvelope(t *testing.T) {
 	if len(items) != 0 || cursor != "" || hasMore {
 		t.Fatalf("null data envelope = %d/%q/%v, want empty cursorless page", len(items), cursor, hasMore)
 	}
-	if !isEmptyPageResponse(json.RawMessage(body)) {
-		t.Fatalf("failed JSend null data envelope should be treated as an empty page")
+	if isEmptyPageResponse(json.RawMessage(body)) {
+		t.Fatalf("failed JSend null data envelope should not be treated as an empty page")
+	}
+	if !responseDeclaresFailure(json.RawMessage(body)) {
+		t.Fatalf("failed JSend null data envelope should be detected as a declared failure")
 	}
 
 	withErrors := json.RawMessage(` + "`" + `{"success": false, "errors": [{"code": "bad"}], "data": null}` + "`" + `)
@@ -5395,8 +6234,11 @@ func TestExtractPageItemsJSendNullDataEnvelope(t *testing.T) {
 	}
 
 	statusFail := json.RawMessage(` + "`" + `{"status": "fail", "data": null}` + "`" + `)
-	if !isEmptyPageResponse(statusFail) {
-		t.Fatalf("status=fail null data envelope should be treated as an empty page")
+	if isEmptyPageResponse(statusFail) {
+		t.Fatalf("status=fail null data envelope should not be treated as an empty page")
+	}
+	if !responseDeclaresFailure(statusFail) {
+		t.Fatalf("status=fail null data envelope should be detected as a declared failure")
 	}
 
 	emptyResultSibling := json.RawMessage(` + "`" + `{"data": null, "result": {"orders": []}}` + "`" + `)
@@ -5409,18 +6251,47 @@ func TestExtractPageItemsJSendNullDataEnvelope(t *testing.T) {
 	if len(items) != 0 || cursor != "" || hasMore {
 		t.Fatalf("PascalCase failed JSend null data envelope = %d/%q/%v, want empty cursorless page", len(items), cursor, hasMore)
 	}
-	if !isEmptyPageResponse(pascalSuccessFalse) {
-		t.Fatalf("PascalCase failed JSend null data envelope should be treated as an empty page")
+	if isEmptyPageResponse(pascalSuccessFalse) {
+		t.Fatalf("PascalCase failed JSend null data envelope should not be treated as an empty page")
+	}
+	if !responseDeclaresFailure(pascalSuccessFalse) {
+		t.Fatalf("PascalCase failed JSend null data envelope should be detected as a declared failure")
 	}
 
 	pascalStatusFail := json.RawMessage(` + "`" + `{"Status": "Failed", "Data": null}` + "`" + `)
-	if !isEmptyPageResponse(pascalStatusFail) {
-		t.Fatalf("PascalCase status=Failed null data envelope should be treated as an empty page")
+	if isEmptyPageResponse(pascalStatusFail) {
+		t.Fatalf("PascalCase status=Failed null data envelope should not be treated as an empty page")
+	}
+	if !responseDeclaresFailure(pascalStatusFail) {
+		t.Fatalf("PascalCase status=Failed null data envelope should be detected as a declared failure")
 	}
 
 	statusSuccess := json.RawMessage(` + "`" + `{"status": "success", "data": null}` + "`" + `)
 	if isEmptyPageResponse(statusSuccess) {
 		t.Fatalf("status=success null data envelope should not be treated as an empty page")
+	}
+
+	okFalse := json.RawMessage(` + "`" + `{"ok": false, "error": "not_authed"}` + "`" + `)
+	if isEmptyPageResponse(okFalse) {
+		t.Fatalf("ok:false envelope should not be treated as an empty page")
+	}
+	if !responseDeclaresFailure(okFalse) {
+		t.Fatalf("ok:false envelope should be detected as a declared failure")
+	}
+
+	okTrue := json.RawMessage(` + "`" + `{"ok": true, "data": [{"id": "ch1"}]}` + "`" + `)
+	if responseDeclaresFailure(okTrue) {
+		t.Fatalf("ok:true envelope should not be detected as a declared failure")
+	}
+
+	pascalOkFalse := json.RawMessage(` + "`" + `{"Ok": false, "error": "not_authed"}` + "`" + `)
+	if !responseDeclaresFailure(pascalOkFalse) {
+		t.Fatalf("PascalCase Ok:false envelope should be detected as a declared failure")
+	}
+
+	noEnvelope := json.RawMessage(` + "`" + `{"id": "plain-1", "name": "widget"}` + "`" + `)
+	if responseDeclaresFailure(noEnvelope) {
+		t.Fatalf("body without success/ok/status should not be a declared failure")
 	}
 }
 
@@ -5475,6 +6346,12 @@ func TestExtractObjectIDLowercaseIdWinsOverPascal(t *testing.T) {
 func TestExtractObjectIDPascalCaseIdWinsOverUppercaseID(t *testing.T) {
 	if got := extractObjectID(map[string]any{"ID": "upper", "Id": "pascal"}); got != "pascal" {
 		t.Fatalf("PascalCase Id must precede uppercase ID: got %q", got)
+	}
+}
+
+func TestExtractObjectIDMongoID(t *testing.T) {
+	if got := extractObjectID(map[string]any{"_id": "mongo-1", "name": "Jack's"}); got != "mongo-1" {
+		t.Fatalf("MongoDB _id must precede display name: got %q", got)
 	}
 }
 `
@@ -5563,6 +6440,67 @@ func TestGenerateStoreUpsertBatchDispatchesToTypedTable(t *testing.T) {
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "test", "./internal/store")
+}
+
+func TestGeneratedUpsertBatchReportsCommittedCountAfterRollback(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := adsCampaignSpec()
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	storeTest := `package store
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+)
+
+func TestUpsertBatchDetailed_RollbackReportsZeroStored(t *testing.T) {
+	s, err := OpenWithContext(context.Background(), filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if _, err := s.DB().Exec(` + "`" + `CREATE TRIGGER abort_campaign_insert
+		BEFORE INSERT ON campaigns
+		WHEN NEW.id = 'fatal'
+		BEGIN
+			SELECT RAISE(ROLLBACK, 'forced transaction rollback');
+		END` + "`" + `); err != nil {
+		t.Fatal(err)
+	}
+
+	items := []json.RawMessage{
+		json.RawMessage(` + "`" + `{"id":"ok","name":"first"}` + "`" + `),
+		json.RawMessage(` + "`" + `{"id":"fatal","name":"second"}` + "`" + `),
+	}
+	stored, _, _, err := s.UpsertBatchDetailed("campaigns", items)
+	if err == nil {
+		t.Fatal("UpsertBatchDetailed returned nil error after forced rollback")
+	}
+	if stored != 0 {
+		t.Fatalf("stored = %d, want 0 after transaction rollback", stored)
+	}
+	for _, table := range []string{"resources", "campaigns"} {
+		var count int
+		if err := s.DB().QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s count = %d, want 0 after transaction rollback", table, count)
+		}
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "store", "rollback_count_test.go"), []byte(storeTest), 0o644))
+	runGoCommandRequired(t, outputDir, "test", "./internal/store", "-run", "TestUpsertBatchDetailed_RollbackReportsZeroStored")
+	requireGeneratedCompiles(t, outputDir)
 }
 
 // TestUpsertDispatchPreservesMultiWordResourceCasing is the regression test
@@ -5863,8 +6801,10 @@ func TestGenerateDependentSyncInjectsSubResourceParentFK(t *testing.T) {
 		"test fixture should exercise the dependent-resource sync path")
 	assert.Contains(t, syncContent, `obj["parent_id"] = parentIDJSON`,
 		"dependent sync should keep populating the generic parent_id context column")
-	assert.Contains(t, syncContent, `parentFKKey := dep.ParentTable + "_id"`,
+	assert.Contains(t, syncContent, `parentFKKey := parentFKColumnName(dep.ParentTable)`,
 		"dependent sync should derive the typed parent FK column from the parent table")
+	assert.Contains(t, syncContent, `return strings.ReplaceAll(parentTable, "-", "_") + "_id"`,
+		"typed parent FK derivation must share the schema builder hyphen-to-underscore helper")
 	assert.Contains(t, syncContent, `if _, ok := obj[parentFKKey]; !ok {`,
 		"dependent sync should not overwrite a response body value for the typed parent FK")
 	assert.Contains(t, syncContent, `obj[parentFKKey] = parentIDJSON`,
@@ -5880,6 +6820,7 @@ func TestGenerateDependentSyncInjectsSubResourceParentFK(t *testing.T) {
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -5915,7 +6856,7 @@ func TestSyncDependentResourcePopulatesTypedParentFK(t *testing.T) {
 		dependentParentFKClient{},
 		db,
 		dependentResourceDef{Name: "contacts", ParentTable: "lists", ParentIDParam: "listId", PathTemplate: "/lists/{listId}/contacts"},
-		"", false, 1, false, false, nil, nil,
+		"", false, 1, false, false, nil, nil, 1,
 	)
 	if res.Err != nil {
 		t.Fatalf("syncDependentResource error: %v", res.Err)
@@ -5945,8 +6886,46 @@ func TestSyncDependentResourcePopulatesTypedParentFK(t *testing.T) {
 	if got["contact-injected\x00list-A"] != "list-A" {
 		t.Fatalf("injected contact lists_id = %q, want list-A", got["contact-injected\x00list-A"])
 	}
-	if got["contact-preserved\x00api-list"] != "api-list" {
-		t.Fatalf("preserved contact lists_id = %q, want api-list", got["contact-preserved\x00api-list"])
+	if got["contact-preserved\x00list-A"] != "api-list" {
+		t.Fatalf("preserved contact lists_id = %q, want api-list", got["contact-preserved\x00list-A"])
+	}
+}
+
+func TestStoreFallsBackToTypedParentKey(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	items := []json.RawMessage{
+		json.RawMessage(` + "`" + `{"id":"contact-shared","lists_id":"list-A","email":"a@example.test"}` + "`" + `),
+		json.RawMessage(` + "`" + `{"id":"contact-shared","lists_id":"list-B","email":"b@example.test"}` + "`" + `),
+	}
+	if _, _, err := db.UpsertBatch("contacts", items); err != nil {
+		t.Fatalf("upsert raw contacts: %v", err)
+	}
+
+	rows, err := db.DB().Query(` + "`" + `SELECT id FROM resources WHERE resource_type = 'contacts' ORDER BY id` + "`" + `)
+	if err != nil {
+		t.Fatalf("query contact ids: %v", err)
+	}
+	defer rows.Close()
+
+	var got []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan contact id: %v", err)
+		}
+		got = append(got, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate contact ids: %v", err)
+	}
+	want := []string{"contact-shared\x00list-A", "contact-shared\x00list-B"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("contact ids = %v, want %v", got, want)
 	}
 }
 `
@@ -5954,7 +6933,7 @@ func TestSyncDependentResourcePopulatesTypedParentFK(t *testing.T) {
 	require.NoError(t, os.WriteFile(testPath, []byte(inlineTest), 0o644))
 
 	runGoCommandRequired(t, outputDir, "mod", "tidy")
-	runGoCommandRequired(t, outputDir, "test", "-run", "TestSyncDependentResourcePopulatesTypedParentFK", "./internal/cli")
+	runGoCommandRequired(t, outputDir, "test", "-run", "Test(SyncDependentResourcePopulatesTypedParentFK|StoreFallsBackToTypedParentKey)", "./internal/cli")
 }
 
 func TestSyncDependentResourceSubstitutesChainedPathParams(t *testing.T) {
@@ -6081,7 +7060,7 @@ func TestSyncDependentResourceSubstitutesChainedPathParams(t *testing.T) {
 				{Param: "messageId", Field: "id"},
 			},
 		},
-		"", false, 1, false, false, nil, nil,
+		"", false, 1, false, false, nil, nil, 1,
 	)
 	if res.Err != nil {
 		t.Fatalf("syncDependentResource error: %v", res.Err)
@@ -6103,8 +7082,8 @@ func TestSyncDependentResourceSubstitutesChainedPathParams(t *testing.T) {
 	if err := rows.Scan(&id, &messagesID, &channelsID); err != nil {
 		t.Fatalf("scan reaction: %v", err)
 	}
-	if id != "react-1" || messagesID != "msg-1" || channelsID != "chan-1" {
-		t.Fatalf("row = (%q, %q, %q), want (react-1, msg-1, chan-1)", id, messagesID, channelsID)
+	if id != "react-1\x00msg-1" || messagesID != "msg-1" || channelsID != "chan-1" {
+		t.Fatalf("row = (%q, %q, %q), want (react-1\\x00msg-1, msg-1, chan-1)", id, messagesID, channelsID)
 	}
 }
 `
@@ -6257,6 +7236,76 @@ func TestWriteThroughCachePopulatesTypedTable(t *testing.T) {
 
 	runGoCommandRequired(t, outputDir, "mod", "tidy")
 	runGoCommandRequired(t, outputDir, "test", "-run", "TestWriteThroughCachePopulatesTypedTable", "./internal/cli")
+}
+
+// TestGeneratedTypedSingleObjectSkipsEmptyIDForMongoFallback guards the
+// typed single-object path: an empty or null canonical id must not prevent a
+// valid MongoDB _id from being normalized and used as the row key.
+func TestGeneratedTypedSingleObjectSkipsEmptyIDForMongoFallback(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := adsCampaignSpec()
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	inlineTest := `package cli
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"testing"
+
+	"` + naming.CLI(apiSpec.Name) + `/internal/store"
+)
+
+func TestUpsertSingleObjectSkipsEmptyIDForMongoFallback(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatalf("open cache store: %v", err)
+	}
+	defer db.Close()
+
+	cases := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "empty id",
+			data: "{\"id\":\"\",\"_id\":{\"$oid\":\"mongo-empty\"},\"name\":\"Empty\"}",
+			want: "mongo-empty",
+		},
+		{
+			name: "null id",
+			data: "{\"id\":null,\"_id\":\"mongo-null\",\"name\":\"Null\"}",
+			want: "mongo-null",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := upsertSingleObject(db, "campaigns", json.RawMessage(tc.data)); err != nil {
+				t.Fatalf("upsertSingleObject: %v", err)
+			}
+
+			var count int
+			if err := db.DB().QueryRow("SELECT COUNT(*) FROM campaigns WHERE id = ?", tc.want).Scan(&count); err != nil {
+				t.Fatalf("query typed campaigns: %v", err)
+			}
+			if count != 1 {
+				t.Fatalf("typed campaigns for %q = %d, want 1", tc.want, count)
+			}
+		})
+	}
+}
+`
+	testPath := filepath.Join(outputDir, "internal", "cli", "typed_single_object_id_test.go")
+	require.NoError(t, os.WriteFile(testPath, []byte(inlineTest), 0o644))
+
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "-run", "TestUpsertSingleObjectSkipsEmptyIDForMongoFallback", "./internal/cli")
 }
 
 // TestWriteThroughCacheNonIDPrimaryKeyResponse guards #1439: the previous
@@ -6705,12 +7754,12 @@ func TestUpsertResourceBatchRoutesDiscriminatorItems(t *testing.T) {
 		json.RawMessage(`+"`"+`{"type":"collection","id":"c1","name":"Collection","created_at":"2026-01-01T00:00:00Z"}`+"`"+`),
 		json.RawMessage(`+"`"+`{"type":"team","id":"t1","name":"Team","created_at":"2026-01-01T00:00:00Z"}`+"`"+`),
 	}
-	stored, extractFailures, err := upsertResourceBatch(s, "network_entities", items)
+	stored, extractFailures, typedFailures, err := upsertResourceBatch(s, "network_entities", items)
 	if err != nil {
 		t.Fatalf("upsertResourceBatch: %%v", err)
 	}
-	if stored != len(items) || extractFailures != 0 {
-		t.Fatalf("stored/extractFailures = %%d/%%d, want %%d/0", stored, extractFailures, len(items))
+	if stored != len(items) || extractFailures != 0 || typedFailures != 0 {
+		t.Fatalf("stored/extractFailures/typedFailures = %%d/%%d/%%d, want %%d/0/0", stored, extractFailures, typedFailures, len(items))
 	}
 
 	for _, table := range []string{"workspaces", "collections", "teams"} {
@@ -7134,7 +8183,7 @@ func TestGeneratedOutput_MutatingCommandsHaveEnvelope(t *testing.T) {
 	require.NoError(t, err)
 	rootContent := string(rootGo)
 	assert.Contains(t, rootContent, `allow-partial-failure`)
-	assert.Contains(t, rootContent, `allowPartialFailure bool`)
+	assert.Regexp(t, regexp.MustCompile(`allowPartialFailure\s+bool`), rootContent)
 
 	// Envelope fires on --json and on piped output, but explicit format flags
 	// (--csv, --quiet, --plain) opt out of the auto-JSON path so piped agents
@@ -7144,20 +8193,49 @@ func TestGeneratedOutput_MutatingCommandsHaveEnvelope(t *testing.T) {
 	// --quiet is respected before envelope output
 	assert.Contains(t, content, "if flags.quiet {")
 
-	// --select and --compact are applied to inner data before wrapping in envelope
-	assert.Contains(t, content, "filtered := data")
-	assert.Contains(t, content, "compactFields(filtered)")
-	assert.Contains(t, content, "filterFields(filtered, flags.selectFields)")
+	// --select and --compact are applied to inner data before wrapping in
+	// envelope; collection envelopes are unwrapped first so rows nest once.
+	assert.Contains(t, content, "filtered := unwrapSingleKeyArray(data)")
+	assert.Contains(t, content, "compactFields(filtered,")
+	assert.Contains(t, content, "filterFieldsChecked(filtered, flags.selectFields)")
+	assert.Contains(t, content, "selectErrorForDryRun(selectErr, flags, data)")
 	assert.Contains(t, content, `json.Unmarshal(filtered, &parsed)`)
 
-	// Envelope bypasses printOutputWithFlags to avoid double-filtering
-	assert.Contains(t, content, `printOutput(cmd.OutOrStdout(), json.RawMessage(envelopeJSON), true)`)
+	// Envelope bypasses printOutputWithFlags to avoid double-filtering, then
+	// adopts the platform metadata wrapper before the final structured write.
+	assert.Contains(t, content, `wrapPlatformStructuredOutput(json.RawMessage(envelopeJSON), flags, resultKey, true)`)
+	assert.Contains(t, content, `printOutput(cmd.OutOrStdout(), structured, true)`)
 
-	// Dry-run is flagged honestly in the envelope
+	// After a successful print, disallowed partial failure (exit 6) must
+	// beat --select all-miss (exit 2). Mutations that partially fail keep
+	// exit 6 even when every --select path misses.
+	printIdx := strings.Index(content, `if perr := printOutput(cmd.OutOrStdout(), structured, true); perr != nil`)
+	require.GreaterOrEqual(t, printIdx, 0, "envelope path must print structured output")
+	afterPrint := content[printIdx:]
+	partialIdx := strings.Index(afterPrint, `return partialFailureErr(`)
+	selectIdx := strings.Index(afterPrint, `return selectErr`)
+	require.GreaterOrEqual(t, partialIdx, 0, "envelope path must return partialFailureErr")
+	require.GreaterOrEqual(t, selectIdx, 0, "envelope path must return selectErr")
+	assert.Less(t, partialIdx, selectIdx, "partialFailure (exit 6) must precede selectErr (exit 2)")
+
+	fallthroughPrint := strings.Index(content, `printErr := printOutputWithFlagsMeta(`)
+	require.GreaterOrEqual(t, fallthroughPrint, 0, "mutate fall-through must print via printOutputWithFlagsMeta")
+	afterFallthrough := content[fallthroughPrint:]
+	fallPartial := strings.Index(afterFallthrough, `return partialFailureErr(`)
+	fallPrintErr := strings.Index(afterFallthrough, `return printErr`)
+	require.GreaterOrEqual(t, fallPartial, 0, "mutate fall-through must return partialFailureErr")
+	require.GreaterOrEqual(t, fallPrintErr, 0, "mutate fall-through must return printErr")
+	assert.Less(t, fallPartial, fallPrintErr, "partialFailure (exit 6) must precede printErr/selectErr on fall-through")
+
+	// A completed dry run reports success and does not invent an HTTP status.
+	// verify_noop still forces success false; that assignment must not be the
+	// dry-run override.
 	assert.Contains(t, content, `flags.dryRun`)
-	assert.Contains(t, content, `envelope["dry_run"] = true`)
-	assert.Contains(t, content, `envelope["status"] = 0`)
-	assert.Contains(t, content, `envelope["success"] = false`)
+	assert.Contains(t, content, `markCompletedDryRun(envelope)`)
+	assert.NotContains(t, content, `envelope["status"] = 0`)
+	assert.NotContains(t, content, "envelope[\"dry_run\"] = true\n\t\t\t\t\tenvelope[\"status\"] = 0\n\t\t\t\t\tenvelope[\"success\"] = false")
+
+	requireGeneratedCompiles(t, outputDir)
 }
 
 // TestGeneratedOutput_PartialFailureDetectionRuntime drops a runtime
@@ -7409,6 +8487,256 @@ func TestPrintJSONFilteredSelectOverridesCompact(t *testing.T) {
 	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestCompactFieldsKeepsFrequentNestedPayloads|TestPrintJSONFilteredSelectOverridesCompact", "-count=1")
 }
 
+// TestGeneratedCompactListFieldsPreservesPresenceMarkers pins that --compact
+// (and therefore --agent) keeps a key whose presence changes the row, on
+// both the frequency path and the schema-aware path. Four local rows plus
+// one inherited row must still show _inheritedFrom on that row, while
+// verbose fields and ordinary sparse fields stay dropped. revenue is on
+// every row and is not a gravity name: the frequency path keeps it and the
+// schema-aware path drops it, so a passing schema-aware case cannot be the
+// frequency path in disguise. A key stays only when every observed value is
+// marker-sized: mixed small and bulky values in both row orders drop it on
+// both paths, and objects of 8 and 9 keys pin the size limit.
+func TestGeneratedCompactListFieldsPreservesPresenceMarkers(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("compact-markers")
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	runtimeTest := `package cli
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestCompactFieldsKeepsPresenceMarkers(t *testing.T) {
+	rows := []map[string]any{
+		{"id": "s1", "name": "Local A", "revenue": 1, "description": "verbose", "body": "verbose"},
+		{"id": "s2", "name": "Local B", "revenue": 2, "description": "verbose", "body": "verbose", "deprecated": true},
+		{
+			"id": "s3", "name": "Local C", "revenue": 3, "description": "verbose", "body": "verbose",
+			"note": "sparse text", "enabled": true, "isolated": true,
+			"_links": map[string]any{"self": "/s3"},
+			"_debug": strings.Repeat("x", compactMarkerMaxRunes+1),
+			"_note":  "line1\nline2",
+			"_blob":  map[string]any{"child": map[string]any{"id": "nested"}},
+			"_tags":  []any{"a"},
+		},
+		{"id": "s4", "name": "Local D", "revenue": 4, "description": "verbose", "body": "verbose", "override": false, "read_only": true},
+		{
+			"id": "s5", "name": "Inherited", "revenue": 5, "description": "verbose", "body": "verbose",
+			"_inheritedFrom": map[string]any{"id": "parent-1", "name": "Root"},
+			"locked": true, "inherited": true,
+		},
+	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	gravityOnly := map[string]bool{
+		"id": true, "name": true, "revenue": true,
+		"description": true, "body": true, "note": true, "enabled": true, "isolated": true,
+		"_debug": true, "_note": true, "_blob": true, "_tags": true, "_links": true,
+	}
+	withMarkers := map[string]bool{
+		"id": true, "name": true, "revenue": true,
+		"description": true, "body": true, "note": true, "enabled": true, "isolated": true,
+		"_debug": true, "_note": true, "_blob": true, "_tags": true, "_links": true,
+		"_inheritedFrom": true, "locked": true, "inherited": true, "deprecated": true,
+		"override": true, "read_only": true,
+	}
+	cases := []struct {
+		name        string
+		documented  []map[string]bool
+		keepRevenue bool
+	}{
+		{name: "frequency", keepRevenue: true},
+		{name: "schema-aware gravity-only documented map", documented: []map[string]bool{gravityOnly}},
+		{name: "schema-aware documented markers", documented: []map[string]bool{withMarkers}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compactFields(json.RawMessage(raw), tc.documented...)
+			decoded := decodePresenceRows(t, got)
+			if len(decoded) != 5 {
+				t.Fatalf("got %d rows, want 5: %s", len(decoded), got)
+			}
+			byID := map[string]map[string]any{}
+			for _, row := range decoded {
+				id, _ := row["id"].(string)
+				byID[id] = row
+			}
+			base := []string{"id", "name"}
+			if tc.keepRevenue {
+				base = append(base, "revenue")
+			}
+			assertPresenceKeys(t, byID["s1"], base...)
+			assertPresenceKeys(t, byID["s3"], base...)
+			assertPresenceKeys(t, byID["s2"], append(append([]string{}, base...), "deprecated")...)
+			assertPresenceKeys(t, byID["s4"], append(append([]string{}, base...), "override", "read_only")...)
+			assertPresenceKeys(t, byID["s5"], append(append([]string{}, base...), "_inheritedFrom", "locked", "inherited")...)
+			if byID["s2"]["deprecated"] != true {
+				t.Fatalf("deprecated = %#v", byID["s2"]["deprecated"])
+			}
+			if _, ok := byID["s4"]["override"]; !ok || byID["s4"]["override"] != false {
+				t.Fatalf("override = %#v, want false", byID["s4"]["override"])
+			}
+			if byID["s4"]["read_only"] != true || byID["s5"]["locked"] != true || byID["s5"]["inherited"] != true {
+				t.Fatalf("flag values drifted: s4=%#v s5=%#v", byID["s4"], byID["s5"])
+			}
+			parent, ok := byID["s5"]["_inheritedFrom"].(map[string]any)
+			if !ok || parent["id"] != "parent-1" || parent["name"] != "Root" {
+				t.Fatalf("_inheritedFrom = %#v", byID["s5"]["_inheritedFrom"])
+			}
+			if _, present := byID["s1"]["_inheritedFrom"]; present {
+				t.Fatalf("s1 gained _inheritedFrom: %#v", byID["s1"])
+			}
+		})
+	}
+}
+
+// One bulky value disqualifies the key. Filler rows keep it under the
+// frequency threshold, which drops to 1 on a 2-row list and would keep it anyway.
+func TestCompactFieldsRejectsBulkyPresenceMarkers(t *testing.T) {
+	small := map[string]any{"id": "parent-1", "name": "Root"}
+	eight := presenceMarkerObject(8)
+	nine := presenceMarkerObject(9)
+	bulky := strings.Repeat("x", compactMarkerMaxRunes+1)
+	plain := func(id string, revenue int) map[string]any {
+		return map[string]any{"id": id, "name": id, "revenue": revenue}
+	}
+	control := []map[string]any{
+		{"id": "a", "name": "A", "revenue": 1, "_provenance": small, "deprecated": true},
+		{"id": "b", "name": "B", "revenue": 2, "_provenance": small, "deprecated": false},
+		{"id": "c", "name": "C", "revenue": 3, "_bound": eight},
+		plain("d", 4),
+		{"id": "e", "name": "E", "revenue": 5, "_toobig": nine},
+	}
+	smallThenBulky := []map[string]any{
+		{"id": "a", "name": "A", "revenue": 1, "_provenance": eight, "deprecated": false},
+		{"id": "b", "name": "B", "revenue": 2, "_provenance": nine, "deprecated": bulky},
+		plain("c", 3),
+		plain("d", 4),
+		plain("e", 5),
+	}
+	bulkyThenSmall := []map[string]any{
+		{"id": "a", "name": "A", "revenue": 1, "_provenance": nine, "deprecated": bulky},
+		{"id": "b", "name": "B", "revenue": 2, "_provenance": eight, "deprecated": true},
+		plain("c", 3),
+		plain("d", 4),
+		plain("e", 5),
+	}
+	documented := map[string]bool{
+		"id": true, "name": true, "revenue": true,
+		"_provenance": true, "deprecated": true, "_bound": true, "_toobig": true,
+	}
+	cases := []struct {
+		name        string
+		rows        []map[string]any
+		documented  []map[string]bool
+		keepRevenue bool
+		keepMarkers bool
+	}{
+		{name: "frequency control", rows: control, keepRevenue: true, keepMarkers: true},
+		{name: "schema-aware control", rows: control, documented: []map[string]bool{documented}, keepMarkers: true},
+		{name: "frequency small then bulky", rows: smallThenBulky, keepRevenue: true},
+		{name: "schema-aware small then bulky", rows: smallThenBulky, documented: []map[string]bool{documented}},
+		{name: "frequency bulky then small", rows: bulkyThenSmall, keepRevenue: true},
+		{name: "schema-aware bulky then small", rows: bulkyThenSmall, documented: []map[string]bool{documented}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.rows)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			got := compactFields(json.RawMessage(raw), tc.documented...)
+			decoded := decodePresenceRows(t, got)
+			if len(decoded) != len(tc.rows) {
+				t.Fatalf("got %d rows, want %d: %s", len(decoded), len(tc.rows), got)
+			}
+			byID := map[string]map[string]any{}
+			for _, row := range decoded {
+				id, _ := row["id"].(string)
+				byID[id] = row
+			}
+			base := []string{"id", "name"}
+			if tc.keepRevenue {
+				base = append(base, "revenue")
+			}
+			if !tc.keepMarkers {
+				for _, id := range []string{"a", "b", "c", "d", "e"} {
+					assertPresenceKeys(t, byID[id], base...)
+				}
+				return
+			}
+			assertPresenceKeys(t, byID["a"], append(append([]string{}, base...), "_provenance", "deprecated")...)
+			assertPresenceKeys(t, byID["b"], append(append([]string{}, base...), "_provenance", "deprecated")...)
+			assertPresenceKeys(t, byID["c"], append(append([]string{}, base...), "_bound")...)
+			assertPresenceKeys(t, byID["d"], base...)
+			assertPresenceKeys(t, byID["e"], base...)
+			if byID["a"]["deprecated"] != true || byID["b"]["deprecated"] != false {
+				t.Fatalf("deprecated values drifted: a=%#v b=%#v", byID["a"]["deprecated"], byID["b"]["deprecated"])
+			}
+			bound, ok := byID["c"]["_bound"].(map[string]any)
+			if !ok || len(bound) != 8 {
+				t.Fatalf("_bound = %#v, want 8 scalar keys", byID["c"]["_bound"])
+			}
+			if _, present := byID["e"]["_toobig"]; present {
+				t.Fatalf("9-key object survived compaction: %#v", byID["e"])
+			}
+		})
+	}
+}
+
+func presenceMarkerObject(n int) map[string]any {
+	obj := make(map[string]any, n)
+	const keys = "abcdefghi"
+	for i := 0; i < n; i++ {
+		obj[keys[i:i+1]] = "v"
+	}
+	return obj
+}
+
+func decodePresenceRows(t *testing.T, raw json.RawMessage) []map[string]any {
+	t.Helper()
+	var rows []map[string]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("compactFields returned invalid JSON: %v\n%s", err, raw)
+	}
+	return rows
+}
+
+func assertPresenceKeys(t *testing.T, row map[string]any, want ...string) {
+	t.Helper()
+	if row == nil {
+		t.Fatalf("missing row, want keys %v", want)
+	}
+	got := make(map[string]bool, len(row))
+	for key := range row {
+		got[key] = true
+	}
+	if len(got) != len(want) {
+		t.Fatalf("keys = %#v, want %v", row, want)
+	}
+	for _, key := range want {
+		if !got[key] {
+			t.Fatalf("keys = %#v, want %v", row, want)
+		}
+	}
+}
+`
+	testPath := filepath.Join(outputDir, "internal", "cli", "compact_presence_markers_test.go")
+	require.NoError(t, os.WriteFile(testPath, []byte(runtimeTest), 0o644))
+
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestCompactFieldsKeepsPresenceMarkers|TestCompactFieldsRejectsBulkyPresenceMarkers", "-count=1")
+}
+
 // matchClosingBrace walks s from start, finds the first `{`, then returns
 // the index of the matching `}` by counting depth. Returns -1 if either no
 // opening brace exists at/after start or the input is unbalanced.
@@ -7456,11 +8784,11 @@ func TestCompactObjectFieldsPreservesPayloadFields(t *testing.T) {
 	require.GreaterOrEqual(t, objEnd, 0, "compactVerboseObjectFields map literal must close")
 	objBody := body[objStart : objEnd+1]
 
-	for _, payload := range []string{`"body"`, `"content"`, `"html"`, `"markdown"`} {
+	for _, payload := range []string{`"body"`, `"content"`, `"description"`, `"html"`, `"markdown"`} {
 		assert.NotContains(t, objBody, payload,
 			"compactVerboseObjectFields must not list %s — those fields are the primary payload on single-object get responses", payload)
 	}
-	for _, metadata := range []string{`"description"`, `"comments"`, `"attachments"`} {
+	for _, metadata := range []string{`"comments"`, `"attachments"`} {
 		assert.Contains(t, objBody, metadata,
 			"compactVerboseObjectFields must still strip %s — that field is metadata on single-object responses, not payload", metadata)
 	}
@@ -7476,8 +8804,11 @@ func TestPaginatedGetExemptsCursorParamFromZeroStripping(t *testing.T) {
 	require.NoError(t, err, "template must exist: %s", path)
 	body := string(data)
 
-	cleanStart := strings.Index(body, "clean := map[string]string{}")
-	require.GreaterOrEqual(t, cleanStart, 0, "paginatedGet must declare a clean map")
+	fnStart := strings.Index(body, "func paginatedGet(")
+	require.GreaterOrEqual(t, fnStart, 0, "paginatedGet must exist")
+	cleanRel := strings.Index(body[fnStart:], "clean := map[string]string{}")
+	require.GreaterOrEqual(t, cleanRel, 0, "paginatedGet must declare a clean map")
+	cleanStart := fnStart + cleanRel
 	loopEnd := strings.Index(body[cleanStart:], "if !fetchAll")
 	require.GreaterOrEqual(t, loopEnd, 0, "expected fetchAll branch after clean loop")
 	cleanBlock := body[cleanStart : cleanStart+loopEnd]
@@ -7486,6 +8817,55 @@ func TestPaginatedGetExemptsCursorParamFromZeroStripping(t *testing.T) {
 		"paginatedGet's clean loop must reference cursorParam so the cursor key is exempt from zero-stripping")
 	assert.NotContains(t, cleanBlock, `if v != "" && v != "0" && v != "false"`,
 		`the unconditional v != "" && v != "0" && v != "false" filter incorrectly drops cursor="0" for offset-paginated APIs`)
+	assert.NotContains(t, cleanBlock, `v != "0" && v != "false"`,
+		"paginatedGet must not drop operator-set false/0 by inspecting the stringified value alone")
+}
+
+// The exemption above must stay scoped to offset pagination. Under id-cursor
+// pagination 0 is not a real record id, so sending cursor=0 (what an unset
+// cursor flag produces) makes the API return an empty page — and every list
+// command reports zero rows while the endpoint itself is healthy.
+func TestPaginatedGetScopesCursorZeroExemptionToOffsetPagination(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("cursor-zero-scope")
+	apiSpec.Resources = map[string]spec.Resource{
+		"items": {
+			Description: "Manage items",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/items",
+					Description: "List items",
+					Pagination: &spec.Pagination{
+						Type:        "cursor",
+						CursorParam: "after",
+						LimitParam:  "limit",
+					},
+				},
+			},
+		},
+	}
+	outputDir := filepath.Join(t.TempDir(), "cursor-zero-scope-pp-cli")
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	path := filepath.Join(outputDir, "internal", "cli", "helpers.go")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err, "generated helper must exist: %s", path)
+	body := string(data)
+
+	fnStart := strings.Index(body, "func paginatedGet(")
+	require.GreaterOrEqual(t, fnStart, 0, "paginatedGet must exist")
+	cleanRel := strings.Index(body[fnStart:], "clean := map[string]string{}")
+	require.GreaterOrEqual(t, cleanRel, 0, "paginatedGet must declare a clean map")
+	cleanStart := fnStart + cleanRel
+	loopEnd := strings.Index(body[cleanStart:], "if !fetchAll")
+	require.GreaterOrEqual(t, loopEnd, 0, "expected fetchAll branch after clean loop")
+	cleanBlock := body[cleanStart : cleanStart+loopEnd]
+
+	assert.Contains(t, cleanBlock, `k == cursorParam && paginationType == "offset"`,
+		`the cursor zero-value exemption must be gated on offset pagination; an unconditional exemption sends cursor=0 for id-cursor APIs and silently empties every list command`)
+	requireGeneratedCompiles(t, outputDir)
 }
 
 // TestPipedJsonGateRespectsExplicitFormatFlags pins the contract: the
@@ -7529,7 +8909,7 @@ func TestPipedJsonGateRespectsExplicitFormatFlags(t *testing.T) {
 func TestRequiredFlagCommands_HelpFallbackOnEmptyInvocation(t *testing.T) {
 	t.Parallel()
 
-	guard := "if cmd.Flags().NFlag() == 0 && len(args) == 0 && !flags.dryRun {"
+	guard := "if !hasChangedLocalFlags(cmd) && len(args) == 0 && !flags.dryRun {"
 
 	for _, path := range []string{
 		filepath.Join("templates", "command_endpoint.go.tmpl"),
@@ -7543,7 +8923,7 @@ func TestRequiredFlagCommands_HelpFallbackOnEmptyInvocation(t *testing.T) {
 		require.GreaterOrEqual(t, guardIdx, 0,
 			"%s must guard empty invocation by returning cmd.Help() before required-flag checks", path)
 
-		requireIdx := strings.Index(body, `return fmt.Errorf("required flag \"%s\" not set",`)
+		requireIdx := strings.Index(body, `return dryRunValidationErr(cmd, flags, fmt.Errorf("required flag \"%s\" not set",`)
 		require.GreaterOrEqual(t, requireIdx, 0,
 			"%s must continue emitting required-flag validation", path)
 
@@ -7592,6 +8972,28 @@ func TestRequiredFlagCommands_HelpFallbackGatedToRequiredInput(t *testing.T) {
 					},
 				},
 			},
+			"notes": {
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/notes"},
+					"create": {
+						Method: "POST",
+						Path:   "/notes",
+						Body: []spec.Param{
+							{Name: "tone", Type: "string", EnumUnsatisfiable: true},
+							{Name: "note", Type: "string"},
+						},
+					},
+				},
+			},
+			"ping": {
+				Endpoints: map[string]spec.Endpoint{
+					"send": {
+						Method: "POST",
+						Path:   "/ping",
+						Body:   []spec.Param{{Name: "tone", Type: "string", EnumUnsatisfiable: true}},
+					},
+				},
+			},
 		},
 	}
 
@@ -7599,7 +9001,7 @@ func TestRequiredFlagCommands_HelpFallbackGatedToRequiredInput(t *testing.T) {
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
 
-	guard := "if cmd.Flags().NFlag() == 0 && len(args) == 0 && !flags.dryRun {"
+	guard := "if !hasChangedLocalFlags(cmd) && len(args) == 0 && !flags.dryRun {"
 
 	listBytes, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "items_list.go"))
 	require.NoError(t, err)
@@ -7616,6 +9018,289 @@ func TestRequiredFlagCommands_HelpFallbackGatedToRequiredInput(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(promotedBytes), guard,
 		"required-body promoted command must short-circuit to help on bare invocation")
+
+	notesBytes, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "notes_create.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(notesBytes), guard,
+		"optional body with an unsatisfiable enum must still execute on a bare call")
+	assert.NotContains(t, string(notesBytes), `"pp:requires-input"`)
+	assert.Contains(t, string(notesBytes), "schema permits no value")
+	assert.Contains(t, string(notesBytes), `cmd.Flags().Changed("tone")`)
+
+	pingBytes, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "promoted_ping.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(pingBytes), guard,
+		"promoted optional body with an unsatisfiable enum must still execute on a bare call")
+	assert.NotContains(t, string(pingBytes), `"pp:requires-input"`)
+	assert.Contains(t, string(pingBytes), "schema permits no value")
+}
+
+// A property that is required only inside an OPTIONAL nested body object is a
+// conditional requirement: the flags stay optional on the command, the group is
+// validated only when one of its flags is supplied, and a bare call executes
+// instead of printing help. A required nested object keeps its required flags
+// and the help fallback.
+func TestOptionalNestedRequiredBodyFlags_AreConditional(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := &spec.APISpec{
+		Name:    "nested-required",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth:    spec.AuthConfig{Type: "api_key", Header: "X-Key", In: "header", EnvVars: []string{"NR_API_KEY"}},
+		Config:  spec.ConfigSpec{Format: "toml", Path: "~/.config/nested-required-pp-cli/config.toml"},
+		Resources: map[string]spec.Resource{
+			"sessions": {
+				Endpoints: map[string]spec.Endpoint{
+					"logout": {
+						Method: "POST",
+						Path:   "/sessions/logout",
+						Body: []spec.Param{{
+							Name: "screenShare", Type: "object",
+							Fields: []spec.Param{
+								{Name: "code", Type: "string", Required: true},
+								{Name: "note", Type: "string"},
+							},
+						}},
+					},
+					"create": {
+						Method: "POST",
+						Path:   "/sessions",
+						Body: []spec.Param{{
+							Name: "owner", Type: "object", Required: true,
+							Fields: []spec.Param{
+								{Name: "name", Type: "string", Required: true},
+								{Name: "email", Type: "string"},
+							},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	guard := "if !hasChangedLocalFlags(cmd) && len(args) == 0 && !flags.dryRun {"
+
+	optional := readGeneratedFile(t, outputDir, "internal", "cli", "sessions_logout.go")
+	assert.NotContains(t, optional, guard, "all-optional body (nested required is conditional) must run on a bare call")
+	assert.NotContains(t, optional, `"pp:requires-input"`)
+	assert.Contains(t, optional, `if (cmd.Flags().Changed("screen-share-code")`,
+		"nested required flag must be validated only when a flag of the group is supplied")
+	assert.Contains(t, optional, `"screen-share-code"`)
+
+	control := readGeneratedFile(t, outputDir, "internal", "cli", "sessions_create.go")
+	assert.Contains(t, control, guard, "required nested object must keep the help fallback")
+	assert.Contains(t, control, `"pp:requires-input": "true"`)
+	assert.Contains(t, control, `if !cmd.Flags().Changed("owner-name") && bodyOwnerName == "" && !requiredInputWaived() {`,
+		"required object's required child must be unconditionally required")
+	requireGeneratedCompiles(t, outputDir)
+}
+
+// Runs the generated CLI against a capture server and asserts the serialized
+// request bodies: an optional wrapper object with required children is omitted
+// when none of its flags is supplied, sent with its conditional required check
+// enforced when one is, and a required wrapper keeps its wrapper shape.
+func TestOptionalNestedRequiredBodyFlags_RequestBodyOnTheWire(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+
+	apiSpec := minimalSpec("nestedwire")
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	apiSpec.Learn.Disabled = true
+	apiSpec.Resources = map[string]spec.Resource{
+		"sessions": {
+			Endpoints: map[string]spec.Endpoint{
+				"logout": {
+					Method: "POST", Path: "/sessions/logout",
+					Body: []spec.Param{{
+						Name: "screenShare", Type: "object",
+						Fields: []spec.Param{
+							{Name: "code", Type: "string", Required: true},
+							{Name: "note", Type: "string"},
+						},
+					}},
+				},
+				"create": {
+					Method: "POST", Path: "/sessions",
+					Body: []spec.Param{{
+						Name: "owner", Type: "object", Required: true,
+						Fields: []spec.Param{
+							{Name: "name", Type: "string", Required: true},
+							{Name: "email", Type: "string"},
+						},
+					}},
+				},
+				"wrapopt": {
+					Method: "POST", Path: "/sessions/wrapopt",
+					Body: []spec.Param{{
+						Name: "a", Type: "object", Required: true,
+						Fields: []spec.Param{{
+							Name: "b", Type: "object",
+							Fields: []spec.Param{{Name: "c", Type: "string", Required: true}},
+						}},
+					}},
+				},
+				"enrolllabel": {
+					Method: "POST", Path: "/sessions/enrolllabel",
+					Body: []spec.Param{
+						{
+							Name: "a", Type: "object", Required: true,
+							Fields: []spec.Param{
+								{Name: "label", Type: "string"},
+								{Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}},
+							},
+						},
+						{Name: "note", Type: "string"},
+					},
+				},
+				"defobj": {
+					Method: "POST", Path: "/sessions/defobj",
+					Body: []spec.Param{{
+						Name: "a", Type: "object", Required: true,
+						Fields: []spec.Param{{
+							Name: "m", Type: "object", Required: true,
+							Default: map[string]any{"s": "d"},
+							Fields:  []spec.Param{{Name: "s", Type: "string", Required: true}},
+						}},
+					}},
+				},
+				"enroll": {
+					Method: "POST", Path: "/sessions/enroll",
+					Body: []spec.Param{
+						{
+							Name: "owner", Type: "object", Required: true,
+							Fields: []spec.Param{{
+								Name: "profile", Type: "object",
+								Fields: []spec.Param{{Name: "id", Type: "string", Required: true}},
+							}},
+						},
+						{Name: "note", Type: "string"},
+					},
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+	requireGeneratedCompiles(t, outputDir)
+	binaryName := naming.CLI(apiSpec.Name)
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	binaryPath := filepath.Join(outputDir, binaryName)
+	runGoCommand(t, outputDir, "build", "-o", binaryName, "./cmd/"+naming.CLI(apiSpec.Name))
+
+	home := t.TempDir()
+	env := []string{
+		naming.EnvPrefix(apiSpec.Name) + "_BASE_URL=" + server.URL,
+		"HOME=" + home,
+		"USERPROFILE=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
+		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
+		"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
+		// Blank any inherited verify/dogfood mode so it cannot short-circuit the POST.
+		"PRINTING_PRESS_VERIFY=",
+		"PRINTING_PRESS_VERIFY_LIVE_HTTP=",
+		"PRINTING_PRESS_DOGFOOD=",
+	}
+	run := func(args ...string) (int, string, int) {
+		t.Helper()
+		mu.Lock()
+		bodies = nil
+		mu.Unlock()
+		code, stdout, stderr := runGeneratedBinaryExitEnv(t, binaryPath, env, append([]string{"--home", home, "--json"}, args...)...)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(bodies) == 0 {
+			return code, "", 0
+		}
+		require.Len(t, bodies, 1, "stdout:\n%s\nstderr:\n%s", stdout, stderr)
+		return code, bodies[0], 1
+	}
+
+	t.Run("optional wrapper, no flags: wrapper key omitted", func(t *testing.T) {
+		code, body, n := run("sessions", "logout")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n, "the bare call must send exactly one request")
+		assert.NotContains(t, body, "screenShare")
+		var decoded map[string]any
+		if body != "" {
+			require.NoError(t, json.Unmarshal([]byte(body), &decoded))
+		}
+		assert.Empty(t, decoded)
+	})
+	t.Run("optional wrapper, one flag: wrapper present", func(t *testing.T) {
+		code, body, n := run("sessions", "logout", "--screen-share-code", "abc")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n)
+		var decoded map[string]map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &decoded))
+		assert.Equal(t, map[string]any{"code": "abc"}, decoded["screenShare"])
+	})
+	t.Run("optional wrapper, sibling flag only: conditional required check enforced", func(t *testing.T) {
+		code, body, n := run("sessions", "logout", "--screen-share-note", "x")
+		assert.NotEqual(t, 0, code)
+		assert.Zero(t, n, "no request may be sent when the group is incomplete")
+		assert.Empty(t, body)
+	})
+	t.Run("multi-root required parent holding only an optional group still needs input", func(t *testing.T) {
+		_, _, n := run("sessions", "enroll")
+		assert.Zero(t, n, "a bare call must print help, not send a body missing the required parent")
+		code, body, n := run("sessions", "enroll", "--owner-profile-id", "p1")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n)
+		var decoded map[string]map[string]map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &decoded))
+		assert.Equal(t, map[string]any{"id": "p1"}, decoded["owner"]["profile"])
+	})
+	t.Run("multi-root required parent with optional scalar kept still needs input", func(t *testing.T) {
+		_, _, n := run("sessions", "enrolllabel")
+		assert.Zero(t, n, "a bare call must be refused, not send {} without the required parent")
+		code, body, n := run("sessions", "enrolllabel", "--a-label", "x")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n)
+		assert.JSONEq(t, `{"a":{"label":"x"}}`, body)
+	})
+	t.Run("required object child with an object default still guards its required descendant", func(t *testing.T) {
+		_, _, n := run("sessions", "defobj")
+		assert.Zero(t, n, "a bare call must be refused by the m.s check")
+		code, body, n := run("sessions", "defobj", "--a-m-s", "v")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n)
+		assert.JSONEq(t, `{"a":{"m":{"s":"v"}}}`, body)
+	})
+	t.Run("sole required root with optional object child: bare call sends {\"a\":{}}", func(t *testing.T) {
+		code, body, n := run("sessions", "wrapopt")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n)
+		assert.JSONEq(t, `{"a":{}}`, body)
+	})
+	t.Run("required wrapper unchanged", func(t *testing.T) {
+		code, body, n := run("sessions", "create", "--owner-name", "Ann")
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, n)
+		var decoded map[string]map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &decoded))
+		assert.Equal(t, map[string]any{"name": "Ann"}, decoded["owner"])
+		_, _, n = run("sessions", "create")
+		assert.Zero(t, n, "required wrapper with no flags must not send a request")
+	})
 }
 
 func TestEndpointFixturesEmittedFromSpec(t *testing.T) {
@@ -7633,6 +9318,7 @@ func TestEndpointFixturesEmittedFromSpec(t *testing.T) {
 					Params:                  []spec.Param{{Name: "q", Type: "string", Required: true}},
 					Example:                 "  endpoint-fixtures-pp-cli lookup --q example-page",
 					HappyArgs:               "--q=example-page",
+					HappyStdin:              `{"query":"synthetic"}`,
 					LiveDogfoodRequiresTier: "enterprise",
 				},
 			},
@@ -7668,6 +9354,8 @@ func TestEndpointFixturesEmittedFromSpec(t *testing.T) {
 		"promoted command must prefer the spec-declared Cobra example")
 	assert.Contains(t, promoted, `"pp:happy-args": "--q=example-page"`,
 		"promoted command must carry spec-declared happy-path fixtures for live dogfood")
+	assert.Contains(t, promoted, `"pp:happy-stdin": "{\"query\":\"synthetic\"}"`,
+		"promoted command must carry spec-declared stdin fixtures for live dogfood")
 	assert.Contains(t, promoted, `"pp:requires-tier": "enterprise"`,
 		"promoted command must carry spec-declared live dogfood tier requirements")
 
@@ -7680,8 +9368,10 @@ func TestEndpointFixturesEmittedFromSpec(t *testing.T) {
 		"non-promoted endpoint commands should carry spec-declared live dogfood tier requirements")
 
 	withoutHappyArgs := readGeneratedFile(t, outputDir, "internal", "cli", "items_get.go")
-	assert.Contains(t, withoutHappyArgs, `Example:     "  endpoint-fixtures-pp-cli items get 550e8400-e29b-41d4-a716-446655440000"`,
-		"endpoints without example must keep the existing synthesized example")
+	assert.NotContains(t, withoutHappyArgs, "550e8400-e29b-41d4-a716-446655440000",
+		"endpoints without a derivable id must not invent a synthetic UUID Example")
+	assert.NotContains(t, withoutHappyArgs, "Example:",
+		"endpoints without a derivable id must omit the synthesized Cobra Example")
 	assert.NotContains(t, withoutHappyArgs, "pp:happy-args",
 		"endpoints without happy_args must keep the existing annotation shape")
 	assert.NotContains(t, withoutHappyArgs, "pp:requires-tier",
@@ -7710,6 +9400,22 @@ func TestEndpointHasRequiredInputMirrorsTemplateGates(t *testing.T) {
 		{"required positional only", spec.Endpoint{Method: "GET", Params: []spec.Param{{Name: "id", Required: true, Positional: true}}}, false},
 		{"required body field", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "title", Required: true}}}, true},
 		{"optional body only", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "note"}}}, false},
+		{"optional body with unsatisfiable enum", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "disjoint", Type: "string", EnumUnsatisfiable: true}}}, false},
+		{"required body beside unsatisfiable enum", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "title", Required: true}, {Name: "disjoint", Type: "string", EnumUnsatisfiable: true}}}, true},
+		{"optional object with required child is conditional, not required input", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "screenShare", Type: "object", Fields: []spec.Param{{Name: "code", Type: "string", Required: true}}}}}, false},
+		{"required object with required child", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "owner", Type: "object", Required: true, Fields: []spec.Param{{Name: "name", Type: "string", Required: true}}}}}, true},
+		{"required object with only optional children", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "owner", Type: "object", Required: true, Fields: []spec.Param{{Name: "name", Type: "string"}}}}}, false},
+		{"sole required root, required object child with an object default and a required descendant", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "m", Type: "object", Required: true, Default: map[string]any{"s": "d"}, Fields: []spec.Param{{Name: "s", Type: "string", Required: true}}}}}}}, true},
+		{"sole required root whose only child is an optional object with a required grandchild is not required input", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}}}}}}, false}, // sole root: bodyResourceWrap emits {"a":{}} unconditionally, a valid bare call
+		{"required parent with optional-object child plus root sibling", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}}}}, {Name: "other", Type: "string"}}}, true},
+		{"required parent with a required scalar and an optional object", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "s", Type: "string", Required: true}, {Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}}}}}}, true},
+		{"required parent whose only child is an optional object without required descendants", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string"}}}}}}}, false},
+		{"multi-root required parent, optional scalar kept, optional object with required grandchild dropped", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "label", Type: "string"}, {Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}}}}, {Name: "other", Type: "string"}}}, true},
+		{"multi-root required parent with a required scalar kept (guard on the child)", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "s", Type: "string", Required: true}, {Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}}}}, {Name: "other", Type: "string"}}}, true},
+		{"nested required parent under a sole required root with only optional kept children: the optional group sits at the flag-depth cap, so no check can be emitted", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "m", Type: "object", Required: true, Fields: []spec.Param{{Name: "x", Type: "string"}, {Name: "y", Type: "object", Fields: []spec.Param{{Name: "z", Type: "string", Required: true}}}}}}}}}, false},
+		{"sole root with only optional scalar and optional-object children", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Required: true, Fields: []spec.Param{{Name: "label", Type: "string"}, {Name: "b", Type: "object", Fields: []spec.Param{{Name: "c", Type: "string", Required: true}}}}}}}, false},
+		{"optional parent with required scalar, root sibling", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "a", Type: "object", Fields: []spec.Param{{Name: "s", Type: "string", Required: true}}}, {Name: "other", Type: "string"}}}, false},
+		{"optional object with required child beside required top-level field", spec.Endpoint{Method: "POST", Body: []spec.Param{{Name: "title", Type: "string", Required: true}, {Name: "screenShare", Type: "object", Fields: []spec.Param{{Name: "code", Type: "string", Required: true}}}}}, true},
 		{"GET with required body ignored", spec.Endpoint{Method: "GET", Body: []spec.Param{{Name: "title", Required: true}}}, false},
 	}
 	for _, tc := range cases {
@@ -7832,6 +9538,10 @@ func TestGeneratedHelpers_ConditionalClassifyDeleteError(t *testing.T) {
 		require.NoError(t, err)
 		content := string(helpersGo)
 		assert.NotContains(t, content, "classifyDeleteError")
+		assert.NotContains(t, content, "func successfulNoop(")
+		assert.NotContains(t, content, "func writeNoop(")
+		assert.NotContains(t, content, "type noopResult struct")
+		assert.Contains(t, content, "func readSecretFromStdin(")
 		// classifyAPIError should always be present
 		assert.Contains(t, content, "classifyAPIError")
 	})
@@ -7850,6 +9560,8 @@ func TestGeneratedHelpers_ConditionalClassifyDeleteError(t *testing.T) {
 		require.NoError(t, err)
 		content := string(helpersGo)
 		assert.Contains(t, content, "classifyDeleteError")
+		assert.Contains(t, content, "func successfulNoop(")
+		assert.Contains(t, content, "func writeNoop(")
 		assert.Contains(t, content, "classifyAPIError")
 	})
 }
@@ -7861,6 +9573,12 @@ func TestGeneratedHelpers_IdempotentNoopsRequireOptIn(t *testing.T) {
 		Name:    "testidempotent",
 		Version: "0.1.0",
 		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:    "api_key",
+			Header:  "Authorization",
+			Format:  "Bearer {token}",
+			EnvVars: []string{"TESTIDEMPOTENT_TOKEN"},
+		},
 		Resources: map[string]spec.Resource{
 			"teams": {
 				Description: "Manage teams",
@@ -7879,6 +9597,7 @@ func TestGeneratedHelpers_IdempotentNoopsRequireOptIn(t *testing.T) {
 	inlineTest := `package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -7928,7 +9647,7 @@ func requireNoopJSON(t *testing.T, body, reason string) {
 }
 
 func TestClassifyAPIError409RequiresIdempotent(t *testing.T) {
-	err := classifyAPIError(errors.New("HTTP 409: conflict"), &rootFlags{})
+	err := classifyAPIError(os.Stdout, errors.New("HTTP 409: conflict"), &rootFlags{})
 	if err == nil {
 		t.Fatal("409 without --idempotent must be an error")
 	}
@@ -7937,15 +9656,80 @@ func TestClassifyAPIError409RequiresIdempotent(t *testing.T) {
 	}
 
 	stdout, stderr, err := captureStdoutStderr(t, func() error {
-		return classifyAPIError(errors.New("HTTP 409: conflict"), &rootFlags{idempotent: true, asJSON: true})
+		return classifyAPIError(os.Stdout, errors.New("HTTP 409: conflict"), &rootFlags{idempotent: true, asJSON: true})
 	})
 	if err != nil {
-		t.Fatalf("idempotent 409 returned error: %v", err)
+		t.Fatalf("idempotent 409 should remain a successful no-op: %v", err)
 	}
 	if stderr != "" {
 		t.Fatalf("json noop should not write stderr, got %q", stderr)
 	}
 	requireNoopJSON(t, stdout, "already_exists")
+}
+
+func TestClassifyAPIErrorUsesProvidedWriter(t *testing.T) {
+	var out bytes.Buffer
+	err := classifyAPIError(&out, errors.New("HTTP 409: conflict"), &rootFlags{idempotent: true, asJSON: true})
+	if err != nil {
+		t.Fatalf("idempotent 409 should remain a successful no-op: %v", err)
+	}
+	requireNoopJSON(t, out.String(), "already_exists")
+
+	out.Reset()
+	err = classifyAPIError(&out, errors.New("HTTP 500: server error"), &rootFlags{asJSON: true})
+	if err == nil {
+		t.Fatal("HTTP 500 must remain a non-nil error")
+	}
+	var envelope map[string]any
+	if decodeErr := json.Unmarshal(out.Bytes(), &envelope); decodeErr != nil {
+		t.Fatalf("error envelope must be JSON: %v; body=%q", decodeErr, out.String())
+	}
+	if envelope["code"] != float64(5) {
+		t.Fatalf("error envelope code = %v, want 5", envelope["code"])
+	}
+}
+
+func TestWriteNoopReturnsTypedError(t *testing.T) {
+	var out bytes.Buffer
+	err := writeNoop(&out, &rootFlags{asJSON: true}, "already_exists", "already exists (no-op)")
+	if err == nil {
+		t.Fatal("writeNoop must return a non-nil typed error")
+	}
+	if ExitCode(err) != 5 {
+		t.Fatalf("writeNoop exit code = %d, want 5", ExitCode(err))
+	}
+	requireNoopJSON(t, out.String(), "already_exists")
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("output writer failed")
+}
+
+func TestClassifyAPIErrorPropagatesNoopWriteError(t *testing.T) {
+	err := classifyAPIError(failingWriter{}, errors.New("HTTP 409: conflict"), &rootFlags{idempotent: true, asJSON: true})
+	if err == nil {
+		t.Fatal("failed noop output must return a non-nil error")
+	}
+	if ExitCode(err) != 5 {
+		t.Fatalf("failed noop output exit code = %d, want 5", ExitCode(err))
+	}
+}
+
+func TestClassifyAPIErrorOnlyDoesNotWrite(t *testing.T) {
+	stdout, stderr, err := captureStdoutStderr(t, func() error {
+		return classifyAPIErrorOnly(errors.New("HTTP 409: conflict"))
+	})
+	if err == nil {
+		t.Fatal("classify-only helper must return a non-nil error")
+	}
+	if ExitCode(err) != 5 {
+		t.Fatalf("classify-only HTTP error should use API exit code, got %d", ExitCode(err))
+	}
+	if stdout != "" || stderr != "" {
+		t.Fatalf("classify-only helper wrote output: stdout=%q stderr=%q", stdout, stderr)
+	}
 }
 
 func TestClassifyAPIErrorPreservesTypedCLIError(t *testing.T) {
@@ -7964,7 +9748,7 @@ func TestClassifyAPIErrorPreservesTypedCLIError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stdout, stderr, classified := captureStdoutStderr(t, func() error {
-				return classifyAPIError(tc.err, tc.flags)
+				return classifyAPIError(os.Stdout, tc.err, tc.flags)
 			})
 
 			if classified != tc.err {
@@ -7984,7 +9768,7 @@ func TestClassifyAPIErrorPreservesTypedCLIError(t *testing.T) {
 }
 
 func TestClassifyDeleteError404RequiresIgnoreMissing(t *testing.T) {
-	err := classifyDeleteError(errors.New("HTTP 404: not found"), &rootFlags{})
+	err := classifyDeleteError(os.Stdout, errors.New("HTTP 404: not found"), &rootFlags{})
 	if err == nil {
 		t.Fatal("404 delete without --ignore-missing must be an error")
 	}
@@ -7993,10 +9777,10 @@ func TestClassifyDeleteError404RequiresIgnoreMissing(t *testing.T) {
 	}
 
 	stdout, stderr, err := captureStdoutStderr(t, func() error {
-		return classifyDeleteError(errors.New("HTTP 404: not found"), &rootFlags{ignoreMissing: true, asJSON: true})
+		return classifyDeleteError(os.Stdout, errors.New("HTTP 404: not found"), &rootFlags{ignoreMissing: true, asJSON: true})
 	})
 	if err != nil {
-		t.Fatalf("ignore-missing 404 returned error: %v", err)
+		t.Fatalf("ignore-missing 404 should remain a successful no-op: %v", err)
 	}
 	if stderr != "" {
 		t.Fatalf("json noop should not write stderr, got %q", stderr)
@@ -8006,7 +9790,114 @@ func TestClassifyDeleteError404RequiresIgnoreMissing(t *testing.T) {
 `
 	require.NoError(t, os.WriteFile(testPath, []byte(inlineTest), 0o644))
 
-	runGoCommandRequired(t, outputDir, "test", "./internal/cli")
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "-run", "Test(Classify|WriteNoop)", "./internal/cli")
+}
+
+func TestGeneratedHelpers_ClassifiesTypedRateLimitError(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := &spec.APISpec{
+		Name:    "testratelimitclass",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"items": {
+				Description: "Manage items",
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/items", Description: "List items"},
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), "testratelimitclass-pp-cli")
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	helpers := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
+	typedMatch := "var rateLimited *platform.RateLimitedError"
+	require.Equal(t, 2, strings.Count(helpers, typedMatch),
+		"both emitted classifiers must errors.As *platform.RateLimitedError before the HTTP-status switch")
+
+	modulePath := generatedModulePath(t, outputDir)
+	testPath := filepath.Join(outputDir, "internal", "cli", "rate_limit_classify_test.go")
+	inlineTest := fmt.Sprintf(`package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	%q
+)
+
+func TestClassifyTypedRateLimit(t *testing.T) {
+	limited := &platform.RateLimitedError{EndpointClass: "read", Attempts: 3}
+	wrapped := fmt.Errorf("get items: %%w", limited)
+
+	only := classifyAPIErrorOnly(limited)
+	if got := ExitCode(only); got != 7 {
+		t.Fatalf("classifyAPIErrorOnly(RateLimitedError) exit = %%d, want 7", got)
+	}
+	if got := ExitCode(classifyAPIErrorOnly(wrapped)); got != 7 {
+		t.Fatalf("classifyAPIErrorOnly(wrapped RateLimitedError) exit = %%d, want 7", got)
+	}
+
+	var out bytes.Buffer
+	classified := classifyAPIError(&out, limited, &rootFlags{asJSON: true})
+	if got := ExitCode(classified); got != 7 {
+		t.Fatalf("classifyAPIError(RateLimitedError) exit = %%d, want 7", got)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(out.Bytes(), &envelope); err != nil {
+		t.Fatalf("typed rate-limit JSON envelope: %%v; body=%%q", err, out.String())
+	}
+	if envelope["code"] != float64(7) {
+		t.Fatalf("typed rate-limit envelope code = %%v, want 7", envelope["code"])
+	}
+	errText, _ := envelope["error"].(string)
+	if !strings.Contains(errText, "rate limited") {
+		t.Fatalf("typed rate-limit envelope error = %%q, want rate limited", errText)
+	}
+
+	out.Reset()
+	wrappedClassified := classifyAPIError(&out, wrapped, &rootFlags{asJSON: true})
+	if got := ExitCode(wrappedClassified); got != 7 {
+		t.Fatalf("classifyAPIError(wrapped RateLimitedError) exit = %%d, want 7", got)
+	}
+
+	out.Reset()
+	http429 := classifyAPIError(&out, errors.New("HTTP 429: slow down"), &rootFlags{asJSON: true})
+	if got := ExitCode(http429); got != 7 {
+		t.Fatalf("HTTP 429 exit = %%d, want 7", got)
+	}
+	if err := json.Unmarshal(out.Bytes(), &envelope); err != nil {
+		t.Fatalf("HTTP 429 JSON envelope: %%v; body=%%q", err, out.String())
+	}
+	if envelope["code"] != float64(7) {
+		t.Fatalf("HTTP 429 envelope code = %%v, want 7", envelope["code"])
+	}
+
+	if got := ExitCode(classifyAPIErrorOnly(errors.New("HTTP 500: boom"))); got != 5 {
+		t.Fatalf("HTTP 500 exit = %%d, want 5", got)
+	}
+
+	typed := usageErr(errors.New("semantic API envelope rejected input"))
+	if got := classifyAPIErrorOnly(typed); got != typed {
+		t.Fatalf("typed cliError pass-through changed: %%#v", got)
+	}
+	if got := ExitCode(typed); got != 2 {
+		t.Fatalf("typed cliError exit = %%d, want 2", got)
+	}
+}
+`, modulePath+"/internal/platform")
+
+	require.NoError(t, os.WriteFile(testPath, []byte(inlineTest), 0o644))
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "-run", "TestClassifyTypedRateLimit", "./internal/cli")
 }
 
 func TestGeneratedExport_ValidatesResourceArgument(t *testing.T) {
@@ -8102,6 +9993,9 @@ func TestGeneratedHelpers_ConditionalDataLayerFunctions(t *testing.T) {
 		},
 	}
 
+	// Post-flip: opt out so this test exercises the non-learn shape it asserts.
+	apiSpec.Learn.Disabled = true
+
 	outputDir := filepath.Join(t.TempDir(), "testdatalayer-pp-cli")
 	gen := New(apiSpec, outputDir)
 	// Force VisionSet with Store=false to bypass profiler (which marks
@@ -8192,6 +10086,7 @@ func TestUnwrapSingleKeyArray_KnownWrapperKeysUnwrap(t *testing.T) {
 		{"nodes", ` + "`{\"nodes\":[]}`" + `, ` + "`[]`" + `},
 		{"entries", ` + "`{\"entries\":[\"x\"]}`" + `, ` + "`[\"x\"]`" + `},
 		{"records", ` + "`{\"records\":[null]}`" + `, ` + "`[null]`" + `},
+		{"results with pagination metadata sibling", ` + "`{\"results\":[{\"id\":\"a\"}],\"paging\":{\"next\":{\"after\":\"1\"}}}`" + `, ` + "`[{\"id\":\"a\"}]`" + `},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -8211,6 +10106,10 @@ func TestUnwrapSingleKeyArray_PassThroughs(t *testing.T) {
 	}{
 		{"bare array", ` + "`[{\"id\":\"a\"}]`" + `},
 		{"multi-key object preserves cursor", ` + "`{\"results\":[],\"next_page_token\":\"abc\"}`" + `},
+		{"two collection siblings", ` + "`{\"results\":[],\"items\":[]}`" + `},
+		{"empty key alongside collection", ` + "`{\"\":[],\"results\":[]}`" + `},
+		{"unknown wrapper with pagination metadata", ` + "`{\"payload\":[],\"paging\":{\"next\":{}}}`" + `},
+		{"metadata without collection", ` + "`{\"paging\":{\"next\":{}}}`" + `},
 		{"unknown wrapper key", ` + "`{\"payload\":[1,2]}`" + `},
 		{"single key but not array value", ` + "`{\"data\":{\"issues\":{\"nodes\":[]}}}`" + `},
 		{"single key but value is null", ` + "`{\"results\":null}`" + `},
@@ -8658,7 +10557,7 @@ func TestBuildPromotedCommands(t *testing.T) {
 		assert.True(t, names["password-forgot"], "POST-only password-forgot resource should promote")
 	})
 
-	t.Run("single-endpoint POST with body beyond max flag depth is not promoted", func(t *testing.T) {
+	t.Run("single-endpoint POST with a depth-boundary JSON object is promoted", func(t *testing.T) {
 		t.Parallel()
 		s := &spec.APISpec{
 			Name:    "test",
@@ -8702,7 +10601,8 @@ func TestBuildPromotedCommands(t *testing.T) {
 		}
 
 		promoted := buildPromotedCommands(s)
-		assert.Empty(t, promoted, "deep-body single-endpoint POST must remain non-promoted so canonical endpoint command with --stdin stays reachable")
+		require.Len(t, promoted, 1, "the depth-boundary object flag keeps the complete body reachable in promoted commands")
+		assert.Equal(t, "orders", promoted[0].PromotedName)
 	})
 
 	t.Run("multi-endpoint resource still requires GET for promotion (write-only resources stay nested)", func(t *testing.T) {
@@ -8847,7 +10747,7 @@ type PageInfo {
 	promotedPath := filepath.Join(outputDir, "internal", "cli", "promoted_cycles.go")
 	promotedSrc, err := os.ReadFile(promotedPath)
 	require.NoError(t, err)
-	assert.Contains(t, string(promotedSrc), `Use:         "cycles <id>"`)
+	assert.Contains(t, string(promotedSrc), `Use:   "cycles <id>"`)
 	assert.Contains(t, string(promotedSrc), "cmd.AddCommand(newCyclesListCmd(flags))")
 	assert.FileExists(t, filepath.Join(outputDir, "internal", "cli", "cycles_list.go"))
 	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "cli", "cycles.go"))
@@ -9033,7 +10933,8 @@ func TestGeneratedOutput_PromotedCommandKeepsSubresourceParents(t *testing.T) {
 
 	cardsSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "account_cards_get-account.go"))
 	require.NoError(t, err)
-	assert.Regexp(t, `Example:\s+"  promsub-pp-cli account cards get-account `, string(cardsSrc))
+	assert.Contains(t, string(cardsSrc), `"get-account <accountId>"`)
+	assert.NotContains(t, string(cardsSrc), "550e8400-e29b-41d4-a716-446655440000")
 	assert.NotRegexp(t, `Example:\s+"  promsub-pp-cli account get-account `, string(cardsSrc))
 }
 
@@ -9047,19 +10948,136 @@ func TestExampleLineUsesRenderedCommandAndFlagNames(t *testing.T) {
 		Method: "POST",
 		Path:   "/account/{accountId}/request-send-money",
 		Params: []spec.Param{
-			{Name: "accountId", Type: "string", Required: true, Positional: true},
+			{Name: "accountId", Type: "string", Required: true, Positional: true, Example: "acct_123"},
 		},
 		Body: []spec.Param{
-			{Name: "idempotencyKey", Type: "string", Required: true},
+			{Name: "idempotencyKey", Type: "string", Required: true, Example: "idem-1"},
 		},
 	}
 
 	got := g.exampleLine("account request-send-money", "request_send_money", endpoint)
 
 	assert.Contains(t, got, "example-render-pp-cli account request-send-money request-send-money")
-	assert.Contains(t, got, "--idempotency-key your-token-here")
+	assert.Contains(t, got, "acct_123")
+	assert.Contains(t, got, "--idempotency-key idem-1")
 	assert.NotContains(t, got, "request_send_money")
 	assert.NotContains(t, got, "--idempotencyKey")
+}
+
+func TestExampleLineKebabCasesSnakeResourcePath(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("example-kebab")
+	g := New(apiSpec, t.TempDir())
+
+	got := g.exampleLine("time_entries", "list", spec.Endpoint{
+		Method:      "GET",
+		Path:        "/time_entries",
+		Description: "List time entries",
+	})
+	assert.Equal(t, "  example-kebab-pp-cli time-entries list", got)
+
+	got = g.exampleLine("items", "list", spec.Endpoint{
+		Method: "GET",
+		Path:   "/items",
+	})
+	assert.Equal(t, "  example-kebab-pp-cli items list", got)
+
+	got = g.exampleLine("issue_categories", "list", spec.Endpoint{
+		Method:  "GET",
+		Path:    "/issue_categories",
+		Example: "  example-kebab-pp-cli issue_categories list --from-spec",
+	})
+	assert.Equal(t, "  example-kebab-pp-cli issue_categories list --from-spec", got)
+}
+
+func TestGeneratedCommandExampleKebabCasesSnakeResource(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("snake-example")
+	apiSpec.Resources = map[string]spec.Resource{
+		"time_entries": {
+			Description: "Time entries",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/time_entries",
+					Description: "List time entries",
+				},
+				"get": {
+					Method:      "GET",
+					Path:        "/time_entries/{id}",
+					Description: "Get a time entry",
+					Params:      []spec.Param{{Name: "id", Type: "string", Required: true, Positional: true}},
+				},
+			},
+		},
+		"items": {
+			Description: "Items",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/items",
+					Description: "List items",
+				},
+				"get": {
+					Method:      "GET",
+					Path:        "/items/{id}",
+					Description: "Get an item",
+					Params:      []spec.Param{{Name: "id", Type: "string", Required: true, Positional: true}},
+				},
+			},
+		},
+		"issue_categories": {
+			Description: "Issue categories",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/issue_categories",
+					Description: "List issue categories",
+					Example:     "  snake-example-pp-cli issue_categories list --from-spec",
+				},
+				"get": {
+					Method:      "GET",
+					Path:        "/issue_categories/{id}",
+					Description: "Get an issue category",
+					Params:      []spec.Param{{Name: "id", Type: "string", Required: true, Positional: true}},
+				},
+			},
+		},
+		"my_account": {
+			Description: "Current account",
+			Endpoints: map[string]spec.Endpoint{
+				"get": {
+					Method:      "GET",
+					Path:        "/my_account",
+					Description: "Get current account",
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	timeEntries := readGeneratedFile(t, outputDir, "internal", "cli", "time_entries_list.go")
+	assert.Contains(t, timeEntries, `Example:     "  snake-example-pp-cli time-entries list"`)
+	assert.NotContains(t, timeEntries, "time_entries list")
+
+	parent := readGeneratedFile(t, outputDir, "internal", "cli", "time_entries.go")
+	assert.Regexp(t, `Use:\s+"time-entries"`, parent)
+
+	items := readGeneratedFile(t, outputDir, "internal", "cli", "items_list.go")
+	assert.Contains(t, items, `Example:     "  snake-example-pp-cli items list"`)
+
+	overridden := readGeneratedFile(t, outputDir, "internal", "cli", "issue_categories_list.go")
+	assert.Contains(t, overridden, `Example:     "  snake-example-pp-cli issue_categories list --from-spec"`)
+
+	promoted := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_my-account.go")
+	assert.Contains(t, promoted, `Example:     "  snake-example-pp-cli my-account"`)
+	assert.NotContains(t, promoted, "snake-example-pp-cli my_account")
+
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGeneratedCommandExampleKeepsDispatchParamDefault(t *testing.T) {
@@ -9095,11 +11113,15 @@ func TestGeneratedCommandExampleKeepsDispatchParamDefault(t *testing.T) {
 
 	rankSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "domain_rank.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(rankSrc), `dispatch-default-pp-cli domain rank --type domain_rank --domain example-value`)
+	assert.NotContains(t, string(rankSrc), "example-value")
+	assert.NotContains(t, string(rankSrc), "TODO: replace placeholder example values")
+	assert.NotContains(t, string(rankSrc), "Example:")
+	assert.NotContains(t, string(rankSrc), "pp:happy-args")
 
 	listSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "domain_list.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(listSrc), `dispatch-default-pp-cli domain list --limit 50`)
+	assert.Contains(t, string(listSrc), `dispatch-default-pp-cli domain list --limit 100`)
+	assert.Contains(t, string(listSrc), `"pp:happy-args": "--limit=100"`)
 }
 
 func TestGeneratedCommandExampleUsesSchemaHintsForRequiredParams(t *testing.T) {
@@ -9136,8 +11158,12 @@ func TestGeneratedCommandExampleUsesSchemaHintsForRequiredParams(t *testing.T) {
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
 	source := readGeneratedFile(t, outputDir, "internal", "cli", "reports_create.go")
-	assert.Contains(t, source, `schema-hints-pp-cli reports create --example-param from-example --enum-param snippet --default-param from-default --app INSTANTLY --fallback example-value --kind summary`)
-	assert.Contains(t, source, `// TODO: replace placeholder example values before relying on this for live dogfood.`)
+	assert.NotContains(t, source, "example-value",
+		"mixed derivable/underivable required params must not ship placeholder Example strings")
+	assert.NotContains(t, source, `// TODO: replace placeholder example values before relying on this for live dogfood.`)
+	assert.NotContains(t, source, "pp:happy-args",
+		"happy-args must stay unset when any required input is underivable")
+	assert.NotContains(t, source, "Example:")
 	requireGeneratedCompiles(t, outputDir)
 }
 
@@ -9213,8 +11239,10 @@ func TestGeneratedCommandExampleFallsBackWhenNarrativeDoesNotMatchCommand(t *tes
 	require.NoError(t, gen.Generate())
 
 	source := readGeneratedFile(t, outputDir, "internal", "cli", "users_list.go")
-	assert.Contains(t, source, `narrative-fallback-pp-cli users list --pcgs-no example-value`)
+	assert.NotContains(t, source, "example-value")
 	assert.NotContains(t, source, "p_12345")
+	assert.NotContains(t, source, "Example:")
+	assert.NotContains(t, source, "pp:happy-args")
 }
 
 func TestGeneratedCommandExampleUsesNarrativeRecipeWhenQuickStartDoesNotMatch(t *testing.T) {
@@ -9294,7 +11322,7 @@ func TestGeneratedCommandExampleEscapesQuotedNarrativeArgs(t *testing.T) {
 	t.Parallel()
 
 	apiSpec := minimalSpec("narrative-quotes")
-	apiSpec.Resources["search"] = spec.Resource{
+	apiSpec.Resources["lookup"] = spec.Resource{
 		Description: "Search",
 		Endpoints: map[string]spec.Endpoint{
 			"list": {
@@ -9318,13 +11346,13 @@ func TestGeneratedCommandExampleEscapesQuotedNarrativeArgs(t *testing.T) {
 	gen := New(apiSpec, outputDir)
 	gen.Narrative = &ReadmeNarrative{
 		QuickStart: []QuickStartStep{
-			{Command: `narrative-quotes-pp-cli search list --query "peace dollar"`},
+			{Command: `narrative-quotes-pp-cli lookup list --query "peace dollar"`},
 		},
 	}
 	require.NoError(t, gen.Generate())
 
-	source := readGeneratedFile(t, outputDir, "internal", "cli", "search_list.go")
-	assert.Contains(t, source, `"  narrative-quotes-pp-cli search list --query \"peace dollar\""`)
+	source := readGeneratedFile(t, outputDir, "internal", "cli", "lookup_list.go")
+	assert.Contains(t, source, `"  narrative-quotes-pp-cli lookup list --query \"peace dollar\""`)
 	assert.NotContains(t, source, "--query example-value")
 }
 
@@ -9518,8 +11546,9 @@ func TestGeneratedPromotedCommandExampleRejectsNarrativeChildCommand(t *testing.
 	require.NoError(t, gen.Generate())
 
 	source := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_account.go")
-	assert.Contains(t, source, `"  narrative-promoted-child-pp-cli account 550e8400-e29b-41d4-a716-446655440000"`)
+	assert.NotContains(t, source, "550e8400-e29b-41d4-a716-446655440000")
 	assert.NotContains(t, source, "account cards get-account")
+	assert.NotContains(t, source, "Example:")
 }
 
 func TestGeneratedPromotedCommandExampleRejectsUnpromotedNarrativePath(t *testing.T) {
@@ -9550,8 +11579,9 @@ func TestGeneratedPromotedCommandExampleRejectsUnpromotedNarrativePath(t *testin
 	require.NoError(t, gen.Generate())
 
 	source := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_lookup.go")
-	assert.Contains(t, source, `"  narrative-unpromoted-path-pp-cli lookup --pcgs-no example-value"`)
+	assert.NotContains(t, source, "example-value")
 	assert.NotContains(t, source, `"  narrative-unpromoted-path-pp-cli lookup create --pcgs-no 7356"`)
+	assert.NotContains(t, source, "Example:")
 }
 
 func TestDetectAgentMoneyWorkflowFromGenericMoneyMovementShape(t *testing.T) {
@@ -9854,12 +11884,22 @@ func TestGeneratedOutput_WorkflowArchiveDelegatesToSyncResource(t *testing.T) {
 			"archive --json must route syncResource event NDJSON away from stdout")
 		assert.Contains(t, src, `nil, syncEventWriter)`,
 			"archive must pass the wrapper-selected event writer into syncResource")
+		assert.Contains(t, src, `if resourcesSynced == 0 && len(resources) > 0`,
+			"archive must fail closed when every attempted resource failed")
+		assert.Contains(t, src, `workflow archive failed: 0 of %d resource(s) archived`,
+			"archive all-failed error must name the attempted resource count")
 		assert.Contains(t, syncSrc, "syncEvents io.Writer",
 			"syncResource should expose an event writer parameter for wrapper callers")
 		assert.Contains(t, syncSrc, "syncEventWriter := cmd.OutOrStdout()",
 			"direct sync should honor Cobra's stdout writer")
+		assert.Contains(t, syncSrc, "machineFormat := wantsMachineOutput(flags)",
+			"direct sync --json must detect the shared machine-format contract")
+		assert.Contains(t, syncSrc, "syncEventWriter = cmd.ErrOrStderr()",
+			"direct sync --json should route NDJSON events off stdout")
+		assert.Contains(t, syncSrc, "printJSONFiltered(cmd.OutOrStdout()",
+			"direct sync --json should emit one JSON summary document on stdout")
 		assert.Contains(t, syncSrc, "userParams, syncEventWriter)",
-			"direct sync --json should keep emitting NDJSON events on stdout")
+			"direct sync must pass the wrapper-selected event writer into syncResource")
 		assert.Contains(t, syncSrc, `fmt.Fprintf(syncEvents, `+"`"+`{"event":"sync_start"`,
 			"syncResource events should write through the selected event writer")
 
@@ -10081,17 +12121,525 @@ func TestGeneratedOutput_WorkflowArchiveJSONKeepsSyncEventsOffStdout(t *testing.
 
 	syncJSONDB := filepath.Join(t.TempDir(), "sync-json.db")
 	stdout, stderr = runGeneratedBinary(t, binaryPath, "sync", "--json", "--db", syncJSONDB)
-	assert.Empty(t, stderr)
-	assert.Contains(t, stdout, `"event":"sync_start"`,
-		"direct sync --json should keep streaming sync events to stdout")
-	assert.Contains(t, stdout, `"event":"sync_complete"`)
-	assert.Contains(t, stdout, `"event":"sync_summary"`)
+	assert.NotContains(t, stdout, `"event":"sync_`,
+		"direct sync --json stdout must be a single JSON document, not sync NDJSON")
+	assert.Contains(t, stderr, `"event":"sync_start"`,
+		"direct sync --json should still surface sync progress on stderr")
+	var syncSummary map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &syncSummary),
+		"direct sync --json stdout should be exactly one JSON document")
+	_, hasRecords := syncSummary["total_records"]
+	assert.True(t, hasRecords, "sync --json summary must include total_records, got %v", syncSummary)
 
 	syncHumanDB := filepath.Join(t.TempDir(), "sync-human.db")
 	stdout, stderr = runGeneratedBinary(t, binaryPath, "sync", "--human-friendly", "--db", syncHumanDB)
 	assert.NotContains(t, stdout, `"event":"sync_`,
 		"human-friendly sync should not emit sync NDJSON on stdout")
 	assert.Contains(t, stderr, "Sync complete:")
+}
+
+func TestGeneratedOutput_WorkflowBoundaries(t *testing.T) {
+	apiSpec := &spec.APISpec{
+		Name:    "workflowboundary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth:    spec.AuthConfig{Type: "none"},
+		Config:  spec.ConfigSpec{Format: "toml", Path: "~/.config/workflowboundary-pp-cli/config.toml"},
+		Resources: map[string]spec.Resource{
+			"alpha":   workflowBoundaryResource("/alpha"),
+			"bravo":   workflowBoundaryResource("/bravo"),
+			"charlie": workflowBoundaryResource("/charlie"),
+			"delta":   workflowBoundaryResource("/delta"),
+		},
+	}
+	apiSpec.Learn.Disabled = true
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	workflowGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "channel_workflow.go"))
+	require.NoError(t, err)
+	src := string(workflowGo)
+	assert.Contains(t, src, `"os"`, "workflow status needs os.Stat for the missing-store preflight")
+	assert.Contains(t, src, `store.OpenReadOnlyContext(cmd.Context(), dbPath)`,
+		"workflow status must use the context-aware read-only store open")
+	assert.Contains(t, src, `schemaVersion, err := s.SchemaVersion()`,
+		"workflow status must inspect the schema without running migrations")
+	assert.Contains(t, src, `local store schema version %d requires migration`,
+		"workflow status must explain why an older store cannot be inspected read-only")
+	assert.Contains(t, src, `local store schema version %d is newer than supported version`,
+		"workflow status must reject stores newer than the generated schema")
+	assert.Contains(t, src, `"workflowboundary-pp-cli/internal/cliutil"`,
+		"workflow archive must import the generated dogfood environment helper")
+	assert.Contains(t, src, `cmd.Flags().IntVar(&maxPages, "max-pages", 0`,
+		"workflow archive must leave normal archive pagination unlimited unless the operator sets a cap")
+	assert.Contains(t, src, `cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute`,
+		"workflow archive must expose a wall-clock bound with an operator escape hatch")
+	assert.Contains(t, src, `if maxPages < 0`,
+		"workflow archive must reject negative page limits instead of treating them as unlimited")
+	assert.Contains(t, src, `if timeout < 0`,
+		"workflow archive must reject negative timeouts instead of treating them as no timeout")
+	assert.Contains(t, src, `context.WithTimeout(archiveCtx, archiveTimeout)`,
+		"workflow archive must pass a timeout-bound context through store open and sync")
+	assert.Contains(t, src, `if cliutil.IsDogfoodEnv()`,
+		"workflow archive must enter its bounded dogfood path")
+	assert.Contains(t, src, `if !cmd.Flags().Changed("max-pages")`,
+		"dogfood must not override an explicit archive page cap")
+	assert.Contains(t, src, `if !cmd.Flags().Changed("timeout")`,
+		"dogfood must not override an explicit archive timeout")
+	assert.Contains(t, src, `resources = resources[:3]`,
+		"workflow archive must cap the resource list under dogfood")
+	assert.Contains(t, src, `archiveMaxPages, false`,
+		"workflow archive must pass the dogfood-aware page limit to syncResource")
+	assert.Contains(t, src, `if resourcesSynced == 0 && len(resources) > 0`,
+		"workflow archive must fail closed when every attempted resource failed")
+	assert.Contains(t, src, `workflow archive failed: 0 of %d resource(s) archived`,
+		"workflow archive all-failed error must name the attempted resource count")
+
+	substackSpec := minimalSpec("substack")
+	substackDir := filepath.Join(t.TempDir(), naming.CLI(substackSpec.Name))
+	substackGen := New(substackSpec, substackDir)
+	substackGen.VisionSet = VisionTemplateSet{Store: true, Sync: true}
+	require.NoError(t, substackGen.Generate())
+	substackWorkflow := readGeneratedFile(t, substackDir, "internal", "cli", "channel_workflow.go")
+	assert.Contains(t, substackWorkflow, `resolveSubstackPublicationIDTemplate(archiveCtx, c, flags)`,
+		"Substack archive publication preflight must share the bounded archive context")
+	assert.Contains(t, substackWorkflow, `err = workflowArchiveTimeoutError(archiveTimeout, err)`,
+		"Substack archive publication preflight must convert deadline errors into actionable archive timeout errors")
+	assert.Contains(t, substackWorkflow, `return fmt.Errorf("archiving %s: %w", resource, err)`,
+		"Substack archive publication preflight timeout must hard-fail instead of continuing")
+	assert.NotContains(t, substackWorkflow, `resolveSubstackPublicationIDTemplate(cmd.Context(), c, flags)`,
+		"Substack archive publication preflight must not bypass the archive timeout")
+
+	syncDisabledDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name)+"-nosync")
+	syncDisabledGen := New(apiSpec, syncDisabledDir)
+	syncDisabledGen.VisionSet = VisionTemplateSet{Store: true, MCP: true}
+	require.NoError(t, syncDisabledGen.Generate())
+	syncDisabledWorkflow, err := os.ReadFile(filepath.Join(syncDisabledDir, "internal", "cli", "channel_workflow.go"))
+	require.NoError(t, err)
+	syncDisabledSrc := string(syncDisabledWorkflow)
+	assert.Contains(t, syncDisabledSrc, "this read-only command cannot migrate it",
+		"store-only workflow status needs valid migration guidance")
+	assert.NotContains(t, syncDisabledSrc, "run 'workflow archive' to migrate it",
+		"store-only workflow status must not suggest an absent archive command")
+	requireGeneratedCompiles(t, syncDisabledDir)
+
+	behaviorTest := `package cli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"workflowboundary-pp-cli/internal/store"
+)
+
+func runWorkflowBoundaryCommand(args ...string) (string, string, error) {
+	root := RootCmd()
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs(args)
+	err := root.Execute()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestWorkflowStatusDoesNotCreateColdStore(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+
+	stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "status")
+	if err != nil {
+		t.Fatalf("cold status: %v; stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "No archived data") {
+		t.Fatalf("cold status stdout = %q, want empty-store message", stdout)
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		t.Fatalf("read cold home: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("cold status created home entries: %v", entries)
+	}
+}
+
+func TestWorkflowStatusReadsCompatibleStoreAndRejectsMigration(t *testing.T) {
+	compatiblePath := filepath.Join(t.TempDir(), "compatible.db")
+	db, err := store.OpenWithContext(context.Background(), compatiblePath)
+	if err != nil {
+		t.Fatalf("create compatible store: %v", err)
+	}
+	if _, err := db.DB().Exec("INSERT INTO resources (id, resource_type, data) VALUES (?, ?, ?)", "item-1", "items", "{\"id\":\"item-1\"}"); err != nil {
+		db.Close()
+		t.Fatalf("seed compatible store: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close compatible store: %v", err)
+	}
+
+	stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "status", "--db", compatiblePath)
+	if err != nil {
+		t.Fatalf("compatible status: %v; stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "items") || !strings.Contains(stdout, "1 items") {
+		t.Fatalf("compatible status stdout = %q, want item count", stdout)
+	}
+
+	migrationPath := filepath.Join(t.TempDir(), "migration.db")
+	db, err = store.OpenWithContext(context.Background(), migrationPath)
+	if err != nil {
+		t.Fatalf("create migration store: %v", err)
+	}
+	if _, err := db.DB().Exec("PRAGMA user_version = 1"); err != nil {
+		db.Close()
+		t.Fatalf("mark migration store old: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close migration store: %v", err)
+	}
+
+	_, stderr, err = runWorkflowBoundaryCommand("workflow", "status", "--db", migrationPath)
+	if err == nil || !strings.Contains(err.Error(), "requires migration") {
+		t.Fatalf("migration status error = %v, stderr=%s, want actionable migration error", err, stderr)
+	}
+	ro, err := store.OpenReadOnlyContext(context.Background(), migrationPath)
+	if err != nil {
+		t.Fatalf("reopen migration store read-only: %v", err)
+	}
+	version, err := ro.SchemaVersion()
+	if closeErr := ro.Close(); closeErr != nil {
+		t.Fatalf("close read-only migration store: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("read migration store version: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("migration store version = %d, want status to leave it at 1", version)
+	}
+
+	futurePath := filepath.Join(t.TempDir(), "future.db")
+	db, err = store.OpenWithContext(context.Background(), futurePath)
+	if err != nil {
+		t.Fatalf("create future store: %v", err)
+	}
+	if _, err := db.DB().Exec(fmt.Sprintf("PRAGMA user_version = %d", store.StoreSchemaVersion+1)); err != nil {
+		db.Close()
+		t.Fatalf("mark future store newer: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close future store: %v", err)
+	}
+
+	_, stderr, err = runWorkflowBoundaryCommand("workflow", "status", "--db", futurePath)
+	if err == nil || !strings.Contains(err.Error(), "newer than supported") {
+		t.Fatalf("future status error = %v, stderr=%s, want newer-schema error", err, stderr)
+	}
+	ro, err = store.OpenReadOnlyContext(context.Background(), futurePath)
+	if err != nil {
+		t.Fatalf("reopen future store read-only: %v", err)
+	}
+	version, err = ro.SchemaVersion()
+	if closeErr := ro.Close(); closeErr != nil {
+		t.Fatalf("close read-only future store: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("read future store version: %v", err)
+	}
+	if version != store.StoreSchemaVersion+1 {
+		t.Fatalf("future store version = %d, want status to leave it at %d", version, store.StoreSchemaVersion+1)
+	}
+}
+
+func TestWorkflowArchiveCurtailsOnlyUnderDogfood(t *testing.T) {
+	var requests int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("cursor") == "" {
+			_, _ = w.Write([]byte("{\"items\":[{\"id\":\"item-1\"}],\"has_more\":true,\"next_cursor\":\"page-2\"}"))
+			return
+		}
+		_, _ = w.Write([]byte("{\"items\":[{\"id\":\"item-2\"}],\"has_more\":false,\"next_cursor\":\"\"}"))
+	}))
+	defer server.Close()
+	t.Setenv("WORKFLOWBOUNDARY_BASE_URL", server.URL)
+
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "1")
+	stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "archive", "--db", filepath.Join(t.TempDir(), "dogfood.db"))
+	if err != nil {
+		t.Fatalf("dogfood archive: %v; stdout=%s stderr=%s", err, stdout, stderr)
+	}
+	if got := atomic.LoadInt32(&requests); got != 3 {
+		t.Fatalf("dogfood archive requests = %d, want one page for each of 3 resources", got)
+	}
+	if !strings.Contains(stdout, "across 3 resources") {
+		t.Fatalf("dogfood archive stdout = %q, want curtailed resource count", stdout)
+	}
+
+	atomic.StoreInt32(&requests, 0)
+	stdout, stderr, err = runWorkflowBoundaryCommand("workflow", "archive", "--db", filepath.Join(t.TempDir(), "dogfood-unlimited.db"), "--max-pages", "0", "--timeout", "0")
+	if err != nil {
+		t.Fatalf("dogfood archive with explicit escape: %v; stdout=%s stderr=%s", err, stdout, stderr)
+	}
+	if got := atomic.LoadInt32(&requests); got != 6 {
+		t.Fatalf("dogfood archive with explicit escape requests = %d, want two pages for each of 3 resources", got)
+	}
+
+	atomic.StoreInt32(&requests, 0)
+	t.Setenv("PRINTING_PRESS_DOGFOOD", "")
+	stdout, stderr, err = runWorkflowBoundaryCommand("workflow", "archive", "--db", filepath.Join(t.TempDir(), "normal.db"), "--timeout", "0")
+	if err != nil {
+		t.Fatalf("normal archive: %v; stdout=%s stderr=%s", err, stdout, stderr)
+	}
+	if got := atomic.LoadInt32(&requests); got != 8 {
+		t.Fatalf("normal archive requests = %d, want two pages for each of 4 resources", got)
+	}
+	if !strings.Contains(stdout, "across 4 resources") {
+		t.Fatalf("normal archive stdout = %q, want all-resource count", stdout)
+	}
+}
+
+func TestWorkflowArchiveTimeoutFailsFast(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{\"items\":[{\"id\":\"item-1\"}],\"has_more\":false,\"next_cursor\":\"\"}"))
+	}))
+	defer server.Close()
+	t.Setenv("WORKFLOWBOUNDARY_BASE_URL", server.URL)
+
+	stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "archive", "--db", filepath.Join(t.TempDir(), "timeout.db"), "--timeout", "1ms")
+	if err == nil {
+		t.Fatalf("timeout archive unexpectedly succeeded; stdout=%s stderr=%s", stdout, stderr)
+	}
+	if !strings.Contains(err.Error(), "workflow archive timed out after 1ms") {
+		t.Fatalf("timeout archive error = %v; stderr=%s", err, stderr)
+	}
+}
+
+func TestWorkflowArchiveRejectsNegativeBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag string
+		value string
+		want string
+	}{
+		{name: "max pages", flag: "--max-pages", value: "-1", want: "--max-pages must be greater than or equal to 0"},
+		{name: "timeout", flag: "--timeout", value: "-1s", want: "--timeout must be greater than or equal to 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "negative.db")
+			stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "archive", "--db", dbPath, tc.flag, tc.value)
+			if err == nil {
+				t.Fatalf("negative %s unexpectedly succeeded; stdout=%s stderr=%s", tc.flag, stdout, stderr)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("negative %s error = %v; stderr=%s", tc.flag, err, stderr)
+			}
+			if _, statErr := os.Stat(dbPath); !os.IsNotExist(statErr) {
+				t.Fatalf("negative %s created db path: stat err=%v", tc.flag, statErr)
+			}
+		})
+	}
+}
+
+func TestWorkflowArchiveFailsWhenEveryResourceErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("{\"error\":\"unauthorized\"}"))
+	}))
+	defer server.Close()
+	t.Setenv("WORKFLOWBOUNDARY_BASE_URL", server.URL)
+
+	stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "archive", "--json", "--db", filepath.Join(t.TempDir(), "all-fail.db"))
+	if err == nil {
+		t.Fatalf("all-failed archive unexpectedly succeeded; stdout=%s stderr=%s", stdout, stderr)
+	}
+	if !strings.Contains(err.Error(), "workflow archive failed: 0 of 4 resource(s) archived") {
+		t.Fatalf("all-failed archive error = %v; stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "\"resources_synced\": 0") {
+		t.Fatalf("all-failed archive stdout = %q, want resources_synced 0", stdout)
+	}
+	if strings.Contains(stdout, "Archived 0 items") {
+		t.Fatalf("all-failed archive stdout = %q, want no success-shaped human summary", stdout)
+	}
+
+	stdout, stderr, err = runWorkflowBoundaryCommand("workflow", "archive", "--db", filepath.Join(t.TempDir(), "all-fail-human.db"))
+	if err == nil {
+		t.Fatalf("all-failed human archive unexpectedly succeeded; stdout=%s stderr=%s", stdout, stderr)
+	}
+	if !strings.Contains(err.Error(), "workflow archive failed: 0 of 4 resource(s) archived") {
+		t.Fatalf("all-failed human archive error = %v; stderr=%s", err, stderr)
+	}
+	if strings.Contains(stdout, "Archived 0 items") {
+		t.Fatalf("all-failed human archive stdout = %q, want no success-shaped summary", stdout)
+	}
+}
+
+func TestWorkflowArchivePartialSuccessExitsZero(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{\"items\":[{\"id\":\"a1\"}],\"has_more\":false,\"next_cursor\":\"\"}"))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("{\"error\":\"unauthorized\"}"))
+	}))
+	defer server.Close()
+	t.Setenv("WORKFLOWBOUNDARY_BASE_URL", server.URL)
+
+	stdout, stderr, err := runWorkflowBoundaryCommand("workflow", "archive", "--json", "--db", filepath.Join(t.TempDir(), "partial.db"))
+	if err != nil {
+		t.Fatalf("partial archive: %v; stdout=%s stderr=%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "\"resources_synced\": 1") {
+		t.Fatalf("partial archive stdout = %q, want resources_synced 1", stdout)
+	}
+	if !strings.Contains(stderr, "error:") {
+		t.Fatalf("partial archive stderr = %q, want per-resource errors", stderr)
+	}
+}
+`
+	testPath := filepath.Join(outputDir, "internal", "cli", "workflow_boundary_runtime_test.go")
+	require.NoError(t, os.WriteFile(testPath, []byte(behaviorTest), 0o644))
+	storeCrashTest := `package store
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStoreWrite_KilledProcessLeavesDatabaseIntegral(t *testing.T) {
+	if os.Getenv("PP_STORE_KILL_HELPER") == "1" {
+		runStoreKillHelper()
+		return
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "data.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close seed db: %v", err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestStoreWrite_KilledProcessLeavesDatabaseIntegral$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"PP_STORE_KILL_HELPER=1",
+		"PP_STORE_KILL_DB="+dbPath,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start kill helper: %v", err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill helper: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("open killed db read-only: %v", err)
+	}
+	defer ro.Close()
+	var integrity string
+	if err := ro.DB().QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check killed db: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check = %q, want ok", integrity)
+	}
+}
+
+func runStoreKillHelper() {
+	dbPath := os.Getenv("PP_STORE_KILL_DB")
+	if dbPath == "" {
+		fmt.Fprintln(os.Stderr, "PP_STORE_KILL_DB is required")
+		os.Exit(2)
+	}
+	s, err := Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open helper db: %v\n", err)
+		os.Exit(3)
+	}
+	defer s.Close()
+
+	items := make([]json.RawMessage, 0, 100)
+	payload := strings.Repeat("x", 1024)
+	for i := 0; i < cap(items); i++ {
+		items = append(items, json.RawMessage(fmt.Sprintf(` + "`" + `{"id":"kill-%d","payload":%q}` + "`" + `, i, payload)))
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, err := s.UpsertBatch("kill_items", items); err != nil {
+			fmt.Fprintf(os.Stderr, "upsert helper batch: %v\n", err)
+			os.Exit(4)
+		}
+	}
+}
+`
+	storeCrashPath := filepath.Join(outputDir, "internal", "store", "killed_writer_integrity_test.go")
+	require.NoError(t, os.WriteFile(storeCrashPath, []byte(storeCrashTest), 0o644))
+	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestWorkflow(Status|Archive)")
+	runGoCommand(t, outputDir, "test", "./internal/store", "-run", "TestStoreWrite_KilledProcessLeavesDatabaseIntegral", "-count=1")
+	requireGeneratedCompiles(t, outputDir)
+}
+
+func workflowBoundaryResource(path string) spec.Resource {
+	return spec.Resource{
+		Description: "Workflow boundary test resource",
+		Endpoints: map[string]spec.Endpoint{
+			"list": {
+				Method:       "GET",
+				Path:         path,
+				Response:     spec.ResponseDef{Type: "array"},
+				ResponsePath: "items",
+				Pagination: &spec.Pagination{
+					Type:           "cursor",
+					CursorParam:    "cursor",
+					NextCursorPath: "next_cursor",
+					HasMoreField:   "has_more",
+				},
+			},
+		},
+	}
 }
 
 func TestGeneratedOutput_PromotedCommandCompiles(t *testing.T) {
@@ -10171,13 +12719,13 @@ func TestGeneratedOutput_PromotedCommand_TestResourceCompiles(t *testing.T) {
 	runGoCommand(t, outputDir, "build", "./...")
 }
 
-func TestGeneratedOutput_ResourceParentsHiddenWhenAPIBrowserGenerated(t *testing.T) {
+func TestGeneratedOutput_ResourceParentsVisibleWhenAPIBrowserGenerated(t *testing.T) {
 	t.Parallel()
 
 	// Multi-endpoint resource -> parent group; single-endpoint resource -> promoted command.
-	// The promoted command's presence is what triggers api_discovery.go emission, and the
-	// api browser's RunE filters on child.Hidden. Without this fix the browser was empty by
-	// construction (issue #872).
+	// Resource parents trigger api_discovery.go emission. They stay visible in
+	// root help; API discovery identifies them from pp:api-resource metadata
+	// instead of Cobra's Hidden bit.
 	apiSpec := &spec.APISpec{
 		Name:    "hiddentest",
 		Version: "0.1.0",
@@ -10208,18 +12756,40 @@ func TestGeneratedOutput_ResourceParentsHiddenWhenAPIBrowserGenerated(t *testing
 	require.FileExists(t, filepath.Join(outputDir, "internal", "cli", "api_discovery.go"))
 	require.FileExists(t, filepath.Join(outputDir, "internal", "cli", "promoted_customers.go"))
 
+	discovery, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "api_discovery.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(discovery), "ALL endpoints")
+	assert.NotContains(t, string(discovery), "full API coverage")
+	assert.NotContains(t, string(discovery), "Browse and call any API endpoint")
+
 	orders, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "orders.go"))
 	require.NoError(t, err)
-	assert.Regexp(t, `Hidden:\s+true`, string(orders),
-		"raw resource parent must be Hidden so the api browser finds it")
+	assert.NotContains(t, string(orders), "Hidden: true",
+		"raw resource parents must remain visible when the api browser is generated")
+
+	runGoCommand(t, outputDir, "mod", "tidy")
+	binaryPath := filepath.Join(outputDir, "hiddentest-pp-cli")
+	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/hiddentest-pp-cli")
+
+	helpOut, err := exec.Command(binaryPath, "--help").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(helpOut), "orders",
+		"root help must advertise raw resource parents")
+
+	apiOut, err := exec.Command(binaryPath, "api").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(apiOut), "orders",
+		"api discovery must still list visible resource parents")
+
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGeneratedOutput_ResourceParentsNotHiddenWithoutAPIBrowser(t *testing.T) {
 	t.Parallel()
 
-	// Without any single-endpoint resource to promote, api_discovery.go is not generated;
-	// hiding the resources in that case would just collapse --help without giving users
-	// a way to list them, so the parent files stay visible.
+	// Multi-endpoint resources emit an api browser even without promoted
+	// shortcuts, and the parents stay visible in --help rather than being
+	// Hidden behind that browser.
 	apiSpec := &spec.APISpec{
 		Name:    "novisibletest",
 		Version: "0.1.0",
@@ -10248,20 +12818,36 @@ func TestGeneratedOutput_ResourceParentsNotHiddenWithoutAPIBrowser(t *testing.T)
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
 
-	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "cli", "api_discovery.go"))
+	require.FileExists(t, filepath.Join(outputDir, "internal", "cli", "api_discovery.go"))
+	rootSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "root.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(rootSrc), "newAPICmd(flags)")
+
+	discovery, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "api_discovery.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(discovery), "ALL endpoints")
+	assert.NotContains(t, string(discovery), "full API coverage")
 
 	orders, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "orders.go"))
 	require.NoError(t, err)
 	assert.NotContains(t, string(orders), "Hidden: true",
-		"raw resource parent must not be Hidden when no api browser is generated")
+		"raw resource parent must remain visible when the api browser is generated")
+
+	runGoCommand(t, outputDir, "mod", "tidy")
+	binaryPath := filepath.Join(outputDir, "novisibletest-pp-cli")
+	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/novisibletest-pp-cli")
+
+	apiOut, err := exec.Command(binaryPath, "api").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(apiOut), "orders")
+	assert.Contains(t, string(apiOut), "items")
 }
 
-func TestGeneratedOutput_AgentContextIncludesHiddenResourceGroups(t *testing.T) {
+func TestGeneratedOutput_AgentContextIncludesResourceGroups(t *testing.T) {
 	t.Parallel()
 
-	// Cobra's Hidden flag is a --help curation tool; the agent-context surface
-	// must still enumerate hidden resource parents and their endpoint subcommands
-	// so agents can reach every action a CLI user could.
+	// The agent-context surface must enumerate resource parents and their
+	// endpoint subcommands so agents can reach every action a CLI user could.
 	apiSpec := &spec.APISpec{
 		Name:    "agentctxhide",
 		Version: "0.1.0",
@@ -10302,13 +12888,13 @@ func TestGeneratedOutput_AgentContextIncludesHiddenResourceGroups(t *testing.T) 
 	orders := findAgentContextCommand(payload["commands"], func(c map[string]any) bool {
 		return c["name"] == "orders"
 	})
-	require.NotNil(t, orders, "hidden resource parent must appear in agent-context")
+	require.NotNil(t, orders, "resource parent must appear in agent-context")
 	subs, ok := orders["subcommands"].([]any)
-	require.True(t, ok, "hidden resource parent must report its endpoint subcommands")
-	assert.NotEmpty(t, subs, "hidden resource parent must report its endpoint subcommands")
+	require.True(t, ok, "resource parent must report its endpoint subcommands")
+	assert.NotEmpty(t, subs, "resource parent must report its endpoint subcommands")
 }
 
-func TestGeneratedOutput_PromotedCommandNotForBuiltins(t *testing.T) {
+func TestGeneratedOutput_RejectsBuiltinResourceCollision(t *testing.T) {
 	t.Parallel()
 
 	apiSpec := &spec.APISpec{
@@ -10335,12 +12921,11 @@ func TestGeneratedOutput_PromotedCommandNotForBuiltins(t *testing.T) {
 
 	outputDir := filepath.Join(t.TempDir(), "builtintest-pp-cli")
 	gen := New(apiSpec, outputDir)
-	require.NoError(t, gen.Generate())
-
-	// "version" should NOT have a promoted command (collides with built-in)
-	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "cli", "promoted_version.go"))
-	// "users" SHOULD have a promoted command (shortcut for the resource group)
-	assert.FileExists(t, filepath.Join(outputDir, "internal", "cli", "promoted_users.go"))
+	err := gen.Generate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `derived command path "version"`)
+	assert.Contains(t, err.Error(), `resource "version"`)
+	assert.Contains(t, err.Error(), "emitted framework command")
 }
 
 // --- Unit 3: Auth Error Handling Tests ---
@@ -10479,7 +13064,7 @@ func TestGeneratedHelpers_BearerTokenAuth(t *testing.T) {
 }
 
 func TestGeneratedAuthHints_DoNotDuplicateRecoveryCommands(t *testing.T) {
-	t.Run("oauth2 error branches keep a single auth login hint", func(t *testing.T) {
+	t.Run("oauth2 without a login command names auth setup once", func(t *testing.T) {
 		t.Parallel()
 
 		apiSpec := minimalSpec("oauth2hints")
@@ -10493,19 +13078,78 @@ func TestGeneratedAuthHints_DoNotDuplicateRecoveryCommands(t *testing.T) {
 
 		helpers := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
 		helpers401 := generatedSourceBlock(t, helpers, `case strings.Contains(msg, "HTTP 401"):`, `case strings.Contains(msg, "HTTP 403"):`)
-		assert.Equal(t, 1, strings.Count(helpers401, "auth login"), helpers401)
+		assert.Equal(t, 1, strings.Count(helpers401, "auth setup"), helpers401)
+		assert.NotContains(t, helpers401, "auth login")
 		helpers403 := generatedSourceBlock(t, helpers, `case strings.Contains(msg, "HTTP 403"):`, `case strings.Contains(msg, "HTTP 404"):`)
-		assert.Equal(t, 1, strings.Count(helpers403, "auth login"), helpers403)
+		assert.Equal(t, 1, strings.Count(helpers403, "auth setup"), helpers403)
+		assert.NotContains(t, helpers403, "auth login")
 
 		tools := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 		tools401 := generatedSourceBlock(t, tools, `case strings.Contains(msg, "HTTP 401"):`, `case strings.Contains(msg, "HTTP 403"):`)
-		assert.Equal(t, 1, strings.Count(tools401, "auth login"), tools401)
+		assert.Equal(t, 1, strings.Count(tools401, "auth setup"), tools401)
+		assert.NotContains(t, tools401, "auth login")
 		tools403 := generatedSourceBlock(t, tools, `case strings.Contains(msg, "HTTP 403"):`, `default:`)
-		assert.Equal(t, 1, strings.Count(tools403, "auth login"), tools403)
+		assert.Equal(t, 1, strings.Count(tools403, "auth setup"), tools403)
+		assert.NotContains(t, tools403, "auth login")
 
 		doctor := readGeneratedFile(t, outputDir, "internal", "cli", "doctor.go")
-		assert.Contains(t, doctor, `report["auth_hint"] = "Run 'oauth2hints-pp-cli auth login' to re-authenticate."`)
+		assert.Contains(t, doctor, `report["auth_hint"] = "Run 'oauth2hints-pp-cli auth setup' for credential setup steps."`)
+		assert.Contains(t, doctor, `remediationHint := "run auth setup or auth logout"`)
+		assert.NotContains(t, doctor, "oauth2hints-pp-cli auth login")
+		assert.NotContains(t, doctor, "run auth login")
 
+		requireGeneratedCompiles(t, outputDir)
+	})
+
+	t.Run("oauth2 authorization code keeps a single auth login hint", func(t *testing.T) {
+		t.Parallel()
+
+		apiSpec := minimalSpec("oauth2codehints")
+		apiSpec.Auth = spec.AuthConfig{
+			Type:             "oauth2",
+			AuthorizationURL: "https://auth.example.com/authorize",
+			TokenURL:         "https://auth.example.com/token",
+		}
+
+		outputDir := filepath.Join(t.TempDir(), "oauth2codehints-pp-cli")
+		require.NoError(t, New(apiSpec, outputDir).Generate())
+
+		helpers := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
+		helpers401 := generatedSourceBlock(t, helpers, `case strings.Contains(msg, "HTTP 401"):`, `case strings.Contains(msg, "HTTP 403"):`)
+		assert.Equal(t, 1, strings.Count(helpers401, "auth login"), helpers401)
+		assert.NotContains(t, helpers401, "auth setup")
+		helpers403 := generatedSourceBlock(t, helpers, `case strings.Contains(msg, "HTTP 403"):`, `case strings.Contains(msg, "HTTP 404"):`)
+		assert.Equal(t, 1, strings.Count(helpers403, "auth login"), helpers403)
+
+		doctor := readGeneratedFile(t, outputDir, "internal", "cli", "doctor.go")
+		assert.Contains(t, doctor, `report["auth_hint"] = "oauth2codehints-pp-cli login"`)
+		assert.Contains(t, doctor, `remediationHint := "run auth login or auth logout"`)
+		requireGeneratedCompiles(t, outputDir)
+	})
+
+	t.Run("oauth2 on the browser template names login", func(t *testing.T) {
+		t.Parallel()
+
+		apiSpec := minimalSpec("oauth2browserhints")
+		apiSpec.Auth = spec.AuthConfig{
+			Type:    "oauth2",
+			EnvVars: []string{"OAUTH2BROWSERHINTS_TOKEN"},
+		}
+		outputDir := filepath.Join(t.TempDir(), "oauth2browserhints-pp-cli")
+		gen := New(apiSpec, outputDir)
+		gen.TrafficAnalysis = &browsersniff.TrafficAnalysis{GenerationHints: []string{"graphql_persisted_query"}}
+		require.NoError(t, gen.Generate())
+		require.True(t, gen.authLoginCommandAvailable())
+		require.False(t, gen.authSetupCommandAvailable())
+
+		helpers := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
+		helpers401 := generatedSourceBlock(t, helpers, `case strings.Contains(msg, "HTTP 401"):`, `case strings.Contains(msg, "HTTP 403"):`)
+		assert.Contains(t, helpers401, "auth login")
+		assert.NotContains(t, helpers401, "auth setup")
+
+		doctor := readGeneratedFile(t, outputDir, "internal", "cli", "doctor.go")
+		assert.Contains(t, doctor, `report["auth_hint"] = "Run 'oauth2browserhints-pp-cli auth login' to re-authenticate."`)
+		assert.NotContains(t, doctor, "oauth2browserhints-pp-cli auth setup")
 		requireGeneratedCompiles(t, outputDir)
 	})
 
@@ -10525,12 +13169,16 @@ func TestGeneratedAuthHints_DoNotDuplicateRecoveryCommands(t *testing.T) {
 
 		helpers := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
 		helpers401 := generatedSourceBlock(t, helpers, `case strings.Contains(msg, "HTTP 401"):`, `case strings.Contains(msg, "HTTP 403"):`)
-		assert.Equal(t, 1, strings.Count(helpers401, "auth set-token <token>"), helpers401)
-		assert.Contains(t, helpers401, `or export BEARERHINTS_TOKEN=\"your-token-here\"`)
+		assert.Equal(t, 1, strings.Count(helpers401, "auth set-token"), helpers401)
+		assert.Contains(t, helpers401, `echo \"$TOKEN\" | bearerhints-pp-cli auth set-token`)
+		assert.NotContains(t, helpers401, "auth set-token <token>")
+		assert.Contains(t, helpers401, `cliutil.EnvAssignHint(true, "BEARERHINTS_TOKEN", "your-token-here")`)
 
 		tools := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 		tools401 := generatedSourceBlock(t, tools, `case strings.Contains(msg, "HTTP 401"):`, `case strings.Contains(msg, "HTTP 403"):`)
-		assert.Equal(t, 1, strings.Count(tools401, "auth set-token <token>"), tools401)
+		assert.Equal(t, 1, strings.Count(tools401, "auth set-token"), tools401)
+		assert.Contains(t, tools401, `echo \"$TOKEN\" | bearerhints-pp-cli auth set-token`)
+		assert.NotContains(t, tools401, "auth set-token <token>")
 
 		requireGeneratedCompiles(t, outputDir)
 	})
@@ -10621,7 +13269,7 @@ func TestGeneratedAuthHints_BasicCredentialsAreSchemeAware(t *testing.T) {
 	helpersGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "helpers.go"))
 	require.NoError(t, err)
 	helpers := string(helpersGo)
-	assert.Contains(t, helpers, `Set Basic credentials with: export BASICAUTH_USERNAME=\"your-username\" BASICAUTH_PASSWORD=\"your-password\"`)
+	assert.Contains(t, helpers, `"Set Basic credentials with: "+cliutil.EnvAssignHint(true, "BASICAUTH_USERNAME", "your-username", "BASICAUTH_PASSWORD", "your-password")`)
 	assert.Contains(t, helpers, "check your Basic credentials")
 	assert.NotContains(t, helpers, "hint: check your API key")
 	assert.NotContains(t, helpers, "Set your API key: export BASICAUTH_USERNAME=<your-key>")
@@ -10630,7 +13278,7 @@ func TestGeneratedAuthHints_BasicCredentialsAreSchemeAware(t *testing.T) {
 	mcpGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "tools.go"))
 	require.NoError(t, err)
 	mcp := string(mcpGo)
-	assert.Contains(t, mcp, `Set Basic credentials with: export BASICAUTH_USERNAME=\"your-username\" BASICAUTH_PASSWORD=\"your-password\"`)
+	assert.Contains(t, mcp, `"Set Basic credentials with: " + cliutil.EnvAssignHint(true, "BASICAUTH_USERNAME", "your-username", "BASICAUTH_PASSWORD", "your-password")`)
 	assert.Contains(t, mcp, "check your Basic credentials")
 	assert.NotContains(t, mcp, "hint: check your API key")
 	assert.NotContains(t, mcp, "Set your API key: export BASICAUTH_USERNAME=<your-key>")
@@ -10639,14 +13287,14 @@ func TestGeneratedAuthHints_BasicCredentialsAreSchemeAware(t *testing.T) {
 	doctorGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "doctor.go"))
 	require.NoError(t, err)
 	doctor := string(doctorGo)
-	assert.Contains(t, doctor, `report["auth_hint"] = "Set Basic credentials with: export BASICAUTH_USERNAME=\"your-username\" BASICAUTH_PASSWORD=\"your-password\""`)
+	assert.Contains(t, doctor, `report["auth_hint"] = "Set Basic credentials with: " + cliutil.EnvAssignHint(true, "BASICAUTH_USERNAME", "your-username", "BASICAUTH_PASSWORD", "your-password")`)
 	assert.NotContains(t, doctor, `report["auth_hint"] = "export BASICAUTH_USERNAME=<your-key>"`)
 
 	authGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "auth.go"))
 	require.NoError(t, err)
 	auth := string(authGo)
-	assert.Contains(t, auth, `export BASICAUTH_USERNAME=\"your-username\"`)
-	assert.Contains(t, auth, `export BASICAUTH_PASSWORD=\"your-password\"`)
+	assert.Contains(t, auth, `cliutil.EnvAssignHint(true, "BASICAUTH_USERNAME", "your-username")`)
+	assert.Contains(t, auth, `cliutil.EnvAssignHint(true, "BASICAUTH_PASSWORD", "your-password")`)
 	setupStart := strings.Index(auth, "func newAuthSetupCmd")
 	require.NotEqual(t, -1, setupStart)
 	setupEnd := strings.Index(auth[setupStart:], "func newAuthStatusCmd")
@@ -10654,13 +13302,101 @@ func TestGeneratedAuthHints_BasicCredentialsAreSchemeAware(t *testing.T) {
 	assert.NotContains(t, auth[setupStart:setupStart+setupEnd], `basicauth-pp-cli auth set-token <token>`)
 	statusStart := strings.Index(auth, "func newAuthStatusCmd")
 	require.NotEqual(t, -1, statusStart)
-	statusEnd := strings.Index(auth[statusStart:], "func newAuthSetTokenCmd")
+	statusEnd := strings.Index(auth[statusStart:], "func newAuthSetCredentialsCmd")
 	require.NotEqual(t, -1, statusEnd)
 	statusBlock := auth[statusStart : statusStart+statusEnd]
 	assert.Contains(t, statusBlock, "Set your credentials:")
 	assert.NotContains(t, statusBlock, `basicauth-pp-cli auth set-token <token>`)
 
 	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestGeneratedAuthCredentialCommandReferencesMatchCobraTree(t *testing.T) {
+	t.Run("single bearer token registers and advertises set-token", func(t *testing.T) {
+		t.Parallel()
+
+		apiSpec := minimalSpec("single-bearer")
+		apiSpec.Auth = spec.AuthConfig{
+			Type:    "bearer_token",
+			Header:  "Authorization",
+			Format:  "Bearer {token}",
+			EnvVars: []string{"SINGLE_BEARER_TOKEN"},
+		}
+
+		outputDir := filepath.Join(t.TempDir(), "single-bearer-pp-cli")
+		require.NoError(t, New(apiSpec, outputDir).Generate())
+
+		auth := readGeneratedFile(t, outputDir, "internal", "cli", "auth.go")
+		assert.Contains(t, auth, "func newAuthSetTokenCmd")
+		assert.Contains(t, auth, "cmd.AddCommand(newAuthSetTokenCmd(flags))")
+
+		for _, generatedPath := range [][]string{
+			{"README.md"},
+			{"SKILL.md"},
+			{"internal", "cli", "helpers.go"},
+			{"internal", "mcp", "tools.go"},
+			{"internal", "client", "client.go"},
+			{"internal", "cli", "doctor.go"},
+		} {
+			content := readGeneratedFile(t, outputDir, generatedPath...)
+			assert.Contains(t, content, "auth set-token", strings.Join(generatedPath, "/"))
+		}
+	})
+
+	t.Run("basic credential pair advertises set-credentials without dead set-token", func(t *testing.T) {
+		t.Parallel()
+
+		apiSpec := &spec.APISpec{
+			Name:    "basic-pair-surface",
+			Version: "0.1.0",
+			BaseURL: "https://api.example.com",
+			Auth: spec.AuthConfig{
+				Type:   "api_key",
+				Header: "Authorization",
+				Format: "Basic {username}:{password}",
+				EnvVarSpecs: []spec.AuthEnvVar{
+					{Name: "BASIC_PAIR_USERNAME", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: false},
+					{Name: "BASIC_PAIR_PASSWORD", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+				},
+			},
+			Config: spec.ConfigSpec{Format: "toml", Path: "~/.config/basic-pair-surface/config.toml"},
+			Resources: map[string]spec.Resource{
+				"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+			},
+		}
+
+		outputDir := filepath.Join(t.TempDir(), "basic-pair-surface-pp-cli")
+		require.NoError(t, New(apiSpec, outputDir).Generate())
+
+		auth := readGeneratedFile(t, outputDir, "internal", "cli", "auth.go")
+		assert.Contains(t, auth, "func newAuthSetCredentialsCmd")
+		assert.Contains(t, auth, "cmd.AddCommand(newAuthSetCredentialsCmd(flags))")
+		assert.NotContains(t, auth, "func newAuthSetTokenCmd")
+		assert.NotContains(t, auth, "cmd.AddCommand(newAuthSetTokenCmd(flags))")
+
+		for _, generatedPath := range [][]string{
+			{"README.md"},
+			{"SKILL.md"},
+			{"internal", "cli", "auth.go"},
+			{"internal", "cli", "helpers.go"},
+			{"internal", "mcp", "tools.go"},
+			{"internal", "client", "client.go"},
+			{"internal", "cli", "doctor.go"},
+		} {
+			content := readGeneratedFile(t, outputDir, generatedPath...)
+			assert.NotContains(t, content, "auth set-token", strings.Join(generatedPath, "/"))
+		}
+
+		readme := readGeneratedFile(t, outputDir, "README.md")
+		assert.Contains(t, readme, "auth set-credentials")
+		skill := readGeneratedFile(t, outputDir, "SKILL.md")
+		assert.Contains(t, skill, "auth set-credentials")
+		client := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
+		assert.Contains(t, client, "auth set-credentials")
+		doctor := readGeneratedFile(t, outputDir, "internal", "cli", "doctor.go")
+		assert.Contains(t, doctor, `remediationHint := "run auth set-credentials or auth logout"`)
+		assert.NotContains(t, doctor, "credentialRemediation")
+	})
 }
 
 func TestGeneratedHelpers_NoAuth_No400Branch(t *testing.T) {
@@ -10737,6 +13473,11 @@ func TestGeneratedHelpers_AuthWithKeyURL_Compiles(t *testing.T) {
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
 
+	clientSrc := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
+	assert.Contains(t, clientSrc, "q := req.URL.Query()",
+		"query API-key auth must emit cross-host query cleanup")
+	assert.Contains(t, clientSrc, "req.URL.RawQuery = cliutil.EncodeQuery(q)",
+		"query API-key auth must write the cleaned query back")
 	requireGeneratedCompiles(t, outputDir)
 }
 
@@ -10820,7 +13561,7 @@ func TestGeneratedDoctor_AuthHintsWithKeyURL(t *testing.T) {
 	content := string(doctorGo)
 
 	// Should contain the env var hint
-	assert.Contains(t, content, `Set your API key with: export STEAM_API_KEY=\"your-token-here\"`)
+	assert.Contains(t, content, `"Set your API key with: " + cliutil.EnvAssignHint(true, "STEAM_API_KEY", "your-token-here")`)
 	// Should contain the key URL
 	assert.Contains(t, content, `https://steamcommunity.com/dev/apikey`)
 }
@@ -10862,7 +13603,7 @@ func TestGeneratedDoctor_AuthHintsWithoutKeyURL(t *testing.T) {
 	content := string(doctorGo)
 
 	// Should contain the env var hint
-	assert.Contains(t, content, `Set your API key with: export NOURL_API_KEY=\"your-token-here\"`)
+	assert.Contains(t, content, `"Set your API key with: " + cliutil.EnvAssignHint(true, "NOURL_API_KEY", "your-token-here")`)
 	// Should NOT contain any key URL line
 	assert.NotContains(t, content, "auth_key_url")
 }
@@ -10910,7 +13651,7 @@ func TestGeneratedDoctor_AuthVerifyPathProbesEndpoint(t *testing.T) {
 	// not bare baseURL. The doctor uses flags.newClient() now (Surf-aware)
 	// instead of stdlib http.Client.
 	assert.Contains(t, content, `verifyPath := "/me?fields=id"`)
-	assert.Contains(t, content, `c.GetWithHeaders(cmd.Context(), verifyPath`)
+	assert.Contains(t, content, `c.GetWithHeadersNoCache(cmd.Context(), verifyPath`)
 	assert.NotContains(t, content, `authHeaders["Authorization"] = authHeader`, "doctor must let the client inject refresh-capable auth instead of replaying a stale header")
 	assert.NotContains(t, content, `authParams["api_key"] = authHeader`, "doctor must let the client inject refresh-capable query auth instead of replaying a stale parameter")
 	assert.NotContains(t, content, `&http.Client{`)
@@ -10934,8 +13675,9 @@ func TestGeneratedDoctor_HealthCheckPathProbesEndpoint(t *testing.T) {
 	doctorSrc := readGeneratedFile(t, outputDir, "internal", "cli", "doctor.go")
 	assert.Contains(t, doctorSrc, `healthPath := "api/marketStatus"`)
 	assert.Contains(t, doctorSrc, `if !strings.HasPrefix(healthPath, "/") {`)
-	assert.Contains(t, doctorSrc, `reachBody, reachErr := c.Get(cmd.Context(), healthPath, nil)`)
+	assert.Contains(t, doctorSrc, `reachBody, reachErr := c.GetWithHeaders(cmd.Context(), healthPath, nil, map[string]string{client.HTMLResponseHeader: "true"})`)
 	assert.NotContains(t, doctorSrc, `reachBody, reachErr := c.Get(cmd.Context(), "/", nil)`)
+	assert.NotContains(t, doctorSrc, `reachBody, reachErr := c.Get(cmd.Context(), healthPath, nil)`)
 }
 
 func TestGeneratedDoctor_InterstitialMarkersAreTitleAnchored(t *testing.T) {
@@ -11114,8 +13856,13 @@ func TestGeneratedHelpers_DeadCodeRemoved(t *testing.T) {
 
 	// Verify useful functions are still present
 	assert.Contains(t, content, "printOutputWithFlags")
-	assert.Contains(t, content, "filterFields")
+	assert.Contains(t, content, "func filterFields(data json.RawMessage, fields string) json.RawMessage")
+	assert.Contains(t, content, "func filterFieldsChecked(data json.RawMessage, fields string) (json.RawMessage, error)")
+	assert.Contains(t, content, "func selectErrorForDryRun(err error, flags *rootFlags, data json.RawMessage) error")
+	assert.NotContains(t, content, "payloadHasDryRunTrue")
 	assert.Contains(t, content, "classifyAPIError")
+
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGenerate_CookieAuthUsesBrowserTemplate(t *testing.T) {
@@ -11161,6 +13908,9 @@ func TestGenerate_CookieAuthUsesBrowserTemplate(t *testing.T) {
 	assert.Contains(t, content, "--chrome")
 	assert.Contains(t, content, "detectCookieTool")
 	assert.Contains(t, content, "extractCookies")
+	assert.Contains(t, content, "validateExtractedCookieHeader(cookies)")
+	assert.Contains(t, content, "http.ParseCookie(header)")
+	assert.Contains(t, content, "refusing to save credentials")
 	assert.Contains(t, content, "cookieToolSupportsProfiles")
 	assert.Contains(t, content, `"pycookiecheat-cli"`)
 	assert.Contains(t, content, `exec.LookPath("pycookiecheat")`)
@@ -11169,7 +13919,9 @@ func TestGenerate_CookieAuthUsesBrowserTemplate(t *testing.T) {
 	assert.Contains(t, content, "strings.TrimSpace(name)")
 	assert.Contains(t, content, "RequiredCookieCount int")
 	assert.Contains(t, content, "discoverChromeProfiles(domain, requiredCookies)")
-	assert.Contains(t, content, "SELECT DISTINCT name FROM cookies WHERE host_key LIKE")
+	assert.Contains(t, content, "SELECT host_key, name FROM cookies")
+	assert.Contains(t, content, "cookieDomainMatches(hostKey, domain)")
+	assert.NotContains(t, content, "host_key LIKE")
 	assert.Contains(t, content, "is missing required cookies")
 	assert.Contains(t, content, "required cookies present")
 	assert.Contains(t, content, "--url")
@@ -11209,6 +13961,21 @@ func TestGenerate_CookieAuthUsesBrowserTemplate(t *testing.T) {
 	assert.Contains(t, doctorContent, "browser_session_proof")
 
 	runGoCommand(t, outputDir, "mod", "tidy")
+	validationTest := `package cli
+
+import "testing"
+
+func TestGeneratedValidateExtractedCookieHeader(t *testing.T) {
+	if err := validateExtractedCookieHeader("session-id=abc; ubid-main=def"); err != nil {
+		t.Fatalf("valid Cookie header rejected: %v", err)
+	}
+	if err := validateExtractedCookieHeader("session-id=\x01\xffbinary"); err == nil {
+		t.Fatal("malformed Cookie header accepted")
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "auth_cookie_validation_test.go"), []byte(validationTest), 0o644))
+	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestGeneratedValidateExtractedCookieHeader")
 	runGoCommand(t, outputDir, "build", "./...")
 }
 
@@ -11270,11 +14037,21 @@ func TestGenerate_CookieAuthWindowsCompatibility(t *testing.T) {
 	assert.Contains(t, content, "pyBin")
 	assert.Contains(t, content, "pyArgs")
 	assert.NotContains(t, content, `exec.Command("python3", "-c", script)`)
-	assert.Contains(t, content, `exec.Command(tool.pyBin,`)
+	assert.NotContains(t, content, `exec.Command(tool.pyBin,`)
+	assert.Contains(t, content, "runPythonFile(tool.pyBin, tool.pyArgs, script, scriptArgs...)")
+	assert.Contains(t, content, `return exec.Command("python3", args...), nil`)
 
-	// Windows users get a workable next step instead of the Unix install hint.
-	assert.Contains(t, content, "auth login --browser")
+	// Windows no-extractor remedy must name file import, not --browser
+	// (an alias of the --chrome path that just failed).
+	assert.Contains(t, content, "pycookiecheat does not support Windows. Import cookies from a file instead:")
+	assert.Contains(t, content, "auth login --cookies-file")
+	assert.NotContains(t, content, "Read cookies from a live Chrome session instead:")
+	assert.NotContains(t, content, "Use `auth login --browser`")
 	assert.Contains(t, content, "cookie-scoop-cli")
+
+	// Unix install hint stays on the non-Windows branch.
+	assert.Contains(t, content, "pip install pycookiecheat")
+	assert.Contains(t, content, "brew install barnardb/cookies/cookies")
 }
 
 // TestGenerate_CookieAuthFiltersAllowlistOnLogin pins that `auth login --chrome`
@@ -11501,6 +14278,23 @@ func TestGenerateRequiredUserAgentHeaderBeatsDefaultUserAgent(t *testing.T) {
 	assert.NotContains(t, doctorSrc, `authHeaders["User-Agent"] = "browserheaders-pp-cli"`)
 }
 
+// Generated clients preserve explicit headers before applying the optional
+// environment override and baked-in User-Agent fallback.
+func TestGenerateUserAgentEnvVarOverridesDefault(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("uaenv")
+	outputDir := filepath.Join(t.TempDir(), "uaenv-pp-cli")
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	clientSrc := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
+	assert.Contains(t, clientSrc, `if req.Header.Get("User-Agent") == "" {`)
+	assert.Contains(t, clientSrc, `if ua := cliutil.EnvOverride("UAENV_USER_AGENT"); ua != "" {`)
+	assert.Contains(t, clientSrc, `req.Header.Set("User-Agent", ua)`)
+	assert.Contains(t, clientSrc, `req.Header.Set("User-Agent", "uaenv-pp-cli/0.1.0")`)
+	requireGeneratedCompiles(t, outputDir)
+}
+
 func TestGenerateObjectBodyDefaultsAreParsedAsJSON(t *testing.T) {
 	t.Parallel()
 
@@ -11566,9 +14360,9 @@ func TestGenerateObjectBodyDefaultsAreParsedAsJSON(t *testing.T) {
 	require.NotEmpty(t, content)
 	assert.Contains(t, content, `StringVar(&bodyVariables, "variables", "{\"date\":\"2026-04-22\"}"`)
 	assert.Contains(t, content, `json.Unmarshal([]byte(bodyVariables), &parsedVariables)`)
-	assert.Contains(t, content, `body["variables"] = parsedVariables`)
+	assert.Contains(t, content, `bodyMap["variables"] = asMap`)
 	assert.Contains(t, content, `json.Unmarshal([]byte(bodyExtensions), &parsedExtensions)`)
-	assert.Contains(t, content, `body["extensions"] = parsedExtensions`)
+	assert.Contains(t, content, `bodyMap["extensions"] = asMap`)
 	_, err = parser.ParseFile(token.NewFileSet(), "graphql_posts_today.go", content, parser.ParseComments)
 	require.NoError(t, err)
 
@@ -11621,9 +14415,8 @@ func TestGenerateGraphQLBFFUsesSemanticCommandSurface(t *testing.T) {
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/example-pp-cli")
 	helpOut, err := exec.Command(binaryPath, "--help").CombinedOutput()
 	require.NoError(t, err, string(helpOut))
-	// Multi-endpoint resources are now Hidden so the generated `api` browser can
-	// surface them; --help stays curated. Direct invocation and the api browser
-	// listing must both still work.
+	// GraphQL transport commands stay suppressed while generated resource
+	// parents remain directly invocable and available through the api browser.
 	assert.NotContains(t, string(helpOut), "graphql")
 	apiOut, err := exec.Command(binaryPath, "api").CombinedOutput()
 	require.NoError(t, err, string(apiOut))
@@ -11634,7 +14427,7 @@ func TestGenerateGraphQLBFFUsesSemanticCommandSurface(t *testing.T) {
 	assert.Contains(t, string(productsHelp), "makers")
 }
 
-func TestGenerateWhichDoesNotFallbackToEndpointGuesses(t *testing.T) {
+func TestGenerateWhichFindsUnindexedSubresource(t *testing.T) {
 	t.Parallel()
 
 	outputDir := filepath.Join(t.TempDir(), "whichfallback-pp-cli")
@@ -11679,17 +14472,32 @@ func TestGenerateWhichDoesNotFallbackToEndpointGuesses(t *testing.T) {
 	whichGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "which.go"))
 	require.NoError(t, err)
 	whichSrc := string(whichGo)
-	assert.Contains(t, whichSrc, `var whichIndex = []whichEntry{}`)
+	assert.Contains(t, whichSrc, `Command: "products"`)
+	assert.Contains(t, whichSrc, `pp:which-promoted`)
 	assert.NotContains(t, whichSrc, `Command: "products list"`)
 	assert.NotContains(t, whichSrc, `Command: "products reviews list"`)
 	assert.Contains(t, whichSrc, `"pp:typed-exit-codes": "0,2"`)
 
-	runGoCommand(t, outputDir, "mod", "tidy")
-	binaryPath := filepath.Join(outputDir, "whichfallback-pp-cli")
+	requireGeneratedCompiles(t, outputDir)
+	binaryPath := whichCLIBinary(outputDir, "whichfallback-pp-cli")
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/whichfallback-pp-cli")
-	whichOut, err := exec.Command(binaryPath, "which", "reviews", "--json").CombinedOutput()
+
+	top := runWhichJSON(t, binaryPath, "reviews", "--json", "--limit", "1")
+	require.NotEmpty(t, top.Matches)
+	assert.Equal(t, "products reviews", top.Matches[0].Entry.Command)
+
+	exact := runWhichJSON(t, binaryPath, "products", "reviews", "list", "--json", "--limit", "1")
+	require.NotEmpty(t, exact.Matches)
+	assert.Equal(t, "products reviews list", exact.Matches[0].Entry.Command)
+
+	miss, err := runWhich(t, binaryPath, "teleport", "a", "rhinoceros", "--json")
 	require.Error(t, err)
-	assert.Contains(t, string(whichOut), "no curated capability index")
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	assert.Equal(t, 2, exitErr.ExitCode())
+	var payload whichRunPayload
+	require.NoError(t, json.Unmarshal(miss, &payload), string(miss))
+	assert.Empty(t, payload.Matches)
 }
 
 func graphQLBFFCaptureEntry(operationName, variablesJSON, hash string) browsersniff.EnrichedEntry {
@@ -11748,7 +14556,13 @@ func TestGenerate_ComposedAuthUsesBrowserTemplate(t *testing.T) {
 	assert.Contains(t, content, `raw := []string{"customerId", "authToken"}`)
 	assert.Contains(t, content, "RequiredCookieCount")
 	assert.Contains(t, content, "profiles[i].RequiredCookieCount > profiles[j].RequiredCookieCount")
-	assert.Contains(t, content, "SELECT DISTINCT name FROM cookies WHERE host_key LIKE")
+	assert.Contains(t, content, "SELECT host_key, name FROM cookies")
+	assert.Contains(t, content, "cookieDomainMatches(hostKey, domain)")
+	assert.Contains(t, content, "decodeCookieValue")
+	assert.Contains(t, content, "cookieNameLooksCSRF")
+	assert.Contains(t, content, `"skip-validation"`)
+	assert.Contains(t, content, "validateComposedAuthProbe(composed, validationCookies, !skipValidation, cfg)")
+	assert.NotContains(t, content, "host_key LIKE")
 	assert.Contains(t, content, "printMissingCookieHint")
 	assert.Contains(t, content, "required cookies present")
 	assert.NotContains(t, content, "case 0:")
@@ -11792,13 +14606,13 @@ func TestGeneratedOutput_NoMarkFlagRequired(t *testing.T) {
 		}
 
 		// Track whether we find the RunE-based validation
-		if strings.Contains(content, `!flags.dryRun`) && strings.Contains(content, `required flag`) {
+		if strings.Contains(content, `!requiredInputWaived()`) && strings.Contains(content, `required flag`) {
 			foundRunEValidation = true
 		}
 	}
 
 	// The petstore spec has required params, so we should find RunE validation
-	assert.True(t, foundRunEValidation, "required params should use RunE validation with dryRun guard")
+	assert.True(t, foundRunEValidation, "required params should use RunE validation waived only under a harness")
 }
 
 func TestGeneratedOutput_PromotedNoImportGuards(t *testing.T) {
@@ -12327,6 +15141,259 @@ func TestGenerateReservedWordResourceTableNamesCompileAndMigrate(t *testing.T) {
 	runGoCommand(t, outputDir, "test", "./internal/store")
 }
 
+func TestGenerateReservedStoreTableCollisionUsesGenericStore(t *testing.T) {
+	t.Parallel()
+
+	resource := func(path, item string) spec.Resource {
+		return spec.Resource{
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        path,
+					Description: "List items",
+					Response:    spec.ResponseDef{Type: "array", Item: item},
+				},
+			},
+		}
+	}
+	fields := []spec.TypeField{
+		{Name: "id", Type: "string"},
+		{Name: "name", Type: "string"},
+		{Name: "notes", Type: "string"},
+		{Name: "created_at", Type: "string", Format: "date-time"},
+	}
+	apiSpec := &spec.APISpec{
+		Name:    "CollisionAPI",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth:    spec.AuthConfig{Type: "none"},
+		Config: spec.ConfigSpec{
+			Format: "toml",
+			Path:   "~/.config/store-collision-pp-cli/config.toml",
+		},
+		Resources: map[string]spec.Resource{
+			"resources":                     resource("/resources", "Resource"),
+			"sync_state":                    resource("/sync-state", "SyncState"),
+			"bookings":                      resource("/bookings", "Booking"),
+			"Reports":                       resource("/reports", "Report"),
+			"reportData":                    resource("/report-data", "ReportData"),
+			"reportdata":                    resource("/reportdata", "Reportdata"),
+			"idx_resources_type":            resource("/indexed-resources", "IndexedResource"),
+			"search_learnings":              resource("/search-learnings", "SearchLearning"),
+			"collision_a_p_i_stream_frames": resource("/stream-frames", "StreamFrame"),
+		},
+		Types: map[string]spec.TypeDef{
+			"Resource":        {Fields: fields},
+			"SyncState":       {Fields: fields},
+			"Booking":         {Fields: fields},
+			"Report":          {Fields: fields},
+			"ReportData":      {Fields: fields},
+			"Reportdata":      {Fields: fields},
+			"IndexedResource": {Fields: fields},
+			"SearchLearning":  {Fields: fields},
+			"StreamFrame":     {Fields: fields},
+		},
+	}
+	apiSpec.Learn.Disabled = true
+	resources := apiSpec.Resources["resources"]
+	resourcesList := resources.Endpoints["list"]
+	resourcesList.Path = "/accounts/{accountId}/resources"
+	resourcesList.Params = []spec.Param{{Name: "accountId", Type: "string", Required: true, Positional: true}}
+	resources.Endpoints["list"] = resourcesList
+	apiSpec.Resources["resources"] = resources
+	syncStateResource := apiSpec.Resources["sync_state"]
+	syncStateList := syncStateResource.Endpoints["list"]
+	syncStateList.Path = "/accounts/{accountId}/sync-state"
+	syncStateList.Params = []spec.Param{{Name: "accountId", Type: "string", Required: true, Positional: true}}
+	syncStateResource.Endpoints["list"] = syncStateList
+	apiSpec.Resources["sync_state"] = syncStateResource
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
+	gen.profile = &profiler.APIProfile{
+		SyncableResources: []profiler.SyncableResource{
+			{Name: "idx_resources_type", Path: "/indexed-resources", Method: "GET", ReconcileMode: "flat", TenantScopeColumn: "account_id"},
+		},
+		DependentSyncResources: []profiler.DependentResource{
+			{Name: "resources", ParentResource: "accounts", ParentIDParam: "accountId", Path: "/accounts/{accountId}/resources", Method: "GET", ReconcileMode: "per_parent"},
+			{Name: "sync_state", ParentResource: "accounts", ParentIDParam: "accountId", Path: "/accounts/{accountId}/sync-state", Method: "GET", ReconcileMode: "per_parent"},
+		},
+	}
+	require.NoError(t, gen.Generate())
+
+	storeSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "store", "store.go"))
+	require.NoError(t, err)
+	store := string(storeSrc)
+	assert.NotContains(t, store, `CREATE TRIGGER IF NOT EXISTS "resources_ai"`)
+	assert.NotContains(t, store, "func (s *Store) upsertResourcesTx(")
+	assert.NotContains(t, store, "func (s *Store) SearchResources(")
+	assert.NotContains(t, store, "func (s *Store) upsertSearchLearningsTx(",
+		"learn table names must stay reserved while learn is disabled")
+	assert.NotContains(t, store, "func (s *Store) upsertCollisionAPIStreamFramesTx(",
+		"stream table names must stay reserved while streaming is disabled")
+	assert.Regexp(t, `"resources":\s*\{\s*"parent_id"`, store)
+	assert.NotContains(t, store, `CREATE TABLE IF NOT EXISTS "resources" (
+		id TEXT PRIMARY KEY,
+		data TEXT NOT NULL,
+		synced_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		parent_id TEXT`, "dependent-resource enrichment must not restore the reserved domain table")
+
+	syncSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
+	require.NoError(t, err)
+	syncContent := string(syncSrc)
+	assert.Contains(t, syncContent, `seenIDs, reconcileTypedTable(resource), store.CascadeJunctionsFor(resource),`,
+		"flat reconcile must resolve its typed deletion target from the generated schema")
+	assert.Contains(t, syncContent, `seenIDs, reconcileTypedTable(dep.Name), store.CascadeJunctionsFor(dep.Name),`,
+		"dependent reconcile must resolve its typed deletion target from the generated schema")
+
+	runtimeTest := `package store
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"testing"
+)
+
+func TestReservedResourceNameDoesNotBreakStoreWrites(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "data.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+
+	resourceA := json.RawMessage(` + "`" + `{"id":"resource-1","parent_id":"account-1","name":"Meeting room","notes":"Quiet floor"}` + "`" + `)
+	resourceB := json.RawMessage(` + "`" + `{"id":"resource-1","parent_id":"account-2","name":"Meeting room","notes":"Window floor"}` + "`" + `)
+	booking := json.RawMessage(` + "`" + `{"id":"booking-1","name":"Planning session","notes":"Meeting room"}` + "`" + `)
+	indexed := json.RawMessage(` + "`" + `{"id":"indexed-1","name":"Indexed room","notes":"Meeting room"}` + "`" + `)
+	learning := json.RawMessage(` + "`" + `{"id":"learning-1","name":"Learned room","notes":"Meeting room"}` + "`" + `)
+	frame := json.RawMessage(` + "`" + `{"id":"frame-1","name":"Streamed room","notes":"Meeting room"}` + "`" + `)
+	if stored, failed, err := s.UpsertBatch("resources", []json.RawMessage{resourceA, resourceB}); err != nil {
+		t.Fatalf("upsert resources: %v", err)
+	} else if stored != 2 || failed != 0 {
+		t.Fatalf("upsert resources stored=%d failed=%d, want 2,0", stored, failed)
+	}
+	if stored, failed, err := s.UpsertBatch("bookings", []json.RawMessage{booking}); err != nil {
+		t.Fatalf("upsert bookings: %v", err)
+	} else if stored != 1 || failed != 0 {
+		t.Fatalf("upsert bookings stored=%d failed=%d, want 1,0", stored, failed)
+	}
+	if stored, failed, err := s.UpsertBatch("idx_resources_type", []json.RawMessage{indexed}); err != nil {
+		t.Fatalf("upsert indexed resources: %v", err)
+	} else if stored != 1 || failed != 0 {
+		t.Fatalf("upsert indexed resources stored=%d failed=%d, want 1,0", stored, failed)
+	}
+	if stored, failed, err := s.UpsertBatch("search_learnings", []json.RawMessage{learning}); err != nil {
+		t.Fatalf("upsert search learnings: %v", err)
+	} else if stored != 1 || failed != 0 {
+		t.Fatalf("upsert search learnings stored=%d failed=%d, want 1,0", stored, failed)
+	}
+	if stored, failed, err := s.UpsertBatch("collision_a_p_i_stream_frames", []json.RawMessage{frame}); err != nil {
+		t.Fatalf("upsert stream frames: %v", err)
+	} else if stored != 1 || failed != 0 {
+		t.Fatalf("upsert stream frames stored=%d failed=%d, want 1,0", stored, failed)
+	}
+
+	wantRows := map[string]int{
+		"resources": 2, "bookings": 1, "idx_resources_type": 1,
+		"search_learnings": 1, "collision_a_p_i_stream_frames": 1,
+	}
+	resourceTypes := []string{
+		"resources", "bookings", "idx_resources_type",
+		"search_learnings", "collision_a_p_i_stream_frames",
+	}
+	for _, resourceType := range resourceTypes {
+		rows, err := s.List(resourceType, 10)
+		if err != nil {
+			t.Fatalf("list %s: %v", resourceType, err)
+		}
+		if len(rows) != wantRows[resourceType] {
+			t.Fatalf("list %s returned %d rows, want %d", resourceType, len(rows), wantRows[resourceType])
+		}
+	}
+
+	for _, resourceType := range resourceTypes {
+		hits, err := s.Search("Meeting room", 10, resourceType)
+		if err != nil {
+			t.Fatalf("search %s: %v", resourceType, err)
+		}
+		if len(hits) != wantRows[resourceType] {
+			t.Fatalf("search %s returned %d rows, want %d", resourceType, len(hits), wantRows[resourceType])
+		}
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "store", "reserved_table_collision_test.go"), []byte(runtimeTest), 0o644))
+
+	reconcileRuntimeTest := `package cli
+
+import "testing"
+
+func TestReservedReconcileUsesGenericOnlyStorage(t *testing.T) {
+	for _, resource := range []string{"resources", "idx_resources_type", "search_learnings", "collision_a_p_i_stream_frames"} {
+		if got := reconcileTypedTable(resource); got != "" {
+			t.Fatalf("reconcileTypedTable(%q) = %q, want empty generic-only target", resource, got)
+		}
+	}
+	if got := reconcileTypedTable("bookings"); got != "bookings" {
+		t.Fatalf("reconcileTypedTable(bookings) = %q, want bookings", got)
+	}
+	if got := reconcileTypedTable("reports"); got != "reports" {
+		t.Fatalf("reconcileTypedTable(reports) = %q, want reports", got)
+	}
+	if got := reconcileTypedTable("reportdata"); got != "" {
+		t.Fatalf("reconcileTypedTable(reportdata) = %q, want empty ambiguous target", got)
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "reserved_reconcile_collision_test.go"), []byte(reconcileRuntimeTest), 0o644))
+
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "./internal/store", "-run", "TestReservedResourceNameDoesNotBreakStoreWrites", "-count=1")
+	runGoCommandRequired(t, outputDir, "test", "./internal/cli", "-run", "TestReservedReconcileUsesGenericOnlyStorage", "-count=1")
+}
+
+func TestSchemaWithDependentParentsPreservesFrameworkSyncState(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("dependent-framework-schema")
+	apiSpec.Resources = map[string]spec.Resource{
+		"sync_state": {
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:   "GET",
+					Path:     "/accounts/{accountId}/resources",
+					Response: spec.ResponseDef{Type: "array"},
+				},
+			},
+		},
+	}
+	gen := New(apiSpec, t.TempDir())
+	gen.profile = &profiler.APIProfile{
+		DependentSyncResources: []profiler.DependentResource{{Name: "sync_state"}},
+	}
+
+	schema := gen.schemaWithDependentParents()
+	require.Len(t, schema, 2, "domain and framework sync_state definitions must remain distinct")
+	domainSyncState := schema[0]
+	assert.Equal(t, "sync_state", domainSyncState.Name)
+	assert.Equal(t, baseTableColumns, domainSyncState.Columns,
+		"colliding dependent API resource must remain generic-only after parent enrichment")
+	assert.Equal(t, "parent_id", domainSyncState.ParentKeyColumn,
+		"generic dependent resource must retain its parent identity mapping")
+
+	frameworkSyncState := schema[1]
+	assert.Equal(t, "sync_state", frameworkSyncState.Name)
+	assert.Equal(t, []ColumnDef{
+		{Name: "resource_type", Type: "TEXT", PrimaryKey: true},
+		{Name: "last_cursor", Type: "TEXT"},
+		{Name: "last_synced_at", Type: "DATETIME"},
+		{Name: "total_count", Type: "INTEGER DEFAULT 0"},
+	}, frameworkSyncState.Columns, "framework sync_state must keep its cursor/state schema")
+	assert.Empty(t, frameworkSyncState.ParentKeyColumn,
+		"framework sync_state must not be enriched as a dependent API table")
+}
+
 func TestGeneratedSyncTreatsAccessDeniedAsWarning(t *testing.T) {
 	t.Parallel()
 
@@ -12380,7 +15447,7 @@ func TestGeneratedSyncTreatsAccessDeniedAsWarning(t *testing.T) {
 	syncContent := string(syncGo)
 
 	// Sync emits the structured warn event and routes to the warn-aware exit branch.
-	assert.Contains(t, syncContent, `Warn     error`)
+	assert.Contains(t, syncContent, `Warn             error`)
 	// The access-denied warning is marshaled via syncWarningJSON (escaping the
 	// embedded upstream error body) rather than raw fmt.Fprintf interpolation.
 	assert.Contains(t, syncContent, `syncWarningJSON(resource, "", w.Status, w.Reason, w.Message)`)
@@ -13074,10 +16141,10 @@ func TestGeneratedGraphQLSyncForcesSingleWorkerUnderVerifyEnv(t *testing.T) {
 		"GraphQL sync.go dogfood cap must bound generated syncs to one page")
 	assert.NotContains(t, string(syncGo), `cmd.Flags().IntVar(&maxPages, "max-pages", 10,`,
 		"GraphQL sync.go must not retain the old 10-page default")
-	assert.Contains(t, string(syncGo), "capExitHit := false",
-		"GraphQL sync.go must track whether --max-pages stopped the loop")
-	assert.Contains(t, string(syncGo), "finalCursor = capExitCursor",
-		"GraphQL sync.go must preserve the resume cursor on --max-pages cap exit")
+	assert.Contains(t, string(syncGo), "attemptComplete := false",
+		"GraphQL sync.go must distinguish a proven natural end from a capped walk")
+	assert.Contains(t, string(syncGo), "db.SaveSyncProgressInScope(resource, scopeKey, progressCursor, totalCount)",
+		"GraphQL sync.go must preserve resumable progress without advancing the completion watermark")
 	assert.Contains(t, string(syncGo), "conn.PageInfo.HasNextPage && conn.PageInfo.EndCursor != \"\" && conn.PageInfo.EndCursor != cursor",
 		"GraphQL sync.go must only preserve a cap-exit cursor when another page exists")
 
@@ -13102,6 +16169,7 @@ import (
 type gqlResumeHandler struct {
 	cursors []string
 	stuck   bool
+	failPage bool
 }
 
 func (h *gqlResumeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -13139,6 +16207,9 @@ func (h *gqlResumeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"id":    page + "-" + strconv.Itoa(i),
 			"title": page + " issue " + strconv.Itoa(i),
 		}
+	}
+	if h.failPage && cursor == "page-2" {
+		delete(nodes[0], "id")
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"data": map[string]any{
@@ -13204,6 +16275,33 @@ func TestGraphQLSyncResourcePreservesCursorOnMaxPagesCap(t *testing.T) {
 	}
 }
 
+func TestGraphQLSyncResourceRetriesLossyPageBeforeCompletion(t *testing.T) {
+	handler := &gqlResumeHandler{failPage: true}
+	c, db, cleanup := newGraphQLSyncClient(t, handler)
+	defer cleanup()
+	watermark := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := db.SaveSyncStateAt("issues", "", 0, watermark); err != nil { t.Fatal(err) }
+	res := syncResource(context.Background(), c, db, "issues", "", false, 0, false)
+	if res.Err == nil || !res.IntegrityFailure { t.Fatalf("lossy page result = %+v", res) }
+	cursor, gotTime, _, err := db.GetSyncState("issues")
+	if err != nil || cursor != "page-2" || !gotTime.Equal(watermark) {
+		t.Fatalf("failed checkpoint = %q, %s, %v", cursor, gotTime, err)
+	}
+	var complete int
+	if err := db.DB().QueryRow("SELECT last_attempt_complete FROM sync_state WHERE resource_type = 'issues'").Scan(&complete); err != nil || complete != 0 {
+		t.Fatalf("failed completion marker = %d, %v", complete, err)
+	}
+	handler.failPage = false
+	handler.cursors = nil
+	res = syncResource(context.Background(), c, db, "issues", "", false, 0, false)
+	if res.Err != nil || res.Warn != nil { t.Fatalf("retry result = %+v", res) }
+	if strings.Join(handler.cursors, ",") != "page-2,page-3,page-4,page-5" { t.Fatalf("retry skipped lost page: %v", handler.cursors) }
+	if count, err := db.Count("issues"); err != nil || count != 250 { t.Fatalf("final count = %d, %v; want 250", count, err) }
+	if err := db.DB().QueryRow("SELECT last_attempt_complete FROM sync_state WHERE resource_type = 'issues'").Scan(&complete); err != nil || complete != 1 {
+		t.Fatalf("final completion marker = %d, %v", complete, err)
+	}
+}
+
 func TestGraphQLSyncResourceClearsCursorWhenCapEqualsFinalPage(t *testing.T) {
 	handler := &gqlResumeHandler{}
 	c, db, cleanup := newGraphQLSyncClient(t, handler)
@@ -13228,7 +16326,7 @@ func TestGraphQLSyncResourceClearsCursorWhenCapEqualsFinalPage(t *testing.T) {
 	}
 }
 
-func TestGraphQLSyncResourceClearsSelfReferentialCursorOnMaxPagesCap(t *testing.T) {
+func TestGraphQLSyncResourcePreservesSelfReferentialCursorOnMaxPagesCap(t *testing.T) {
 	handler := &gqlResumeHandler{stuck: true}
 	c, db, cleanup := newGraphQLSyncClient(t, handler)
 	defer cleanup()
@@ -13236,24 +16334,32 @@ func TestGraphQLSyncResourceClearsSelfReferentialCursorOnMaxPagesCap(t *testing.
 	if err := db.SaveSyncState("issues", "stuck", 100); err != nil {
 		t.Fatalf("seed sync state: %v", err)
 	}
+	_, watermark, _, err := db.GetSyncState("issues")
+	if err != nil { t.Fatal(err) }
 	res := syncResource(context.Background(), c, db, "issues", "", false, 1, false)
-	if res.Err != nil {
-		t.Fatalf("syncResource error: %v", res.Err)
+	if res.Err == nil || res.Warn != nil || res.Bounded || strings.Contains(res.Err.Error(), "insufficient access") {
+		t.Fatalf("self-referential continuation must fail as unproven pagination: %+v", res)
 	}
 	if got := strings.Join(handler.cursors, ","); got != "stuck" {
 		t.Fatalf("run cursors = %q, want %q", got, "stuck")
 	}
-	cursor, _, _, err := db.GetSyncState("issues")
+	cursor, stamp, _, err := db.GetSyncState("issues")
 	if err != nil {
 		t.Fatalf("get sync state after self-referential capped run: %v", err)
 	}
-	if cursor != "" {
-		t.Fatalf("cursor after self-referential capped run = %q, want empty", cursor)
+	if cursor != "stuck" {
+		t.Fatalf("cursor after self-referential capped run = %q, want stuck", cursor)
+	}
+	var complete int
+	if err := db.DB().QueryRow("SELECT last_attempt_complete FROM sync_state WHERE resource_type='issues'").Scan(&complete); err != nil { t.Fatal(err) }
+	if complete != 0 || !stamp.Equal(watermark) {
+		t.Fatalf("self-referential continuation changed readiness: complete=%d stamp=%s watermark=%s", complete, stamp, watermark)
 	}
 }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "graphql_sync_resume_cursor_test.go"), []byte(behaviorTest), 0o644))
-	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "^TestGraphQLSyncResource(PreservesCursorOnMaxPagesCap|ClearsCursorWhenCapEqualsFinalPage|ClearsSelfReferentialCursorOnMaxPagesCap)$")
+	runGoCommandRequired(t, outputDir, "test", "./internal/cli", "-run", "^TestGraphQLSyncResource(PreservesCursorOnMaxPagesCap|RetriesLossyPageBeforeCompletion|ClearsCursorWhenCapEqualsFinalPage|PreservesSelfReferentialCursorOnMaxPagesCap)$")
+	requireGeneratedCompiles(t, outputDir)
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "build", "./...")
@@ -13507,10 +16613,13 @@ func TestGraphQLLatestOnlyCanContinueAfterBackwardPageWins(t *testing.T) {
 	selector := "^TestGraphQLLatestOnly(ChoosesBackwardPageForOldestFirst|KeepsForwardPageForNewestFirst|KeepsForwardPageWithoutTimestampEvidence|IgnoresDateLikeNonTimestampFields|ReadsNestedTimestampFields|CanContinueAfterBackwardPageWins)$"
 	listCmd := exec.Command("go", "test", "-mod=mod", "./internal/cli", "-list", selector)
 	listCmd.Dir = outputDir
-	cacheDir, err := goBuildCacheDir(outputDir)
-	require.NoError(t, err)
-	listCmd.Env = append(os.Environ(), "GOCACHE="+cacheDir)
-	listOut, err := listCmd.CombinedOutput()
+	var listOut []byte
+	err = withGoBuildCache(outputDir, func(cacheDir string) error {
+		listCmd.Env = append(os.Environ(), "GOCACHE="+cacheDir)
+		var runErr error
+		listOut, runErr = listCmd.CombinedOutput()
+		return runErr
+	})
 	require.NoError(t, err, string(listOut))
 	for _, name := range []string{
 		"TestGraphQLLatestOnlyChoosesBackwardPageForOldestFirst",
@@ -13595,9 +16704,9 @@ func TestGeneratedSyncAdvancesOffsetWhenHasMoreWithoutCursor(t *testing.T) {
 
 	assert.NotContains(t, syncContent, `if !hasMore || len(items) < pageSize.limit || nextCursor == ""`,
 		"sync loops must not require an API-returned next cursor for offset pagination")
-	assert.Contains(t, syncContent, `if !hasMore || len(items) < pageSize.limit {`,
+	assert.Contains(t, syncContent, `if !hasMore || shortPageEndsPagination(pageSize.cursorType, fetchedThisPage, pageSize.limit) {`,
 		"sync loops must break only on real done signals before handling cursor advancement")
-	assert.Contains(t, syncContent, `if pageSize.cursorType == "offset" {`,
+	assert.Contains(t, syncContent, `if pageSize.cursorParam != "" && pageSize.cursorType == "offset" {`,
 		"offset pagination must advance the cursor client-side when has_more is true")
 	assert.Contains(t, syncContent, `nextCursor = strconv.Itoa(currentOffset + pageSize.limit)`,
 		"offset pagination must compute the next offset from the current cursor and limit")
@@ -13648,7 +16757,16 @@ func TestGeneratedSyncAdvancesOffsetAfterFullPageWithoutHasMore(t *testing.T) {
 			ItemsKey:        "items",
 		},
 		SyncableResources: []profiler.SyncableResource{
-			{Name: "records", Path: "/records", Method: "GET", SupportsPagination: true},
+			{
+				Name:                  "records",
+				Path:                  "/records",
+				Method:                "GET",
+				SupportsPagination:    true,
+				PaginationCursorParam: "offset",
+				PaginationCursorType:  "offset",
+				PaginationLimitParam:  "limit",
+				PaginationPageSize:    2,
+			},
 		},
 	}
 	require.NoError(t, gen.Generate())
@@ -13880,7 +16998,7 @@ func TestGeneratedSyncGatesSinceParamPerResource(t *testing.T) {
 
 	// Pin the full warning JSON shape so future template churn can't silently
 	// drop a key, rename the event, or break the agent-facing contract.
-	const fullWarning = `{"event":"sync_warning","resource":"%s","reason":"resource_not_incremental","message":"endpoint does not declare a temporal filter parameter; incremental sync has no effect for this resource"}`
+	const fullWarning = `{"event":"sync_warning","resource":"%s","reason":"resource_not_incremental","message":"endpoint has no usable incremental temporal filter; incremental sync has no effect for this resource"}`
 	assert.Contains(t, syncContent, fullWarning,
 		"warning event must preserve the full agent-facing JSON shape")
 	// Both syncResource (flat) and syncDependentResource (parameterized child
@@ -13891,7 +17009,7 @@ func TestGeneratedSyncGatesSinceParamPerResource(t *testing.T) {
 
 	// Human-mode warning to stderr — silent-fallback guard for TTY users.
 	assert.Contains(t, syncContent,
-		`"  %s: incremental sync ignored (endpoint declares no temporal filter; falling back to full pagination)\n"`,
+		`"  %s: incremental sync ignored (endpoint has no usable incremental temporal filter; falling back to full pagination)\n"`,
 		"human-mode users must see a stderr warning when --since is dropped")
 
 	// Zeroing the temporal-filter timestamp is what actually prevents the
@@ -14278,15 +17396,15 @@ func TestGeneratedSyncUsesPerResourcePaginationDefaults(t *testing.T) {
 	assert.Contains(t, syncContent, `pageSize := determinePaginationDefaults(resource)`)
 	assert.Contains(t, syncContent, `func determinePaginationDefaults(resource string) paginationDefaults`)
 	assert.Contains(t, syncContent, `case "assets":`)
-	assert.Contains(t, syncContent, `cursorParam: "skip"`)
-	assert.Contains(t, syncContent, `cursorType:  "offset"`)
-	assert.Contains(t, syncContent, `limitParam:  "limit"`)
-	assert.Contains(t, syncContent, `limit:       50`)
+	assert.Contains(t, syncContent, `cursorParam:    "skip"`)
+	assert.Contains(t, syncContent, `cursorType:     "offset"`)
+	assert.Contains(t, syncContent, `limitParam:     "limit"`)
+	assert.Contains(t, syncContent, `limit:          50`)
 	assert.Contains(t, syncContent, `case "photos":`)
-	assert.Contains(t, syncContent, `cursorParam: "page"`)
-	assert.Contains(t, syncContent, `cursorType:  "page"`)
-	assert.Contains(t, syncContent, `limitParam:  "per_page"`)
-	assert.Contains(t, syncContent, `limit:       25`)
+	assert.Contains(t, syncContent, `cursorParam:    "page"`)
+	assert.Contains(t, syncContent, `cursorType:     "page"`)
+	assert.Contains(t, syncContent, `limitParam:     "per_page"`)
+	assert.Contains(t, syncContent, `limit:          25`)
 
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "build", "./internal/cli")
@@ -14295,21 +17413,24 @@ func TestGeneratedSyncUsesPerResourcePaginationDefaults(t *testing.T) {
 func TestPaginationDefaultEntriesDistinguishDependentContext(t *testing.T) {
 	entries := paginationDefaultEntries(
 		[]profiler.SyncableResource{{
-			Name:                  "tasks",
-			SupportsPagination:    true,
-			PaginationCursorParam: "after",
-			PaginationCursorType:  "cursor",
-			PaginationLimitParam:  "limit",
-			PaginationPageSize:    100,
+			Name:                     "tasks",
+			SupportsPagination:       true,
+			PaginationCursorParam:    "after",
+			PaginationCursorType:     "cursor",
+			PaginationNextCursorPath: "meta.next",
+			PaginationLimitParam:     "limit",
+			PaginationPageSize:       100,
 		}},
 		[]profiler.DependentResource{{
-			Name:                  "tasks",
-			ParentResource:        "projects",
-			SupportsPagination:    true,
-			PaginationCursorParam: "offset",
-			PaginationCursorType:  "offset",
-			PaginationLimitParam:  "per_page",
-			PaginationPageSize:    25,
+			Name:                     "tasks",
+			ParentResource:           "projects",
+			SupportsPagination:       true,
+			PaginationCursorParam:    "offset",
+			PaginationCursorType:     "offset",
+			PaginationInitialCursor:  "0",
+			PaginationNextCursorPath: "paging.next",
+			PaginationLimitParam:     "per_page",
+			PaginationPageSize:       25,
 		}},
 	)
 
@@ -14321,7 +17442,10 @@ func TestPaginationDefaultEntriesDistinguishDependentContext(t *testing.T) {
 	require.Contains(t, byKey, "tasks")
 	require.Contains(t, byKey, "projects/tasks")
 	assert.Equal(t, "after", byKey["tasks"].CursorParam)
+	assert.Equal(t, "meta.next", byKey["tasks"].NextCursorPath)
 	assert.Equal(t, "offset", byKey["projects/tasks"].CursorParam)
+	assert.Equal(t, "0", byKey["projects/tasks"].InitialCursor)
+	assert.Equal(t, "paging.next", byKey["projects/tasks"].NextCursorPath)
 	assert.Equal(t, "per_page", byKey["projects/tasks"].LimitParam)
 	assert.Equal(t, 25, byKey["projects/tasks"].Limit)
 }
@@ -14726,8 +17850,8 @@ func TestGeneratedSyncExitPolicy(t *testing.T) {
 	// criticalResources map. This pins the lookup mechanism so a refactor
 	// can't accidentally drop the per-resource classification.
 	assert.Contains(t, syncContent,
-		`if criticalResources[res.Resource] {`,
-		"sync.go must classify each errored resource against criticalResources")
+		`isSyncStatePersistenceError(res.Err) || criticalResources[res.Resource]`,
+		"sync.go must classify each errored resource against persistence failures and criticalResources")
 
 	// (d) In-band default-flip signal. Fires once when the new default
 	// suppressed a non-zero exit under the old contract.
@@ -14866,14 +17990,17 @@ func TestGeneratedSyncIDFieldOverridesAndProbes(t *testing.T) {
 		`"events": "event_id",`,
 		"store.go resourceIDFieldOverrides must include events: event_id")
 
-	// (b) Generic fallback list reduced — kalshi-specific names dropped.
+	// (b) Generic fallback lists reduced — kalshi-specific names dropped.
 	// The user owns the kalshi CLI and will regenerate with x-resource-id
 	// annotations; no other public-library CLIs depend on these names.
-	// Vendor identifiers (gid, sid, uid, uuid, guid) precede `name` so
-	// APIs like Asana don't fall through to a display field — see #1394.
+	// Vendor identifiers (gid, sid, uid, uuid, guid) and resource-specific
+	// suffixes precede descriptive fields so APIs do not key rows by names.
 	assert.Contains(t, storeContent,
-		`var genericIDFieldFallbacks = []string{"id", "ID", "gid", "sid", "uid", "uuid", "guid", "api_id", "name", "slug", "key", "code"}`,
-		"store.go genericIDFieldFallbacks must include vendor identifiers before name")
+		`var genericIDFieldFallbacks = []string{"id", "ID", "_id", "id_", "gid", "sid", "uid", "uuid", "guid", "api_id"}`,
+		"store.go genericIDFieldFallbacks must include stable vendor identifiers")
+	assert.Contains(t, storeContent,
+		`var genericDescriptiveIDFieldFallbacks = []string{"name", "slug", "key", "code"}`,
+		"store.go must keep descriptive fallbacks separate from stable identifiers")
 	// Negative: kalshi-specific names must not be in the fallback list.
 	// We assert a robust shape: no occurrence of "ticker" inside the fallback
 	// declaration. The generic check below also pins the absence at a
@@ -14896,8 +18023,8 @@ func TestGeneratedSyncIDFieldOverridesAndProbes(t *testing.T) {
 		"sync.go must rate-limit primary_key_unresolved emission via anomalyEmitted flag")
 	// Pin the literal "%s" interpolation pattern (AGENTS.md).
 	assert.Contains(t, syncContent,
-		`{"event":"sync_anomaly","resource":"%s","consumed":%d,"stored":%d,"count":%d,"reason":"primary_key_unresolved"}`,
-		"primary_key_unresolved must use the literal %s interpolation pattern")
+		`{"event":"sync_anomaly","resource":"%s","consumed":%d,"stored":%d,"count":%d,"reason":"%s"}`,
+		"item-resolution anomalies must use the literal %s interpolation pattern")
 
 	// Existing roll-up sync_anomaly preserved — fires when 100% of items
 	// fail extraction (entire page yields stored=0).
@@ -14905,8 +18032,11 @@ func TestGeneratedSyncIDFieldOverridesAndProbes(t *testing.T) {
 		`"reason":"all_items_failed_id_extraction"`,
 		"sync.go must preserve the all_items_failed_id_extraction roll-up event")
 	assert.Contains(t, syncContent,
-		`Warn:     fmt.Errorf("%s consumed %d items but stored 0 because no item had an extractable primary key", resource, consumedTotal)`,
-		"sync.go must surface all-items-failed ID extraction as a warning result, not a success")
+		`err := fmt.Errorf("%s consumed %d items but stored 0 because no item had an extractable primary key", resource, consumedTotal)`,
+		"sync.go must surface all-items-failed ID extraction as an integrity error, not a success")
+	assert.Contains(t, syncContent,
+		`IntegrityFailure: true`,
+		"sync.go must mark all-items-failed and typed projection failures as integrity failures")
 	assert.Contains(t, syncContent,
 		`completed with warnings but no successful syncs`,
 		"sync.go all-warned summary must not claim the warning was only access-related")
@@ -14923,15 +18053,14 @@ func TestGeneratedSyncIDFieldOverridesAndProbes(t *testing.T) {
 		`{"event":"sync_anomaly","resource":"%s","consumed":%d,"stored":0,"extract_failures":%d,"reason":"stored_count_zero_after_extraction"}`,
 		"F4b probe must use the literal %s interpolation pattern")
 
-	// UpsertBatch's signature is (int, int, error) — sync.go must consume
-	// all three return values. Without this contract, extractFailures would
-	// not be observable from sync's per-item warning code.
+	// upsertResourceBatch's signature is (int, int, int, error) — sync.go must
+	// consume the typed-projection failure count as well as ID extraction misses.
 	assert.Contains(t, syncContent,
-		`stored, extractFailures, err := upsertResourceBatch(db, resource, items)`,
-		"sync.go syncResource must consume the three-tuple batch upsert return")
+		`stored, extractFailures, typedFailures, err := upsertResourceBatch(db, resource, items)`,
+		"sync.go syncResource must consume the four-tuple batch upsert return")
 	assert.Contains(t, syncContent,
-		`stored, extractFailures, err := upsertResourceBatch(db, dep.Name, items)`,
-		"sync.go syncDependentResource must consume the three-tuple batch upsert return")
+		`stored, extractFailures, typedFailures, err := upsertResourceBatch(db, dep.Name, items)`,
+		"sync.go syncDependentResource must consume the four-tuple batch upsert return")
 
 	// store.go's UpsertBatch declaration matches the new signature.
 	assert.Contains(t, storeContent,
@@ -14950,6 +18079,83 @@ func TestGeneratedSyncIDFieldOverridesAndProbes(t *testing.T) {
 	runGoCommand(t, outputDir, "build", "./...")
 	runGoCommand(t, outputDir, "test", "./internal/store/...", "-run", "TestUpsertBatch_(TemplatedIDFieldOverrideWins|GenericFallbackList|SuffixFallbackAcceptsScopedCamelCaseID|UnwrapsIDBearingEnvelopeItems|PreservesLargeIntegerResourceIDs|ExtractFailuresReturnedForPerItemMisses)")
 	runGoCommand(t, outputDir, "test", "./internal/cli/...", "-run", "TestSyncSingleObject_PreservesLargeIntegerResourceIDs")
+}
+
+func TestGeneratedStoreIDFieldOverrideKeepsDuplicateNames(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("idfieldrows")
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	apiSpec.Resources = map[string]spec.Resource{
+		"scheduled-events": {
+			Description: "Manage scheduled events",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:      "GET",
+					Path:        "/scheduled_events",
+					Description: "List scheduled events",
+					Response:    spec.ResponseDef{Type: "array"},
+					Pagination:  &spec.Pagination{CursorParam: "page_token", LimitParam: "count"},
+					IDField:     "uri",
+				},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	storeGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "store", "store.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(storeGo), `"scheduled-events": "uri",`)
+
+	storeTest := `package store
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+)
+
+func TestURIOverrideKeepsDuplicateDisplayNames(t *testing.T) {
+	db, err := OpenWithContext(context.Background(), filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	items := []json.RawMessage{
+		json.RawMessage(` + "`" + `{"uri":"https://api.example.com/scheduled_events/event-a","name":"Weekly review"}` + "`" + `),
+		json.RawMessage(` + "`" + `{"uri":"https://api.example.com/scheduled_events/event-b","name":"Weekly review"}` + "`" + `),
+	}
+	stored, extractFailures, typedFailures, err := db.UpsertBatchDetailed("scheduled-events", items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored != 2 || extractFailures != 0 || typedFailures != 0 {
+		t.Fatalf("UpsertBatchDetailed stored=%d extractFailures=%d typedFailures=%d, want 2/0/0", stored, extractFailures, typedFailures)
+	}
+	count, err := db.Count("scheduled-events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("Count = %d, want 2", count)
+	}
+	for _, id := range []string{
+		"https://api.example.com/scheduled_events/event-a",
+		"https://api.example.com/scheduled_events/event-b",
+	} {
+		if _, err := db.Get("scheduled-events", id); err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "store", "id_override_test.go"), []byte(storeTest), 0o644))
+	runGoCommandRequired(t, outputDir, "test", "./internal/store", "-run", "TestURIOverrideKeepsDuplicateDisplayNames")
+	requireGeneratedCompiles(t, outputDir)
 }
 
 func TestGeneratedSyncIDFieldOverridesFromMemberPathParam(t *testing.T) {
@@ -15843,9 +19049,9 @@ func TestGenerateEndpointTemplateVarsRuntimeSubstitution(t *testing.T) {
 	configGo := string(configGoBytes)
 	assert.Contains(t, configGo, "TemplateVars map[string]string",
 		"config struct must carry the TemplateVars map")
-	assert.Contains(t, configGo, `os.Getenv("SHOPIFY_SHOP")`,
+	assert.Contains(t, configGo, `cliutil.EnvOverride("SHOPIFY_SHOP")`,
 		"config Load() must read SHOPIFY_SHOP from env")
-	assert.Contains(t, configGo, `os.Getenv("SHOPIFY_API_VERSION")`,
+	assert.Contains(t, configGo, `cliutil.EnvOverride("SHOPIFY_API_VERSION")`,
 		"config Load() must read SHOPIFY_API_VERSION from env (spec var name 'api_version')")
 
 	// client.go must route requests through buildURL, not the old c.BaseURL+path concat.
@@ -15880,6 +19086,7 @@ import (
 	"testing"
 
 	cfgpkg "shopify-pp-cli/internal/config"
+	"shopify-pp-cli/internal/cliutil"
 )
 
 func TestBuildURLSubstitutes(t *testing.T) {
@@ -15898,18 +19105,30 @@ func TestBuildURLSubstitutes(t *testing.T) {
 }
 
 func TestBuildURLMissingShopReturnsActionableError(t *testing.T) {
+	orig := cliutil.EnvAssignHintGOOS
+	t.Cleanup(func() { cliutil.EnvAssignHintGOOS = orig })
 	vars := map[string]string{"api_version": "2026-04"}
-	_, err := buildURL("https://{shop}", "/admin/api/{api_version}/graphql.json", vars)
-	if err == nil {
-		t.Fatal("expected error when {shop} cannot be resolved")
+	check := func(goos, want string, rejectExport bool) {
+		t.Helper()
+		cliutil.EnvAssignHintGOOS = goos
+		_, err := buildURL("https://{shop}", "/admin/api/{api_version}/graphql.json", vars)
+		if err == nil {
+			t.Fatal("expected error when {shop} cannot be resolved")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "SHOPIFY_SHOP not set") {
+			t.Errorf("%s error must name SHOPIFY_SHOP; got %q", goos, msg)
+		}
+		if !strings.Contains(msg, want) {
+			t.Errorf("%s error = %q, want %q", goos, msg, want)
+		}
+		if rejectExport && strings.Contains(msg, "export SHOPIFY_SHOP") {
+			t.Errorf("%s error included export: %q", goos, msg)
+		}
 	}
-	msg := err.Error()
-	if !strings.Contains(msg, "SHOPIFY_SHOP not set") {
-		t.Errorf("error must name SHOPIFY_SHOP; got %q", msg)
-	}
-	if !strings.Contains(msg, "export SHOPIFY_SHOP=") {
-		t.Errorf("error must include export hint; got %q", msg)
-	}
+	check("linux", "export SHOPIFY_SHOP=<value>", false)
+	check("darwin", "export SHOPIFY_SHOP=<value>", false)
+	check("windows", "$env:SHOPIFY_SHOP = \"<value>\"", true)
 }
 
 func TestBuildURLPassthroughWhenNoPlaceholders(t *testing.T) {
@@ -16041,7 +19260,7 @@ func TestGenerateInfersEndpointTemplateVarsFromBaseURL(t *testing.T) {
 // EndpointTemplateVars and the runtime env var (e.g. SHOPIFY_SHOP) is unset,
 // verify mode must seed Config.TemplateVars with a "<name>_placeholder" so
 // dry-run / validate-narrative / dogfood legs reach Cobra. Production
-// behavior — the actionable "export X=..." error from buildURL — must stay
+// behavior — the actionable unset-variable error from buildURL — must stay
 // unchanged when verify mode is off.
 func TestGenerateEndpointTemplateVarsVerifyPlaceholderFallback(t *testing.T) {
 	t.Parallel()
@@ -16185,12 +19404,14 @@ func freshserviceTemplateVarsTestSpec() *spec.APISpec {
 // base-URL substitution path. When servers[0].url declares a `{var}`
 // placeholder with a `default:` value, config.Load must:
 //   - substitute the env-var value (normalized) into Config.TemplateVars
-//     when the env var is set, and
-//   - fall back to the spec-declared default when the env var is unset,
+//     when the env var is set,
+//   - keep a value already stored in template_vars when the env var is unset, and
+//   - fall back to the spec-declared default only when neither is set,
 //
 // so doctor and verify probe a real-shaped URL instead of one with a
 // literal {domain} in it. The normalizer strips scheme + trailing slash
-// because users routinely paste browser-bar URLs into shell exports.
+// because users routinely paste browser-bar URLs into shell exports. A later
+// save must persist the saved host, not the spec default.
 func TestGenerateEndpointTemplateVarsDefaultFallback(t *testing.T) {
 	t.Parallel()
 
@@ -16204,6 +19425,8 @@ func TestGenerateEndpointTemplateVarsDefaultFallback(t *testing.T) {
 	configGoStr := string(configGo)
 	assert.Contains(t, configGoStr, `cfg.TemplateVars["domain"] = "yourcompany.freshservice.com"`,
 		"config.Load must bake the spec default as the env-var-unset fallback")
+	assert.Contains(t, configGoStr, `strings.TrimSpace(cfg.TemplateVars["domain"]) == ""`,
+		"a value already stored in template_vars must win over the spec default")
 	assert.Contains(t, configGoStr, "normalizeEndpointTemplateValue",
 		"config.go must emit the normalizer helper when a server-URL default is present")
 	assert.NotContains(t, configGoStr, `BaseURL: "https://yourcompany.freshservice.com/api/v2"`,
@@ -16219,6 +19442,7 @@ func TestGenerateEndpointTemplateVarsDefaultFallback(t *testing.T) {
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -16255,6 +19479,74 @@ func TestLoadDomainEnvVarOverridesDefault(t *testing.T) {
 	}
 }
 
+func TestLoadDomainSavedValueBeatsSpecDefault(t *testing.T) {
+	clearFreshserviceEnv(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	body := "[template_vars]\ndomain = \"acme.freshservice.com\"\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.TemplateVars["domain"]; got != "acme.freshservice.com" {
+		t.Fatalf("saved template var = %q, want acme.freshservice.com", got)
+	}
+	if err := cfg.save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "acme.freshservice.com") {
+		t.Fatalf("save dropped the saved host:\n%s", text)
+	}
+	if strings.Contains(text, "yourcompany.freshservice.com") {
+		t.Fatalf("save persisted the spec default:\n%s", text)
+	}
+	again, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := again.TemplateVars["domain"]; got != "acme.freshservice.com" {
+		t.Fatalf("reload template var = %q, want acme.freshservice.com", got)
+	}
+}
+
+func TestLoadDomainBlankSavedValueUsesSpecDefault(t *testing.T) {
+	clearFreshserviceEnv(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[template_vars]\ndomain = \"   \"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.TemplateVars["domain"]; got != "yourcompany.freshservice.com" {
+		t.Fatalf("blank saved value = %q, want spec default", got)
+	}
+}
+
+func TestLoadDomainEnvBeatsSavedValue(t *testing.T) {
+	clearFreshserviceEnv(t)
+	t.Setenv("FRESHSERVICE_DOMAIN", "https://from-env.freshservice.com/")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[template_vars]\ndomain = \"acme.freshservice.com\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.TemplateVars["domain"]; got != "from-env.freshservice.com" {
+		t.Fatalf("env var = %q, want normalized env host", got)
+	}
+}
+
 func TestLoadDomainNormalizesPastedURL(t *testing.T) {
 	cases := []struct {
 		input string
@@ -16288,6 +19580,43 @@ func TestLoadDomainNormalizesPastedURL(t *testing.T) {
 	testPath := filepath.Join(outputDir, "internal", "config", "domain_fallback_test.go")
 	require.NoError(t, os.WriteFile(testPath, []byte(behaviorTest), 0o644))
 	runGoCommand(t, outputDir, "test", "./internal/config", "-run", "TestLoadDomain")
+
+	clientTest := strings.ReplaceAll(`package client
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	cfgpkg "__MODULE__/internal/config"
+)
+
+func TestRequestURLUsesSavedDomain(t *testing.T) {
+	t.Setenv("FRESHSERVICE_DOMAIN", "")
+	t.Setenv("FRESHSERVICE_BASE_URL", "")
+	t.Setenv("FRESHSERVICE_CONFIG", "")
+	t.Setenv("PRINTING_PRESS_VERIFY", "")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[template_vars]\ndomain = \"acme.freshservice.com\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := cfgpkg.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	got, err := buildURL(cfg.BaseURL, "/tickets", cfg.TemplateVars)
+	if err != nil {
+		t.Fatalf("buildURL: %v", err)
+	}
+	const want = "https://acme.freshservice.com/api/v2/tickets"
+	if got != want {
+		t.Fatalf("request URL = %q, want %q", got, want)
+	}
+}
+`, "__MODULE__", generatedModulePath(t, outputDir))
+	clientTestPath := filepath.Join(outputDir, "internal", "client", "saved_domain_url_test.go")
+	require.NoError(t, os.WriteFile(clientTestPath, []byte(clientTest), 0o644))
+	runGoCommand(t, outputDir, "test", "./internal/client", "-run", "TestRequestURLUsesSavedDomain", "-count=1")
 }
 
 // TestGenerateEndpointTemplateDefaultIsEscaped guards against a malicious
@@ -16337,6 +19666,8 @@ func TestGenerateNoEndpointTemplateVarsByteCompat(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
+	require.Empty(t, apiSpec.SyncPathContextVars,
+		"loops fixture must not invent sync path-context vars from ordinary path params")
 
 	_, err = os.Stat(filepath.Join(outputDir, "internal", "client", "url.go"))
 	assert.True(t, os.IsNotExist(err),
@@ -16722,6 +20053,11 @@ func TestGenerateMCPMainSmallAPIDefaultsHTTP(t *testing.T) {
 		`server.NewStreamableHTTPServer(s)`,
 		`flag.String("transport"`,
 		`PP_MCP_TRANSPORT`,
+		`requireHTTPCallerToken()`,
+		`requireBearerAuth(`,
+		`requireTLSForNonLoopback(`,
+		`flag.String("tls-cert"`,
+		`flag.String("tls-key"`,
 	} {
 		assert.Contains(t, body, want, "small-API auto-http default should emit %q", want)
 	}
@@ -16752,12 +20088,15 @@ func TestGenerateMCPMainExplicitStdioOnlyHonored(t *testing.T) {
 	assert.NotContains(t, body, "flag.String", "explicit stdio-only spec must not pull in the flag package")
 	assert.NotContains(t, body, "NewStreamableHTTPServer", "explicit stdio-only spec must not reference the HTTP transport")
 	assert.NotContains(t, body, "PP_MCP_TRANSPORT", "explicit stdio-only spec must not reference the transport env override")
+	assert.NotContains(t, body, "requireHTTPCallerToken")
+	_, err = os.Stat(filepath.Join(outputDir, "cmd", naming.MCP(apiSpec.Name), "http_auth_test.go"))
+	assert.True(t, os.IsNotExist(err), "stdio-only spec must not emit HTTP auth tests")
 	assertMCPMainUsesVersionVar(t, body)
 }
 
 // TestGenerateMCPMainLargeAPIDefaultsCodeOrchestration confirms that large
 // APIs with no explicit orchestration mode get the Cloudflare MCP pattern by
-// default: remote-capable transport plus the thin search/execute surface.
+// default: remote-capable transport plus the thin search/read surface.
 func TestGenerateMCPMainLargeAPIDefaultsCodeOrchestration(t *testing.T) {
 	t.Parallel()
 
@@ -16796,7 +20135,9 @@ func TestGenerateMCPMainLargeAPIDefaultsCodeOrchestration(t *testing.T) {
 	codeOrch, err := os.ReadFile(codeOrchPath)
 	require.NoError(t, err, "code_orch.go must be emitted by the large-API default")
 	assert.Contains(t, string(codeOrch), `mcplib.NewTool("demo_search"`)
-	assert.Contains(t, string(codeOrch), `mcplib.NewTool("demo_execute"`)
+	assert.Contains(t, string(codeOrch), `mcplib.NewTool("demo_read"`)
+	assert.NotContains(t, string(codeOrch), `mcplib.NewTool("demo_execute"`,
+		"a read-only spec must not register the mutating execute tool")
 
 	toolsPath := filepath.Join(outputDir, "internal", "mcp", "tools.go")
 	toolsData, err := os.ReadFile(toolsPath)
@@ -16845,6 +20186,29 @@ func TestGenerateMCPMainLargeAPIExplicitEndpointMirrorHonored(t *testing.T) {
 	assert.NotContains(t, body, "NewStreamableHTTPServer")
 }
 
+func TestGenerateMCPMainRemoteOptInDefaultsHTTPAddrToLoopback(t *testing.T) {
+	t.Parallel()
+
+	apiSpec, err := spec.Parse(filepath.Join("..", "..", "testdata", "loops.yaml"))
+	require.NoError(t, err)
+	apiSpec.MCP = spec.MCPConfig{
+		Transport: []string{"stdio", "http"},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	require.NoError(t, gen.Generate())
+	requireGeneratedCompiles(t, outputDir)
+
+	body := readGeneratedMCPMain(t, outputDir, apiSpec.Name)
+	assert.Contains(t, body, `defaultHTTPAddr = "127.0.0.1:7777"`)
+	assert.NotContains(t, body, `defaultHTTPAddr = ":7777"`)
+	assert.Contains(t, body, "requireHTTPCallerToken()")
+	assert.Contains(t, body, `httpTokenEnvVar = "`+naming.EnvPrefix(apiSpec.Name)+`_MCP_HTTP_TOKEN"`)
+	_, err = os.Stat(filepath.Join(outputDir, "cmd", naming.MCP(apiSpec.Name), "http_auth_test.go"))
+	require.NoError(t, err, "HTTP transport must emit generated HTTP auth tests")
+}
+
 // TestGenerateMCPMainRemoteOptIn confirms that declaring mcp.transport: [stdio, http]
 // emits a flag-aware main with both transport branches, including the env-based
 // default and the custom --addr. Uses a byte-level check on the template
@@ -16856,32 +20220,44 @@ func TestGenerateMCPMainRemoteOptIn(t *testing.T) {
 	require.NoError(t, err)
 	apiSpec.MCP = spec.MCPConfig{
 		Transport: []string{"stdio", "http"},
-		Addr:      ":8123",
+		Addr:      "0.0.0.0:7777",
 	}
 
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
 
-	mainPath := filepath.Join(outputDir, "cmd", naming.MCP(apiSpec.Name), "main.go")
-	data, err := os.ReadFile(mainPath)
-	require.NoError(t, err)
-	body := string(data)
+	body := readGeneratedMCPMain(t, outputDir, apiSpec.Name)
 
 	for _, want := range []string{
 		`"flag"`,
 		`"strings"`,
-		`defaultHTTPAddr = ":8123"`,
+		`defaultHTTPAddr = "0.0.0.0:7777"`,
 		`flag.String("transport"`,
 		`flag.String("addr"`,
+		`flag.String("tls-cert"`,
+		`flag.String("tls-key"`,
 		`server.ServeStdio(s)`,
 		`server.NewStreamableHTTPServer(s)`,
-		`httpSrv.Start(*addr)`,
+		`requireHTTPCallerToken()`,
+		`requireBearerAuth(`,
+		`requireTLSForNonLoopback(`,
+		`httpSrv.ListenAndServe()`,
 		`PP_MCP_TRANSPORT`,
 	} {
 		assert.Contains(t, body, want, "remote-opt-in main should contain %q", want)
 	}
+	assert.NotContains(t, body, "httpSrv.Start(*addr)")
 	assertMCPMainUsesVersionVar(t, body)
+}
+
+func readGeneratedMCPMain(t *testing.T, outputDir, apiName string) string {
+	t.Helper()
+
+	mainPath := filepath.Join(outputDir, "cmd", naming.MCP(apiName), "main.go")
+	data, err := os.ReadFile(mainPath)
+	require.NoError(t, err)
+	return string(data)
 }
 
 func assertMCPMainUsesVersionVar(t *testing.T, body string) {
@@ -16893,13 +20269,13 @@ func assertMCPMainUsesVersionVar(t *testing.T, body string) {
 	assert.NotContains(t, body, "\n\t\t\"1.0.0\",\n\t\tserver.WithToolCapabilities(false),")
 }
 
-// TestGenerateMCPCodeOrchestrationEmitsSearchExecute proves that when the
-// spec opts into code-orchestration, the generator emits only
-// <api>_search and <api>_execute as MCP tools, covering every endpoint via
-// a single registry. This is the thin surface pattern referenced by
+// TestGenerateMCPCodeOrchestrationEmitsRegistryTools proves that when the
+// spec opts into code-orchestration, the generator emits only the registry
+// tools <api>_search, <api>_get, <api>_read, and <api>_execute as MCP tools, covering every
+// endpoint via a single registry. This is the thin surface pattern referenced by
 // Anthropic's 2026-04-22 post (Cloudflare's ~2,500-endpoint server in ~1K
 // tokens).
-func TestGenerateMCPCodeOrchestrationEmitsSearchExecute(t *testing.T) {
+func TestGenerateMCPCodeOrchestrationEmitsRegistryTools(t *testing.T) {
 	t.Parallel()
 
 	apiSpec, err := spec.Parse(filepath.Join("..", "..", "testdata", "loops.yaml"))
@@ -16918,6 +20294,8 @@ func TestGenerateMCPCodeOrchestrationEmitsSearchExecute(t *testing.T) {
 	for _, want := range []string{
 		`func RegisterCodeOrchestrationTools(`,
 		`mcplib.NewTool("loops_search"`,
+		`mcplib.NewTool("loops_get"`,
+		`mcplib.NewTool("loops_read"`,
 		`mcplib.NewTool("loops_execute"`,
 		`codeOrchEndpoints = []codeOrchEndpoint`,
 		`func handleCodeOrchSearch(`,
@@ -16925,6 +20303,8 @@ func TestGenerateMCPCodeOrchestrationEmitsSearchExecute(t *testing.T) {
 	} {
 		assert.Contains(t, body, want, "code_orch.go missing expected snippet %q", want)
 	}
+	assert.Contains(t, body, `path = strings.ReplaceAll(path, "{"+p+"}", mcpPathValue(v))`,
+		"code orchestration path params must use the shared MCP path-value helper")
 
 	toolsPath := filepath.Join(outputDir, "internal", "mcp", "tools.go")
 	toolsData, err := os.ReadFile(toolsPath)
@@ -17172,6 +20552,10 @@ func assertNewMCPClientUsesPoliteRateLimitAndSkipsCache(t *testing.T, specSource
 		"newMCPClient must not disable rate limiting for MCP-driven calls")
 	assert.Contains(t, toolsBody, "c.NoCache = true",
 		"newMCPClient must disable the response cache so MCP-driven reads see fresh state across mutations")
+	assert.Contains(t, toolsBody, "if err := cli.ApplyClientHooks(c); err != nil {",
+		"newMCPClientFromConfig must run the same preserved clientHooks registry as the CLI")
+	assert.Contains(t, toolsBody, "session.ZeroCredentials()",
+		"newMCPClientFromConfig must clear bound credentials when a hook fails")
 	requireGeneratedCompiles(t, outputDir)
 }
 
@@ -17222,7 +20606,7 @@ func TestGenerateWaitForJobBypassesResponseCache(t *testing.T) {
 	require.NoError(t, err)
 	jobsBody := string(jobsData)
 
-	assert.Contains(t, jobsBody, "c.GetNoCache(ctx, path, nil)",
+	assert.Contains(t, jobsBody, "c.GetNoCache(pollCtx, path, nil)",
 		"WaitForJob must poll with GetNoCache to avoid locking on the cached initial response")
 	assert.NotContains(t, jobsBody, "c.Get(ctx, path, nil)",
 		"WaitForJob must not call c.Get(ctx, path, nil); cached non-terminal status would lock the poll")
@@ -17371,8 +20755,10 @@ func TestGenerateMCPHandlerFormatsNumericPathAndQueryScalars(t *testing.T) {
 	tools := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 	assert.Contains(t, tools, "func formatMCPParamValue(v any) string",
 		"generated MCP handler must emit a scalar formatter shared by path and query binding")
-	assert.Contains(t, tools, `path = strings.Replace(path, placeholder, formatMCPParamValue(v), 1)`,
-		"path params must use scalar formatting so large JSON numbers do not render as e+ notation")
+	assert.Contains(t, tools, `return cliutil.EscapePathParam(formatMCPParamValue(v))`,
+		"path params must use scalar formatting before percent-encoding")
+	assert.Contains(t, tools, `path = strings.Replace(path, placeholder, mcpPathValue(v), 1)`,
+		"path params must use plain-decimal formatting and percent-encoding")
 	assert.Contains(t, tools, `params[binding.WireName] = formatMCPParamValue(v)`,
 		"query params must use scalar formatting so large JSON numbers do not render as e+ notation")
 	assert.NotContains(t, tools, `path = strings.Replace(path, placeholder, fmt.Sprintf("%v", v), 1)`)
@@ -17483,18 +20869,22 @@ func TestGeneratePublicParamNamesAcrossCLISurfaces(t *testing.T) {
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
 	findSource := readGeneratedFile(t, outputDir, "internal", "cli", "stores_find.go")
-	assert.Contains(t, findSource, `public-params-pp-cli stores find --address example-value --city example-value`)
+	assert.NotContains(t, findSource, "example-value")
+	assert.NotContains(t, findSource, "Example:")
+	assert.NotContains(t, findSource, "pp:happy-args")
 	assert.Contains(t, findSource, `StringVar(&flagS, "address", "", "Street address")`)
 	assert.Contains(t, findSource, `StringVar(&flagS, "s", "", "Street address")`)
 	assert.Contains(t, findSource, `_ = cmd.Flags().MarkHidden("s")`)
-	assert.Contains(t, findSource, `if !(cmd.Flags().Changed("address") || cmd.Flags().Changed("s")) && !flags.dryRun`)
+	assert.Contains(t, findSource, `if !(cmd.Flags().Changed("address") || cmd.Flags().Changed("s")) && flagS == "" && !requiredInputWaived()`)
 	assert.Contains(t, findSource, `params["s"] = formatCLIParamValue(flagS)`)
 	assert.NotContains(t, findSource, `required flag "s" not set`)
 
 	createSource := readGeneratedFile(t, outputDir, "internal", "cli", "stores_create.go")
-	assert.Contains(t, createSource, `public-params-pp-cli stores create --store-code example-value`)
+	assert.NotContains(t, createSource, "example-value")
+	assert.NotContains(t, createSource, "Example:")
+	assert.NotContains(t, createSource, "pp:happy-args")
 	assert.Contains(t, createSource, `StringVar(&bodyStoreCode, "store-code", "", "Store code")`)
-	assert.Contains(t, createSource, `body["store_code"] = bodyStoreCode`)
+	assert.Contains(t, createSource, `bodyMap["store_code"] = bodyStoreCode`)
 
 	mcpSource := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 	assert.Contains(t, mcpSource, `mcplib.WithString("address", mcplib.Required(), mcplib.Description("Street address"))`)
@@ -17505,10 +20895,10 @@ func TestGeneratePublicParamNamesAcrossCLISurfaces(t *testing.T) {
 	assert.Contains(t, mcpSource, `bodyArgs[binding.WireName] = v`)
 
 	readme := readGeneratedFile(t, outputDir, "README.md")
-	assert.Contains(t, readme, `public-params-pp-cli stores create --store-code example-value`)
+	assert.Contains(t, readme, `public-params-pp-cli stores find --address example-value --city example-value`)
 
 	skill := readGeneratedFile(t, outputDir, "SKILL.md")
-	assert.Contains(t, skill, `public-params-pp-cli stores create --store-code example-value`)
+	assert.Contains(t, skill, `public-params-pp-cli stores find --address example-value --city example-value`)
 }
 
 func TestGenerateBodyNameAcrossCLISurfaces(t *testing.T) {
@@ -17535,8 +20925,8 @@ func TestGenerateBodyNameAcrossCLISurfaces(t *testing.T) {
 
 	searchSource := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_contacts.go")
 	assert.Contains(t, searchSource, `StringVar(&bodyStartAfter, "start-after", "", "Pagination cursor")`)
-	assert.Contains(t, searchSource, `body["searchAfter"] = parsedStartAfter`)
-	assert.NotContains(t, searchSource, `body["startAfter"] = parsedStartAfter`)
+	assert.Contains(t, searchSource, `bodyMap["searchAfter"] = asArray`)
+	assert.NotContains(t, searchSource, `bodyMap["startAfter"] = asArray`)
 
 	mcpSource := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 	// CLI takes the array cursor as a JSON-string flag (StringVar + json.Unmarshal
@@ -17745,7 +21135,9 @@ func TestGeneratePublicParamNamesInPromotedExamples(t *testing.T) {
 	require.NoError(t, New(apiSpec, outputDir).Generate())
 
 	promotedSource := readGeneratedFile(t, outputDir, "internal", "cli", "promoted_checkout.go")
-	assert.Regexp(t, `Example:\s+"  promoted-public-params-pp-cli checkout --store-code example-value"`, promotedSource)
+	assert.NotContains(t, promotedSource, "example-value")
+	assert.NotContains(t, promotedSource, "Example:")
+	assert.NotContains(t, promotedSource, "pp:happy-args")
 }
 
 // TestGenerateMCPCodeOrchKeywordsHasStopwordFilter proves the keyword
@@ -17825,6 +21217,12 @@ func TestGenerateMCPIntentsEmittedWhenDeclared(t *testing.T) {
 	} {
 		assert.Contains(t, body, want, "intents.go missing expected snippet %q", want)
 	}
+	assert.Contains(t, body, `path = strings.ReplaceAll(path, placeholder, mcpPathValue(v))`,
+		"intent path params must use the shared MCP path-value helper")
+	assert.Contains(t, body, `mcplib.WithReadOnlyHintAnnotation(true)`,
+		"GET-only intents must advertise read-only tool annotations")
+	assert.NotContains(t, body, "then do nothing",
+		"intent descriptions must not keep unimplemented trailing clauses")
 
 	toolsPath := filepath.Join(outputDir, "internal", "mcp", "tools.go")
 	toolsData, err := os.ReadFile(toolsPath)
@@ -18157,7 +21555,7 @@ func TestProjectManagementWorkflowsEmitSyncHints(t *testing.T) {
 	for _, snippet := range []string{
 		"func hintIfUnsynced(cmd *cobra.Command, db *store.Store, resourceType string) bool",
 		"func hintIfStale(cmd *cobra.Command, db *store.Store, resourceType string, maxAge time.Duration) bool",
-		"Run 'pmworkflows-pp-cli sync'",
+		`const syncHintCommand = "pmworkflows-pp-cli sync"`,
 	} {
 		assert.Contains(t, string(syncHintSrc), snippet, "sync_hint.go missing %q", snippet)
 	}
@@ -18177,10 +21575,16 @@ func TestProjectManagementWorkflowsEmitSyncHints(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(analyticsSrc), `maybeEmitSyncHints(cmd, db, resourceType, flags.maxAge)`,
 		"analytics should emit sync hints for local aggregate reads")
+	assert.NotContains(t, string(analyticsSrc), `counts["<nil>"]`,
+		"analytics must not bucket missing group-by values under Go's <nil> string")
+	assert.Contains(t, string(analyticsSrc), `const missingGroupLabel = "(none)"`,
+		"analytics table output should use a documented missing-value label")
+	assert.Contains(t, string(analyticsSrc), "Value any",
+		"analytics group-by JSON should encode missing values as null via any")
 	dataSourceSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "data_source.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(dataSourceSrc), `emitSyncHints(hintWriter, db, resourceType, flags.maxAge)`,
-		"data-source local fallback should emit sync hints for endpoint reads")
+	assert.Contains(t, string(dataSourceSrc), `emitSyncHints(hintWriter, db, storedType, flags.maxAge)`,
+		"data-source local fallback should emit sync hints for the stored resource name")
 
 	testSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync_hint_test.go"))
 	require.NoError(t, err, "sync_hint_test.go must compile the helper behavior in generated CLIs")
@@ -18189,6 +21593,7 @@ func TestProjectManagementWorkflowsEmitSyncHints(t *testing.T) {
 		"func TestHintIfStale_BackdatedSyncStateWritesHintToStderr(t *testing.T)",
 		"func TestHintIfStale_MaxAgeZeroDisablesHint(t *testing.T)",
 		"func TestHintIfUnsynced_NullTimestampWritesHint(t *testing.T)",
+		"func TestHintIfUnsynced_ZeroTimestampWritesHint(t *testing.T)",
 		"func TestHintIfStale_AllResourcesIgnoresNullTimestampRows(t *testing.T)",
 		"func TestHintIfStale_ResourceFilterUsesRequestedResource(t *testing.T)",
 	} {
@@ -18286,6 +21691,9 @@ func TestAnalyticsCommandWritesToConfiguredOutput(t *testing.T) {
 	for _, raw := range []string{
 		` + "`" + `{"id":"issue-1","status":"open","stage_id":"qualified"}` + "`" + `,
 		` + "`" + `{"id":"issue-2","status":"open","stage_id":"qualified"}` + "`" + `,
+		` + "`" + `{"id":"issue-3","status":"closed","stage_id":null}` + "`" + `,
+		` + "`" + `{"id":"issue-4","status":"closed"}` + "`" + `,
+		` + "`" + `{"id":"issue-5","status":"closed","stage_id":"(none)"}` + "`" + `,
 	} {
 		var payload json.RawMessage = []byte(raw)
 		var obj map[string]any
@@ -18302,14 +21710,14 @@ func TestAnalyticsCommandWritesToConfiguredOutput(t *testing.T) {
 	}
 
 	stdout, _ := runPMCommand(t, dbPath, false, "analytics")
-	for _, want := range []string{"Resource Type\tCount", "issues\t2"} {
+	for _, want := range []string{"Resource Type\tCount", "issues\t5"} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("analytics text summary stdout = %q, want %q in configured output", stdout, want)
 		}
 	}
 
 	stdout, _ = runPMCommand(t, dbPath, false, "analytics", "--type", "issues")
-	if !strings.Contains(stdout, "issues: 2 records") {
+	if !strings.Contains(stdout, "issues: 5 records") {
 		t.Fatalf("analytics text count stdout = %q, want issues count in configured output", stdout)
 	}
 
@@ -18321,10 +21729,13 @@ func TestAnalyticsCommandWritesToConfiguredOutput(t *testing.T) {
 	}
 
 	stdout, _ = runPMCommand(t, dbPath, false, "analytics", "--type", "issues", "--group-by", "stage")
-	for _, want := range []string{"stage\tCount", "qualified\t2"} {
+	for _, want := range []string{"stage\tCount", "qualified\t2", "(none)\t2", "\"(none)\"\t1"} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("analytics friendly group-by stdout = %q, want %q in configured output", stdout, want)
 		}
+	}
+	if strings.Contains(stdout, "<nil>") {
+		t.Fatalf("analytics friendly group-by stdout = %q, want no Go nil string", stdout)
 	}
 
 	stdout, stderr, err := runPMCommandErr(t, dbPath, false, "analytics", "--type", "issues", "--group-by", "bogus")
@@ -18341,7 +21752,7 @@ func TestAnalyticsCommandWritesToConfiguredOutput(t *testing.T) {
 	}
 
 	stdout, _ = runPMHintCommand(t, dbPath, "analytics")
-	if !strings.Contains(stdout, ` + "`" + `"issues": 2` + "`" + `) {
+	if !strings.Contains(stdout, ` + "`" + `"issues": 5` + "`" + `) {
 		t.Fatalf("analytics summary stdout = %q, want issues count in configured output", stdout)
 	}
 
@@ -18350,6 +21761,43 @@ func TestAnalyticsCommandWritesToConfiguredOutput(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("analytics group-by stdout = %q, want %q in configured output", stdout, want)
 		}
+	}
+
+	stdout, _ = runPMHintCommand(t, dbPath, "analytics", "--type", "issues", "--group-by", "stage")
+	if strings.Contains(stdout, "<nil>") || strings.Contains(stdout, ` + "`" + `\u003cnil\u003e` + "`" + `) {
+		t.Fatalf("analytics null group stdout = %q, want no Go nil string", stdout)
+	}
+	var groups []struct {
+		Value any ` + "`" + `json:"value"` + "`" + `
+		Count int ` + "`" + `json:"count"` + "`" + `
+	}
+	if err := json.Unmarshal([]byte(stdout), &groups); err != nil {
+		t.Fatalf("analytics null group stdout = %q, want JSON array: %v", stdout, err)
+	}
+	var nullCount, qualifiedCount, noneCount int
+	var sawNull bool
+	for _, g := range groups {
+		switch v := g.Value.(type) {
+		case nil:
+			sawNull = true
+			nullCount = g.Count
+		case string:
+			switch v {
+			case "qualified":
+				qualifiedCount = g.Count
+			case "(none)":
+				noneCount = g.Count
+			}
+		}
+	}
+	if !sawNull || nullCount != 2 {
+		t.Fatalf("analytics null group count = %d, present=%v, want 2; stdout=%s", nullCount, sawNull, stdout)
+	}
+	if qualifiedCount != 2 {
+		t.Fatalf("analytics qualified group count = %d, want 2; stdout=%s", qualifiedCount, stdout)
+	}
+	if noneCount != 1 {
+		t.Fatalf("analytics literal (none) group count = %d, want 1; stdout=%s", noneCount, stdout)
 	}
 }
 `
@@ -18564,6 +22012,93 @@ func TestGeneratedCollectionNamedReadUsesLocalList(t *testing.T) {
 		"get-by-id endpoints must continue routing --data-source local through db.Get")
 
 	requireGeneratedCompiles(t, outputDir)
+}
+
+func TestLocalReadSupportedRejectsNestedSubresources(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		path      string
+		supported bool
+	}{
+		{name: "flat collection", path: "/stores", supported: true},
+		{name: "resource by ID", path: "/stores/{storeId}", supported: true},
+		{name: "nested collection", path: "/stores/{storeId}/disclaimers", supported: false},
+		{name: "nested item", path: "/stores/{storeId}/disclaimers/{disclaimerId}", supported: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.supported, localReadSupported(spec.Endpoint{Path: tc.path}))
+		})
+	}
+}
+
+func TestGeneratedNestedSubresourceRejectsLocalDataSource(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("nested-local")
+	apiSpec.Auth = spec.AuthConfig{Type: "none"}
+	apiSpec.Resources = map[string]spec.Resource{
+		"stores": {
+			Endpoints: map[string]spec.Endpoint{
+				"list": {
+					Method:   "GET",
+					Path:     "/stores",
+					Response: spec.ResponseDef{Type: "array", Item: "Store"},
+				},
+				"get-disclaimers": {
+					Method:   "GET",
+					Path:     "/stores/{storeId}/disclaimers",
+					Params:   []spec.Param{{Name: "storeId", Type: "string", Positional: true, PathParam: true}},
+					Response: spec.ResponseDef{Type: "array", Item: "Disclaimer"},
+					Pagination: &spec.Pagination{
+						Type:        "cursor",
+						CursorParam: "cursor",
+						LimitParam:  "limit",
+					},
+				},
+			},
+		},
+	}
+	apiSpec.Types = map[string]spec.TypeDef{
+		"Store":      {Fields: []spec.TypeField{{Name: "id", Type: "string"}}},
+		"Disclaimer": {Fields: []spec.TypeField{{Name: "id", Type: "string"}}},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
+	require.NoError(t, gen.Generate())
+	requireGeneratedCompiles(t, outputDir)
+
+	binaryPath := filepath.Join(outputDir, naming.CLI(apiSpec.Name))
+	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/"+naming.CLI(apiSpec.Name))
+	cmd := exec.Command(binaryPath, "stores", "get-disclaimers", "store-123", "--data-source", "local")
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	assert.Contains(t, string(out), "no local data source for this command")
+}
+
+func TestGeneratedAutoRefreshRespectsNoLearn(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("no-learn-refresh")
+	apiSpec.Cache.Enabled = true
+	apiSpec.Learn.Enabled = true
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	gen := New(apiSpec, outputDir)
+	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
+	require.NoError(t, gen.Generate())
+
+	autoRefreshTest, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "auto_refresh_test.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(autoRefreshTest), "context.Background()")
+	assert.NotContains(t, string(autoRefreshTest), "t.Context()")
+
+	runGoCommand(t, outputDir, "test", "./internal/cli/...", "-run", "^TestAutoRefreshNoLearnDoesNotOpenStore$", "-count=1")
 }
 
 func TestGeneratedSyntheticAnchorCommandFallsBackToLocalStore(t *testing.T) {
@@ -18982,20 +22517,23 @@ func TestStaleTemplateCoversCommonTimestampFields(t *testing.T) {
 // error.
 func TestSyncTemplateShortCircuitsOnDryRunSentinel(t *testing.T) {
 	t.Parallel()
-	data, err := os.ReadFile(filepath.Join("templates", "sync.go.tmpl"))
+	data, err := os.ReadFile(filepath.Join("templates", "helpers.go.tmpl"))
 	require.NoError(t, err)
 	body := string(data)
 
-	assert.Contains(t, body, "func isDryRunResponse(data json.RawMessage) bool",
-		"sync.go.tmpl must define isDryRunResponse helper that detects the client.dryRun sentinel")
-	assert.Contains(t, body, `"sync_dryrun"`,
+	assert.Contains(t, body, "func isDryRunResponse(dryRun bool, data json.RawMessage) bool",
+		"helpers.go.tmpl must define isDryRunResponse helper that detects the client.dryRun sentinel")
+	syncData, err := os.ReadFile(filepath.Join("templates", "sync.go.tmpl"))
+	require.NoError(t, err)
+	syncBody := string(syncData)
+	assert.Contains(t, syncBody, `"sync_dryrun"`,
 		"sync.go.tmpl must emit a sync_dryrun event on the short-circuit path so validate-narrative sees a structured success")
 
 	// Ordering pin: the dry-run check must run BEFORE upsertSingleObject,
 	// otherwise the sentinel reaches the upsert path and triggers a spurious
 	// "missing id for <resource>" error.
-	dryRunCheckIdx := strings.Index(body, "if isDryRunResponse(data)")
-	upsertSingleIdx := strings.Index(body, "if err := upsertSingleObject(db, resource, data)")
+	dryRunCheckIdx := strings.Index(syncBody, "if isDryRunResponseForClient(c, data)")
+	upsertSingleIdx := strings.Index(syncBody, "if err := upsertSingleObject(db, resource, data)")
 	require.GreaterOrEqual(t, dryRunCheckIdx, 0, "sync.go.tmpl must call isDryRunResponse on the response")
 	require.GreaterOrEqual(t, upsertSingleIdx, 0, "sync.go.tmpl must still call upsertSingleObject for live single-object responses")
 	assert.Less(t, dryRunCheckIdx, upsertSingleIdx,
@@ -19014,6 +22552,8 @@ func TestSearchTemplateEmitsEmptyJSONEnvelope(t *testing.T) {
 
 	assert.Contains(t, body, `!wantsHumanTable(cmd.OutOrStdout(), flags)`,
 		"search.go.tmpl must route explicit machine formats and default piped output through the envelope path even on no matches")
+	assert.NotContains(t, body, "selectErrorForDryRun",
+		"search is not a dry-run plan path; all-miss --select must still exit 2 even when the persistent --dry-run flag is set")
 
 	// Ordering pin: the machine/piped block must come before the human-mode
 	// "No results" stderr line. Reversing the order would skip the JSON
@@ -19072,6 +22612,9 @@ func TestStoreSkipsDeadTablesForResourcesWithoutTypedUpsert(t *testing.T) {
 			},
 		},
 	}
+
+	// Post-flip: opt out so this test exercises the non-learn shape it asserts.
+	apiSpec.Learn.Disabled = true
 
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
 	gen := New(apiSpec, outputDir)
@@ -19403,9 +22946,9 @@ func TestGenerateEndpointTemplateEnvOverridesWireThrough(t *testing.T) {
 
 	configGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(configGo), `os.Getenv("ST_TENANT_ID")`,
+	assert.Contains(t, string(configGo), `cliutil.EnvOverride("ST_TENANT_ID")`,
 		"config Load() must read the override env var name")
-	assert.NotContains(t, string(configGo), `os.Getenv("SERVICETITAN_CRM_TENANT")`,
+	assert.NotContains(t, string(configGo), `cliutil.EnvOverride("SERVICETITAN_CRM_TENANT")`,
 		"the default env var name must not appear when an override exists")
 
 	syncGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
@@ -19441,6 +22984,89 @@ func TestGenerateEndpointTemplateEnvOverridesWireThrough(t *testing.T) {
 	runGoCommand(t, outputDir, "build", "./...")
 }
 
+// TestGenerateRootDeclaredEndpointTemplateExtensions: parser fields that
+// drive config.go / sync.go / url.go must populate from document-root
+// x-tenant-env-var and x-path-template-env-vars (root winning over info)
+// and the generated CLI must compile with those overrides wired through.
+func TestGenerateRootDeclaredEndpointTemplateExtensions(t *testing.T) {
+	t.Parallel()
+
+	apiSpec, err := openapi.Parse([]byte(`
+openapi: 3.0.3
+info:
+  title: Tenant Workspace API
+  version: 1.0.0
+  x-tenant-env-var: INFO_TENANT_ID
+  x-path-template-env-vars:
+    workspace:
+      env: INFO_WORKSPACE
+servers:
+  - url: https://api.example.com/{workspace}
+paths:
+  /tenant/{tenant}/items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: {type: string}
+x-tenant-env-var: ROOT_TENANT_ID
+x-path-template-env-vars:
+  workspace:
+    env: ROOT_WORKSPACE
+`))
+	require.NoError(t, err)
+	assert.Equal(t, "ROOT_TENANT_ID", apiSpec.EndpointTemplateEnvName("tenant"))
+	assert.Equal(t, "ROOT_WORKSPACE", apiSpec.EndpointTemplateEnvName("workspace"))
+
+	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
+	require.NoError(t, New(apiSpec, outputDir).Generate())
+
+	urlGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "url.go"))
+	require.NoError(t, err)
+	urlSrc := string(urlGo)
+	assert.Regexp(t, `"tenant":\s+"ROOT_TENANT_ID"`, urlSrc,
+		"url.go must wire {tenant} to the root-declared env override")
+	assert.Regexp(t, `"workspace":\s+"ROOT_WORKSPACE"`, urlSrc,
+		"url.go must wire {workspace} to the root-declared env override")
+	assert.NotContains(t, urlSrc, "INFO_TENANT_ID",
+		"info-level x-tenant-env-var must lose to the document-root value")
+	assert.NotContains(t, urlSrc, "INFO_WORKSPACE",
+		"info-level x-path-template-env-vars must lose to the document-root value")
+
+	configGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
+	require.NoError(t, err)
+	configSrc := string(configGo)
+	assert.Contains(t, configSrc, `cliutil.EnvOverride("ROOT_TENANT_ID")`,
+		"config Load() must read the root-declared tenant env var")
+	assert.Contains(t, configSrc, `cliutil.EnvOverride("ROOT_WORKSPACE")`,
+		"config Load() must read the root-declared workspace env var")
+	assert.NotContains(t, configSrc, `cliutil.EnvOverride("INFO_TENANT_ID")`)
+	assert.NotContains(t, configSrc, `cliutil.EnvOverride("INFO_WORKSPACE")`)
+
+	syncGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
+	require.NoError(t, err)
+	syncSrc := string(syncGo)
+	assert.Contains(t, syncSrc, "/tenant/{tenant}/items",
+		"sync must keep the tenant-scoped path once the root-declared tenant override is parsed")
+	assert.Contains(t, syncSrc, `endpointTemplateVarSet = map[string]bool`,
+		"sync must declare the template-var set so the unresolved-key check ignores root-declared placeholders")
+
+	requireGeneratedCompiles(t, outputDir)
+}
+
 func TestGenerateSyncIncludesMultiLeafCollectionResources(t *testing.T) {
 	t.Parallel()
 
@@ -19459,6 +23085,9 @@ paths:
         - name: start_date
           in: query
           schema: {type: string, format: date}
+        - name: end_date
+          in: query
+          schema: {type: string, format: date}
         - name: next_token
           in: query
           schema: {type: string}
@@ -19474,6 +23103,9 @@ paths:
       operationId: get_heartrate
       parameters:
         - name: start_datetime
+          in: query
+          schema: {type: string, format: date-time}
+        - name: end_datetime
           in: query
           schema: {type: string, format: date-time}
         - name: next_token
@@ -19586,32 +23218,34 @@ components:
 	defaultResources := regexp.MustCompile(`(?s)func defaultSyncResources\(\) \[\]string \{(.*?)\n\}`).FindStringSubmatch(src)
 	require.Len(t, defaultResources, 2)
 	assert.Contains(t, defaultResources[1], `"usercollection",`)
-	assert.Contains(t, defaultResources[1], `"usercollection-daily-sleep",`)
+	assert.Contains(t, defaultResources[1], `"usercollection-heartrate",`)
 	assert.Contains(t, defaultResources[1], `"usercollection-personal-info",`)
-	assert.NotContains(t, defaultResources[1], `"usercollection-heartrate",`,
-		"heartrate should stay absorbed by the canonical usercollection resource")
+	assert.NotContains(t, defaultResources[1], `"usercollection-daily-sleep",`,
+		"daily_sleep should stay absorbed by the canonical usercollection resource")
 	assert.NotContains(t, defaultResources[1], `"webhook",`,
 		"auth-tagged webhook resources must stay out of the default sync set")
 
 	paginationSwitch := regexp.MustCompile(`(?s)func resourceSupportsPagination\(resource string\) bool \{(.*?)\n\}`).FindStringSubmatch(src)
 	require.Len(t, paginationSwitch, 2)
 	assert.Contains(t, paginationSwitch[1], `case "usercollection":`)
-	assert.Contains(t, paginationSwitch[1], `case "usercollection-daily-sleep":`)
+	assert.Contains(t, paginationSwitch[1], `case "usercollection-heartrate":`)
 	assert.NotContains(t, paginationSwitch[1], `case "usercollection-personal-info":`,
 		"single-object resources without cursor params must not be marked paginated")
-	assert.Contains(t, src, `cursorParam: "next_token"`,
+	assert.Contains(t, src, `cursorParam:    "next_token"`,
 		"the generated sync layer must derive the API cursor param instead of hardcoding after")
+	assert.NotContains(t, src, `"time/tzdata"`,
+		"a date window with no named zone must not embed the zone database")
 
 	sinceFormatTest := `package cli
 
 import "testing"
 
 func TestSyncSinceParamFormatForDateOnlyResources(t *testing.T) {
-	if got := syncResourceSinceParamFormat("usercollection-daily-sleep"); got != "date" {
+	if got := syncResourceSinceParamFormat("usercollection"); got != "date" {
 		t.Fatalf("daily sleep since format = %q, want date", got)
 	}
-	// The canonical usercollection endpoint is heartrate because it has the shortest shared-prefix path.
-	if got := syncResourceSinceParamFormat("usercollection"); got != "date-time" {
+	// The canonical usercollection endpoint is daily_sleep because no endpoint is named list and get_daily_sleep sorts before get_heartrate.
+	if got := syncResourceSinceParamFormat("usercollection-heartrate"); got != "date-time" {
 		t.Fatalf("heartrate since format = %q, want date-time", got)
 	}
 	if got := formatSyncSinceValue("2026-06-07T12:34:56Z", "date"); got != "2026-06-07" {
@@ -19701,7 +23335,7 @@ func TestGenerateGlobalPathTemplateVarRootFlag(t *testing.T) {
 
 	accountsGetGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "accounts_get.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(accountsGetGo), `Use:         "get <account_id>"`,
+	assert.Contains(t, string(accountsGetGo), `Use:   "get <account_id>"`,
 		"sparse path params must remain per-command positionals")
 	assert.NotContains(t, string(accountsGetGo), "<tenant_id>")
 
@@ -19787,6 +23421,8 @@ func TestGenerateParentNoSubcommandRunE_WiredOnResourceParents(t *testing.T) {
 	require.NoError(t, err)
 	assert.Regexp(t, `RunE:\s+parentNoSubcommandRunE\(flags\)`, string(parentSrc),
 		"the resource parent must call the shared helper instead of falling through to cobra's default help")
+	assert.Contains(t, string(parentSrc), `"pp:parent-group": "true"`,
+		"the resource parent must identify the generated no-subcommand shim to live dogfood")
 
 	authSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "auth.go"))
 	require.NoError(t, err)

@@ -1,8 +1,8 @@
 module printing-press-golden-pp-cli
 
-go 1.26.5
+go 1.26.12
 
-toolchain go1.26.5
+toolchain go1.26.12
 
 require (
 	github.com/spf13/cobra v1.9.1
@@ -10,9 +10,16 @@ require (
 	github.com/pelletier/go-toml/v2 v2.2.4
 )
 require modernc.org/sqlite v1.37.0
-require github.com/mark3labs/mcp-go v0.47.0
+require github.com/mark3labs/mcp-go v0.57.0
 
-// Floor x/sys above the vulnerable v0.31.0. It is pulled only transitively
-// (modernc.org/sqlite, golang.org/x/net, ...), so MVS needs this explicit
-// floor; tidy drops it for CLIs that pull no x/sys at all.
-require golang.org/x/sys v0.46.0 // indirect
+// x/sys is a DIRECT dependency for token-bearing bundles. The read-time
+// credentials guard imports golang.org/x/sys/unix on non-Windows
+// (creds_perms_unix.go; darwin's syscall package has no Openat) and
+// golang.org/x/sys/windows on Windows. darwin_acl_darwin.go also imports
+// golang.org/x/sys/unix. Emitted as a direct require (no // indirect) so a
+// freshly generated bundle's go.mod is correct out of the box, WITHOUT a
+// manual `go mod tidy`. The version matches the transitive floor below so a
+// single x/sys version is pinned. `go mod tidy` on linux/darwin keeps the
+// require direct because a unix import is compiled there; tidy on Windows
+// keeps it direct because of the windows import.
+require golang.org/x/sys v0.46.0
