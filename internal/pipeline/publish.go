@@ -1,7 +1,9 @@
 package pipeline
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -10,8 +12,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/artifacts"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/browsersniff"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/graphql"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
@@ -106,20 +111,32 @@ func PublishWorkingCLI(state *PipelineState, targetDir string) (string, error) {
 	}
 
 	if err := CopyDir(workingDir, finalDir); err != nil {
+		// CopyDir may have created the destination before failing. It did not
+		// exist before this call, and a leftover tree makes the retry fail
+		// with "already exists".
+		_ = os.RemoveAll(finalDir)
 		return "", fmt.Errorf("publishing CLI: %w", err)
 	}
 
+	prevPublished := state.PublishedDir
 	state.PublishedDir = finalDir
+	// The destination did not exist before this call. Drop it if a later step
+	// fails so the next attempt is not rejected because the path already exists.
+	abandonPublish := func(err error) (string, error) {
+		state.PublishedDir = prevPublished
+		_ = os.RemoveAll(finalDir)
+		return "", err
+	}
 
 	if err := writeCLIManifestForPublish(state, finalDir); err != nil {
-		return "", err
+		return abandonPublish(err)
 	}
 
 	// Refresh the MCPB manifest.json for the final published location.
 	// Generate already wrote one alongside .printing-press.json; rewriting
 	// here picks up any provenance fields the publish step added.
-	if err := WriteMCPBManifest(finalDir); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not write MCPB manifest.json: %v\n", err)
+	if err := EnsureMCPBManifest(finalDir); err != nil {
+		return abandonPublish(fmt.Errorf("writing MCPB manifest: %w", err))
 	}
 
 	if err := state.Save(); err != nil {
@@ -149,6 +166,12 @@ func ArchiveRunArtifacts(state *PipelineState) (string, error) {
 		{src: state.DiscoveryDir(), dst: ArchivedDiscoveryDir(state.APIName, state.RunID)},
 	}
 
+	// Scan every directory before copying any of them. research/ and
+	// discovery/ are separate calls; a hard link under research/ can name
+	// the same bytes as a raw capture under discovery/.
+	opts := PublishableManuscriptCopyOptions{}
+	var skipped skippedFiles
+	var ready []pair
 	for _, item := range pairs {
 		info, err := os.Stat(item.src)
 		if err != nil {
@@ -160,7 +183,15 @@ func ArchiveRunArtifacts(state *PipelineState) (string, error) {
 		if !info.IsDir() {
 			continue
 		}
-		if err := CopyPublishableManuscriptDir(item.src, item.dst); err != nil {
+		part, err := skippedPublishableContent(item.src, opts)
+		if err != nil {
+			return "", fmt.Errorf("archiving %s: %w", item.src, err)
+		}
+		skipped.merge(part)
+		ready = append(ready, item)
+	}
+	for _, item := range ready {
+		if err := copyPublishableManuscriptDir(item.src, item.dst, opts, skipped); err != nil {
 			return "", fmt.Errorf("archiving %s: %w", item.src, err)
 		}
 	}
@@ -204,14 +235,19 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 		RunID:                state.RunID,
 	}
 	var existingDescription string
+	var existingAuthPreference string
+	toolsManifestExpected := false
 
 	// Carry forward metadata from the generated manifest when publish-time
 	// parsing is unavailable or lossy for the original spec format. NovelFeatures
 	// is carried forward as a defensive fallback in case research.json is absent;
 	// when both are available, research.json wins as the post-dogfood source of truth.
+	var existingRaw map[string]json.RawMessage
 	if existingData, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename)); err == nil {
+		_ = json.Unmarshal(existingData, &existingRaw)
 		var existing CLIManifest
 		if json.Unmarshal(existingData, &existing) == nil {
+			existingAuthPreference = strings.TrimSpace(existing.AuthPreference)
 			if state.RunID == "" && existing.RunID != "" {
 				state.RunID = existing.RunID
 				m.RunID = existing.RunID
@@ -234,15 +270,14 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 			if existing.PrinterName != "" {
 				m.PrinterName = existing.PrinterName
 			}
-			// Backfill the creator from the carried-forward legacy fields so a
-			// CLI generated before the creator model persists a creator on
-			// republish (the public registry reads the written manifest, not
-			// publish-time transient state).
-			if (m.Creator == nil || m.Creator.IsZero()) && (strings.TrimSpace(m.Printer) != "" || strings.TrimSpace(m.PrinterName) != "") {
-				m.Creator = &spec.Person{Handle: strings.TrimSpace(m.Printer), Name: strings.TrimSpace(m.PrinterName)}
-			}
 			if existing.Category != "" {
 				m.Category = existing.Category
+			}
+			if existing.Homepage != "" {
+				m.Homepage = existing.Homepage
+			}
+			if len(existing.DataSources) > 0 {
+				m.DataSources = existing.DataSources
 			}
 			if len(existing.Regions) > 0 {
 				m.Regions = append([]string(nil), existing.Regions...)
@@ -265,8 +300,10 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 			m.MCPPublicToolCount = existing.MCPPublicToolCount
 			m.MCPReady = existing.MCPReady
 			m.AuthType = existing.AuthType
+			m.AuthPreference = existingAuthPreference
 			m.AuthEnvVars = existing.AuthEnvVars
 			m.AuthEnvVarSpecs = existing.AuthEnvVarSpecs
+			m.AuthAdditionalHeaders = existing.AuthAdditionalHeaders
 			m.EndpointTemplateVars = existing.EndpointTemplateVars
 			m.EndpointTemplateEnvOverrides = existing.EndpointTemplateEnvOverrides
 			m.EndpointTemplateVarDefaults = existing.EndpointTemplateVarDefaults
@@ -283,8 +320,13 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 	// spec.yaml for YAML inputs; --docs / --plan runs leave no archive and
 	// these fields stay empty.
 	if specFile, data, err := findArchivedSpec(state.EffectiveWorkingDir()); err == nil && specFile != "" {
+		// The archive is the spec shipped with this CLI. Keep the provenance
+		// path pointed at it instead of the original research/download path.
+		if m.SpecPath != "" && m.SpecURL == "" {
+			m.SpecPath = filepath.Base(specFile)
+		}
 		m.SpecFormat = detectSpecFormat(data)
-		if checksum, err := specChecksum(specFile); err == nil {
+		if checksum, err := specChecksum(specFile, m.SpecFormat); err == nil {
 			m.SpecChecksum = checksum
 		}
 
@@ -297,7 +339,10 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 		)
 		switch m.SpecFormat {
 		case "openapi3":
-			parsed, parseErr = openapi.ParseWithPath(data, specFile)
+			parsed, parseErr = openapi.ParseWithOptions(data, openapi.ParseOptions{
+				Path:           specFile,
+				AuthPreference: existingAuthPreference,
+			})
 		case "graphql":
 			parsed, parseErr = graphql.ParseSDLBytes(specFile, data)
 		case "internal":
@@ -328,6 +373,7 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 		// (auth-doctor, mcp-audit). Non-blocking: log warning on error
 		// but don't fail the publish.
 		if parsed != nil {
+			toolsManifestExpected = true
 			if tmErr := WriteToolsManifestWithDescription(dir, parsed, m.Description); tmErr != nil {
 				fmt.Fprintf(os.Stderr, "warning: could not write tools manifest: %v\n", tmErr)
 			}
@@ -399,7 +445,41 @@ func writeCLIManifestForPublish(state *PipelineState, dir string) error {
 		}
 	}
 
-	return WriteCLIManifest(dir, m)
+	if m.Category == "" && state != nil && strings.TrimSpace(state.Category) != "" {
+		m.Category = strings.TrimSpace(state.Category)
+	}
+	if m.Category == "" && state != nil {
+		if rs, ok := loadGenerateResearchState(state.ResearchDir()); ok && strings.TrimSpace(rs.Category) != "" {
+			m.Category = strings.TrimSpace(rs.Category)
+		}
+	}
+	if strings.TrimSpace(m.Category) == "" {
+		cliName := m.CLIName
+		if cliName == "" && state != nil {
+			cliName = naming.CLI(state.APIName)
+		}
+		fmt.Fprintf(os.Stderr, "warning: promoting %s without a public-library category; pass generate --category <slug> so publish and verify-skill use the category-specific install path\n", cliName)
+	}
+
+	backfillPromoteManifestAttribution(&m)
+
+	clearFields := map[string]struct{}{}
+	if m.SpecURL != "" && m.SpecPath == "" {
+		clearFields["spec_path"] = struct{}{}
+	}
+	if m.SpecPath != "" && m.SpecURL == "" {
+		clearFields["spec_url"] = struct{}{}
+	}
+	if err := writeCLIManifestPreservingRawFields(dir, m, existingRaw, clearFields); err != nil {
+		return err
+	}
+	if err := syncToolsManifestNovelFeatures(dir, m.NovelFeatures); err != nil {
+		if os.IsNotExist(err) && !toolsManifestExpected {
+			return nil
+		}
+		return fmt.Errorf("syncing novel features to tools manifest: %w", err)
+	}
+	return nil
 }
 
 func archivedSpecDescription(data []byte) string {
@@ -421,6 +501,7 @@ func applyPublishSpecMetadata(parsed *spec.APISpec, apiName string) {
 		specmeta.RebaseAuthEnvPrefix(&parsed.Auth, priorName, apiName)
 	}
 	parsed.Name = apiName
+	parsed.ApplyOmittedConfigDefaults()
 }
 
 // loadResearchForPromote returns the research.json relevant to the
@@ -612,22 +693,67 @@ const publishableManuscriptMaxCaptureBytes int64 = 100 * 1024 * 1024
 
 type PublishableManuscriptCopyOptions struct {
 	IncludeRawCaptures bool
+	// Excluded, when non-nil, receives slash-separated paths relative to the
+	// source directory that were left out. A skipped directory is listed
+	// once, without its children. The slice is sorted.
+	Excluded *[]string
 }
 
 // CopyPublishableManuscriptDir copies manuscript artifacts that may be bundled
-// into published CLIs. Raw browser-sniff captures stay in local runstate by
-// default because they can carry cookies, session identifiers, and PII.
+// into published CLIs. Under discovery/, only press-authored summaries ship
+// by default. Raw captures stay behind because they carry third-party pages
+// and contact data. IncludeRawCaptures opts those captures back in for
+// private use. Live-dogfood transcripts, pipeline runstate, review
+// directories, raw proof sample directories, and SQLite stores are always
+// omitted: they carry response bodies, session notes, command output, or
+// local data, and IncludeRawCaptures does not opt them back in. Phase 5
+// acceptance and skip markers stay. Shipped text has absolute home and
+// .runstate paths rewritten to the <cli-dir> and <runstate> placeholders.
 func CopyPublishableManuscriptDir(src, dst string) error {
 	return CopyPublishableManuscriptDirWithOptions(src, dst, PublishableManuscriptCopyOptions{})
 }
 
 func CopyPublishableManuscriptDirWithOptions(src, dst string, opts PublishableManuscriptCopyOptions) error {
-	return copyDirFiltered(src, dst, func(path string, info fs.FileInfo) bool {
-		return shouldSkipPublishableManuscriptFile(path, info, opts)
-	})
+	skipped, err := skippedPublishableContent(src, opts)
+	if err != nil {
+		return err
+	}
+	return copyPublishableManuscriptDir(src, dst, opts, skipped)
 }
 
-func shouldSkipPublishableManuscriptFile(path string, info fs.FileInfo, opts PublishableManuscriptCopyOptions) bool {
+func copyPublishableManuscriptDir(src, dst string, opts PublishableManuscriptCopyOptions, skipped skippedFiles) error {
+	src = filepath.Clean(src)
+	var excluded []string
+	if err := copyDirFiltered(src, dst, func(path string, info fs.FileInfo) bool {
+		skip := shouldSkipPublishableManuscriptFile(src, path, info, opts)
+		// A second name for a skipped capture (hard link), including one
+		// recorded from another manuscript directory, would ship the same bytes.
+		if !skip {
+			skip = skipped.contains(path, info)
+		}
+		if !skip {
+			return false
+		}
+		if opts.Excluded != nil {
+			if rel, err := filepath.Rel(src, path); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				excluded = append(excluded, filepath.ToSlash(rel))
+			}
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	if opts.Excluded != nil {
+		sort.Strings(excluded)
+		*opts.Excluded = excluded
+	}
+	if err := pruneEmptyDiscoveryDirs(dst, strings.EqualFold(filepath.Base(src), "discovery")); err != nil {
+		return err
+	}
+	return redactAbsoluteHostPathsInTree(dst)
+}
+
+func shouldSkipPublishableManuscriptFile(root, path string, info fs.FileInfo, opts PublishableManuscriptCopyOptions) bool {
 	// A `sources/` directory holds downloaded third-party reference repos — local
 	// research INPUT, not authored manuscript OUTPUT. Never publish copies of other
 	// projects' code: it is a licensing problem and a secret/PII vector (the only
@@ -641,39 +767,579 @@ func shouldSkipPublishableManuscriptFile(path string, info fs.FileInfo, opts Pub
 	if !info.IsDir() && info.Size() >= publishableManuscriptMaxCaptureBytes {
 		return true
 	}
+	if strings.HasSuffix(strings.ToLower(filepath.Base(path)), ".pre-pii-scrub") {
+		return true
+	}
+	// Review notes, proof samples, and SQLite stores are never publishable.
+	// This stays ahead of IncludeRawCaptures so that flag cannot opt them in.
+	if isManuscriptReviewDir(path, info) || isRawProofSampleDir(root, path, info) || isSQLiteStoreFile(path, info) {
+		return true
+	}
+	// Live transcripts and pipeline runstate carry response bodies and host
+	// paths. This check stays ahead of IncludeRawCaptures so that flag cannot
+	// opt them back in. Phase 5 marker filenames stay copyable even when their
+	// JSON resembles a report.
+	if isManuscriptPipelineRunstate(path, info) || isRawLiveDogfoodTranscript(filepath.Base(path)) || isLiveDogfoodReportFile(path, info) {
+		return true
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		if resolved, targetInfo, ok := statSymlinkTarget(path); ok {
+			// The target file of a link into review/ or a proof sample
+			// directory is itself publishable; the ancestor is not.
+			if shouldSkipPublishableManuscriptFile(root, resolved, targetInfo, opts) || publishableAncestorSkipped(root, resolved, opts) {
+				return true
+			}
+		}
+	}
 	if opts.IncludeRawCaptures {
 		return false
 	}
-	if isRawBrowserSniffCapture(path, info) {
+	if isRawBrowserSniffCapture(root, path, info) {
 		return true
 	}
 	if strings.EqualFold(filepath.Ext(path), ".har") {
 		return true
 	}
+	if !info.IsDir() && isInsideDiscoveryTree(root, path) && !isPressAuthoredDiscoveryArtifact(filepath.Base(path)) {
+		return true
+	}
 	return false
 }
 
-func isRawBrowserSniffCapture(path string, info fs.FileInfo) bool {
-	clean := filepath.Clean(path)
-	base := filepath.Base(clean)
-	parentPath := filepath.Dir(clean)
+// isManuscriptReviewDir matches a directory named review. A symlink keeps
+// that name on Lstat, which does not report the target as a directory.
+func isManuscriptReviewDir(path string, info fs.FileInfo) bool {
+	if info == nil || !strings.EqualFold(filepath.Base(path), "review") {
+		return false
+	}
+	return info.IsDir() || info.Mode()&fs.ModeSymlink != 0
+}
 
-	if pathHasComponent(parentPath, "discovery") {
-		if matched, _ := filepath.Match("probe-*.json", base); matched {
+// isRawProofSampleDir matches proof directories whose names contain "sample"
+// (novel-samples, novel-sample). Research sample directories stay; those are
+// covered only when they carry a sniff marker. A symlink is a sample directory
+// when its target is a directory, and when the target cannot be resolved.
+func isRawProofSampleDir(root, path string, info fs.FileInfo) bool {
+	if info == nil || !strings.Contains(strings.ToLower(filepath.Base(path)), "sample") {
+		return false
+	}
+	if !isInsideProofsTree(root, path) {
+		return false
+	}
+	if info.IsDir() {
+		return true
+	}
+	if info.Mode()&fs.ModeSymlink == 0 {
+		return false
+	}
+	isDir, ok := symlinkTargetIsDir(path)
+	return !ok || isDir
+}
+
+func isInsideProofsTree(root, path string) bool {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if rel == "." {
+		return strings.EqualFold(filepath.Base(root), "proofs")
+	}
+	if strings.EqualFold(filepath.Base(root), "proofs") {
+		return true
+	}
+	return pathHasComponentFold(rel, "proofs")
+}
+
+func isSQLiteStoreFile(path string, info fs.FileInfo) bool {
+	if info == nil || info.IsDir() {
+		return false
+	}
+	if artifacts.IsSQLiteStoreFileName(filepath.Base(path)) {
+		return true
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+	return artifacts.FileHasSQLiteStoreHeader(path)
+}
+
+func statSymlinkTarget(path string) (string, fs.FileInfo, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", nil, false
+	}
+	resolved = filepath.Clean(resolved)
+	if resolved == filepath.Clean(path) {
+		return "", nil, false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, false
+	}
+	return resolved, info, true
+}
+
+func symlinkTargetIsDir(path string) (bool, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, false
+	}
+	return info.IsDir(), true
+}
+
+// Summaries the press writes into discovery/: markdown reports, traffic
+// analysis, provenance, BLE analysis, and the deduped URL list. Capture
+// inputs (HAR, enriched JSON, direct responses, sniff-urls.txt) are not in
+// this set — sniff-urls.txt still has query strings.
+func isPressAuthoredDiscoveryArtifact(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".md") {
+		return true
+	}
+	switch lower {
+	case "traffic-analysis.json",
+		"traffic-analysis.schema.json",
+		"ble-analysis.json",
+		"ble-evidence-redacted.json",
+		"browser-sniff-unique-paths.txt":
+		return true
+	}
+	for _, pattern := range []string{
+		"*-traffic-analysis.json",
+		"*-ble-analysis.json",
+		"*-provenance.json",
+	} {
+		matched, err := filepath.Match(pattern, lower)
+		if err == nil && matched {
 			return true
 		}
 	}
-	if info.IsDir() && pathHasComponent(parentPath, "discovery") && base == "bundles" {
+	return false
+}
+
+// Discovery membership is relative to the directory being copied. A parent
+// named discovery (an API slug, or a workspace checkout) must not pull
+// research/ and proofs/ into the allowlist. Copying the discovery directory
+// itself has no discovery component in the relative path, so that root is
+// the discovery tree.
+func isInsideDiscoveryTree(root, path string) bool {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if strings.EqualFold(filepath.Base(root), "discovery") {
 		return true
 	}
-	if info.IsDir() && pathHasComponent(parentPath, "research") && strings.HasSuffix(base, "-browser-sniff-spec-samples") {
+	return pathHasComponentFold(filepath.Dir(rel), "discovery")
+}
+
+func skippedPublishableContent(src string, opts PublishableManuscriptCopyOptions) (skippedFiles, error) {
+	src = filepath.Clean(src)
+	var skipped skippedFiles
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if path == src {
+				return walkErr
+			}
+			return skipIfVanished(walkErr, d != nil && d.IsDir())
+		}
+		if path == src || d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return skipIfVanished(err, false)
+		}
+		// Directory skips (sources/, review/, proof sample dirs, bundles/) do not mark each
+		// child, so a hard link of that child under another name would ship.
+		// Followed symlink targets would mark an ordinary file as raw when a
+		// skipped name points at it. The copy walk checks the link path and
+		// the resolved path separately.
+		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil
+		}
+		if !shouldSkipPublishableManuscriptFile(src, path, info, opts) && !publishableAncestorSkipped(src, path, opts) {
+			return nil
+		}
+		skipped.add(path, info)
+		return nil
+	})
+	if err != nil {
+		return skippedFiles{}, err
+	}
+	return skipped, nil
+}
+
+func publishableAncestorSkipped(src, path string, opts PublishableManuscriptCopyOptions) bool {
+	dir := filepath.Dir(path)
+	for dir != src && dir != "." && dir != string(filepath.Separator) {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return false
+		}
+		if shouldSkipPublishableManuscriptFile(src, dir, info, opts) {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	return false
+}
+
+// fileIdentity is the device and inode (volume serial and file index on
+// Windows). Hard links share it; distinct files do not.
+type fileIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+// skippedFiles records captures that must not ship under another name.
+// ids is the lookup; unknown keeps files whose identity could not be read
+// so those few still compare with os.SameFile.
+type skippedFiles struct {
+	ids     map[fileIdentity]struct{}
+	unknown []fs.FileInfo
+}
+
+func (s *skippedFiles) add(path string, info fs.FileInfo) {
+	if info == nil || !info.Mode().IsRegular() {
+		return
+	}
+	if id, ok := fileIdentityOf(path, info); ok {
+		if s.ids == nil {
+			s.ids = make(map[fileIdentity]struct{})
+		}
+		s.ids[id] = struct{}{}
+		return
+	}
+	s.unknown = append(s.unknown, info)
+}
+
+func (s *skippedFiles) merge(other skippedFiles) {
+	for id := range other.ids {
+		if s.ids == nil {
+			s.ids = make(map[fileIdentity]struct{})
+		}
+		s.ids[id] = struct{}{}
+	}
+	s.unknown = append(s.unknown, other.unknown...)
+}
+
+func (s skippedFiles) contains(path string, info fs.FileInfo) bool {
+	if info == nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if id, ok := fileIdentityOf(path, info); ok {
+		if _, found := s.ids[id]; found {
+			return true
+		}
+	}
+	for _, other := range s.unknown {
+		if os.SameFile(info, other) {
+			return true
+		}
+	}
+	return false
+}
+
+func pruneEmptyDiscoveryDirs(root string, wholeTreeIsDiscovery bool) error {
+	root = filepath.Clean(root)
+	var dirs []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == root || !d.IsDir() {
+			return nil
+		}
+		if wholeTreeIsDiscovery {
+			dirs = append(dirs, path)
+			return nil
+		}
+		if !isInsideDiscoveryTree(root, path) && !strings.EqualFold(filepath.Base(path), "discovery") {
+			return nil
+		}
+		dirs = append(dirs, path)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		entries, err := os.ReadDir(dirs[i])
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if len(entries) != 0 {
+			continue
+		}
+		if err := os.Remove(dirs[i]); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func isPublishablePhase5Marker(name string) bool {
+	return strings.EqualFold(name, Phase5AcceptanceFilename) || strings.EqualFold(name, Phase5SkipFilename)
+}
+
+// Filename globs miss reruns. The on-disk report is a top-level tests array
+// whose entries carry output_sample, or the dir/binary/verdict/tests key set.
+func isLiveDogfoodReportFile(path string, info fs.FileInfo) bool {
+	if info.IsDir() || isPublishablePhase5Marker(filepath.Base(path)) {
+		return false
+	}
+	if !strings.EqualFold(filepath.Ext(path), ".json") {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(data, []byte(`"tests"`)) {
+		return false
+	}
+	return jsonHasLiveDogfoodReportShape(data)
+}
+
+func jsonHasLiveDogfoodReportShape(data []byte) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return false
+	}
+	testsRaw, hasTests := top["tests"]
+	if !hasTests {
+		return false
+	}
+	var tests []json.RawMessage
+	if err := json.Unmarshal(testsRaw, &tests); err != nil {
+		return false
+	}
+	for _, raw := range tests {
+		var entry map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			continue
+		}
+		if _, ok := entry["output_sample"]; ok {
+			return true
+		}
+	}
+	_, hasDir := top["dir"]
+	_, hasBinary := top["binary"]
+	_, hasVerdict := top["verdict"]
+	return hasDir && hasBinary && hasVerdict
+}
+
+func isManuscriptPipelineRunstate(path string, info fs.FileInfo) bool {
+	if !strings.EqualFold(filepath.Base(path), "pipeline") {
+		return false
+	}
+	// A symlink named pipeline is not a directory until followed. Skipping
+	// the link avoids copying a pointer at the runstate tree.
+	return info.IsDir() || info.Mode()&fs.ModeSymlink != 0
+}
+
+func isRawLiveDogfoodTranscript(name string) bool {
+	name = strings.ToLower(name)
+	for _, pattern := range []string{
+		"publish-live-gate*.json",
+		"*-publish-live-gate.json",
+		"dogfood-results*.json",
+		"*-dogfood-results.json",
+	} {
+		matched, err := filepath.Match(pattern, name)
+		if err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+func isRawBrowserSniffCapture(root, path string, info fs.FileInfo) bool {
+	base := filepath.Base(path)
+	parentPath := filepath.Dir(path)
+
+	if isInsideDiscoveryTree(root, path) {
+		hyphenated, _ := filepath.Match("probe-*.json", base)
+		underscored, _ := filepath.Match("probe_*.json", base)
+		if hyphenated || underscored {
+			return true
+		}
+	}
+	if info.IsDir() && isInsideDiscoveryTree(root, path) && base == "bundles" {
+		return true
+	}
+	// New writes carry the marker for any --samples-output name. Older trees
+	// used *-browser-sniff-spec-samples, or <stem>-samples for any spec stem.
+	// Stem directories still hold raw_url credentials. Authored notes in a
+	// -samples directory do not.
+	if info.IsDir() && hasSniffSamplesMarker(path) {
+		return true
+	}
+	if info.IsDir() && pathHasComponent(parentPath, "research") && isHistoricalSniffSamplesDir(path, base) {
 		return true
 	}
 	return false
+}
+
+func isHistoricalSniffSamplesDir(dir, name string) bool {
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, "-samples") {
+		return false
+	}
+	// The pre-marker writer default. Keep it even when the JSON was already
+	// scrubbed of raw_url, so those trees do not reappear on republish.
+	if strings.HasSuffix(lower, "-browser-sniff-spec-samples") {
+		return true
+	}
+	return dirContainsRawURLSample(dir)
+}
+
+func dirContainsRawURLSample(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// Packaging already drops files at or above this cap, so reading
+		// them cannot change what ships.
+		if info.Size() >= publishableManuscriptMaxCaptureBytes {
+			continue
+		}
+		if fileHasSampleShape(filepath.Join(dir, entry.Name())) {
+			return true
+		}
+	}
+	return false
+}
+
+// Both keys are required, and response_body_known follows the bodies, so a
+// bounded head or tail read can miss it. A note that mentions raw_url without
+// that flag is authored research. A read error after raw_url is seen omits
+// the directory instead of shipping an unconfirmed sample.
+func fileHasSampleShape(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	rawKey := []byte(`"raw_url"`)
+	knownKey := []byte(`"response_body_known"`)
+	overlap := len(knownKey) - 1
+	buf := make([]byte, 32*1024)
+	var carry []byte
+	sawRaw := false
+	sawKnown := false
+	for {
+		n, err := f.Read(buf)
+		window := buf[:n]
+		if len(carry) > 0 {
+			joined := make([]byte, len(carry)+n)
+			copy(joined, carry)
+			copy(joined[len(carry):], buf[:n])
+			window = joined
+		}
+		if n > 0 || len(carry) > 0 {
+			if !sawRaw && bytes.Contains(window, rawKey) {
+				sawRaw = true
+			}
+			if !sawKnown && bytes.Contains(window, knownKey) {
+				sawKnown = true
+			}
+			if sawRaw && sawKnown {
+				return true
+			}
+		}
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
+			return sawRaw
+		}
+		if len(window) == 0 {
+			continue
+		}
+		if len(window) > overlap {
+			next := make([]byte, overlap)
+			copy(next, window[len(window)-overlap:])
+			carry = next
+			continue
+		}
+		next := make([]byte, len(window))
+		copy(next, window)
+		carry = next
+	}
+}
+
+func hasSniffSamplesMarker(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, browsersniff.SamplesDirMarker))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func pathHasComponent(path, component string) bool {
 	return slices.Contains(strings.Split(filepath.ToSlash(filepath.Clean(path)), "/"), component)
+}
+
+func pathHasComponentFold(path, component string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(filepath.Clean(path)), "/") {
+		if strings.EqualFold(part, component) {
+			return true
+		}
+	}
+	return false
+}
+
+// A WalkDir child can disappear between enumeration and stat (Windows
+// GetFileAttributesEx on a vanished .gotmp during --force backup). Skip
+// that entry; keep real IO errors and a vanished source root fatal.
+func skipIfVanished(err error, isDir bool) error {
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if isDir {
+		return filepath.SkipDir
+	}
+	return nil
+}
+
+type copyDirWalkHook func(path string, d fs.DirEntry)
+
+var copyDirTestHook atomic.Pointer[copyDirWalkHook]
+
+func invokeCopyDirTestHook(path string, d fs.DirEntry) {
+	if p := copyDirTestHook.Load(); p != nil {
+		(*p)(path, d)
+	}
+}
+
+func SetCopyDirWalkHookForTest(fn func(path string, d fs.DirEntry)) func() {
+	prev := copyDirTestHook.Load()
+	var installed *copyDirWalkHook
+	if fn != nil {
+		hook := copyDirWalkHook(fn)
+		installed = &hook
+	}
+	copyDirTestHook.Store(installed)
+	return func() {
+		// Leave a later installation in place; restore only what this call set.
+		copyDirTestHook.CompareAndSwap(installed, prev)
+	}
 }
 
 func copyDirFiltered(src, dst string, skipFile func(path string, info fs.FileInfo) bool) error {
@@ -698,8 +1364,12 @@ func copyDirFiltered(src, dst string, skipFile func(path string, info fs.FileInf
 	// callback sees them as symlink entries and we can validate them
 	// without descending into potentially huge or circular targets.
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		invokeCopyDirTestHook(path, d)
 		if walkErr != nil {
-			return walkErr
+			if path == src {
+				return walkErr
+			}
+			return skipIfVanished(walkErr, d != nil && d.IsDir())
 		}
 		if path == src {
 			return nil
@@ -731,7 +1401,7 @@ func copyDirFiltered(src, dst string, skipFile func(path string, info fs.FileInf
 		if d.Type()&os.ModeSymlink != 0 {
 			link, err := os.Readlink(path)
 			if err != nil {
-				return err
+				return skipIfVanished(err, false)
 			}
 			ok, err := symlinkTargetWithinRoot(srcRoot, path, link)
 			if err != nil {
@@ -743,7 +1413,7 @@ func copyDirFiltered(src, dst string, skipFile func(path string, info fs.FileInf
 			if skipFile != nil {
 				info, err := d.Info()
 				if err != nil {
-					return err
+					return skipIfVanished(err, d.IsDir())
 				}
 				if skipFile(path, info) {
 					return nil
@@ -762,7 +1432,7 @@ func copyDirFiltered(src, dst string, skipFile func(path string, info fs.FileInf
 		if d.IsDir() {
 			info, err := d.Info()
 			if err != nil {
-				return err
+				return skipIfVanished(err, true)
 			}
 			// A filtered copy may prune whole subtrees (e.g. downloaded
 			// third-party `sources/` in manuscripts). The unfiltered CopyDir
@@ -775,12 +1445,15 @@ func copyDirFiltered(src, dst string, skipFile func(path string, info fs.FileInf
 
 		info, err := d.Info()
 		if err != nil {
-			return err
+			return skipIfVanished(err, false)
 		}
 		if skipFile != nil && skipFile(path, info) {
 			return nil
 		}
-		return copyFile(path, target, info.Mode())
+		if err := copyFile(path, target, info.Mode()); err != nil {
+			return skipIfVanished(err, false)
+		}
+		return nil
 	})
 }
 

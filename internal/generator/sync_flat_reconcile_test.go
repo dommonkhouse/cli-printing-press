@@ -59,14 +59,18 @@ func TestFlatReconcile_SkipOnUnknownTenant(t *testing.T) {
 	syncSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "sync.go"))
 	require.NoError(t, err)
 	src := string(syncSrc)
-	require.Contains(t, src, "flatReconcilable := resourceReconcileMode(resource) == \"flat\"",
+	require.Contains(t, src, "flatReconcilable := resourceIsFlatReconcilable(reconcileMode)",
 		"sync.go must declare flatReconcilable in syncResource")
 	require.Contains(t, src, "func resourceReconcileMode(resource string) string",
 		"sync.go must emit the resourceReconcileMode lookup")
+	require.Contains(t, src, "func resourceIsFlatReconcilable(mode string) bool",
+		"sync.go must treat flat and flat_global as reconcilable")
 	require.Contains(t, src, "func flatReconcileDef(resource string)",
 		"sync.go must emit the flatReconcileDef lookup")
 	require.Contains(t, src, `"unknown-tenant"`,
 		"sync.go must emit the unknown-tenant skip reason")
+	require.Contains(t, src, `"unsupported-resource-shape"`,
+		"sync.go must make unsupported full-sync pruning observable")
 
 	inlineTest := `package cli
 
@@ -83,14 +87,23 @@ import (
 // When fullPage is true the first page is treated as "exactly the limit" so a
 // maxPages cap can hit with outcome.complete still false.
 type stubFlatClient struct {
-	items []json.RawMessage
-	calls int
+	items           []json.RawMessage
+	calls           int
+	hasMore         bool
 }
 
 func (s *stubFlatClient) Get(_ context.Context, _ string, _ map[string]string) (json.RawMessage, error) {
 	s.calls++
 	if s.calls > 1 {
 		return json.RawMessage("[]"), nil
+	}
+	if s.hasMore {
+		payload, _ := json.Marshal(map[string]any{
+			"items":       s.items,
+			"next_cursor": "page-2",
+			"has_more":    true,
+		})
+		return json.RawMessage(payload), nil
 	}
 	payload, _ := json.Marshal(s.items)
 	return json.RawMessage(payload), nil
@@ -212,7 +225,7 @@ func TestFlatReconcile_CapHitPrunesNothing(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{"id": "p1", "workspace": "ws-A", "name": "proj-p1"})
 		page = append(page, json.RawMessage(raw))
 	}
-	client := &stubFlatClient{items: page}
+	client := &stubFlatClient{items: page, hasMore: true}
 
 	prev := resolveTenantID
 	resolveTenantID = func() string { return "ws-A" }

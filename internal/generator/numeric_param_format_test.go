@@ -43,7 +43,8 @@ func TestGeneratedNumericPathAndQueryParamsUsePlainDecimalFormatting(t *testing.
 
 	mcpSrc := readGeneratedFile(t, outputDir, "internal", "mcp", "tools.go")
 	require.Contains(t, mcpSrc, "func formatMCPParamValue(v any) string")
-	require.Contains(t, mcpSrc, `path = strings.Replace(path, placeholder, formatMCPParamValue(v), 1)`)
+	require.Contains(t, mcpSrc, `return cliutil.EscapePathParam(formatMCPParamValue(v))`)
+	require.Contains(t, mcpSrc, `path = strings.Replace(path, placeholder, mcpPathValue(v), 1)`)
 	require.Contains(t, mcpSrc, `params[binding.WireName] = formatMCPParamValue(v)`)
 	require.NotContains(t, mcpSrc, `params[binding.WireName] = fmt.Sprintf("%v", v)`)
 
@@ -52,7 +53,7 @@ func TestGeneratedNumericPathAndQueryParamsUsePlainDecimalFormatting(t *testing.
 	binaryPath := filepath.Join(outputDir, "numeric-param-format-pp-cli")
 	runGoCommand(t, outputDir, "build", "-o", binaryPath, "./cmd/numeric-param-format-pp-cli")
 
-	stdout, stderr := runGeneratedBinary(t, binaryPath, "tasks", "get", "CS-27102", "--team-id", "4653482", "--dry-run")
+	stdout, stderr := runGeneratedBinary(t, binaryPath, "tasks", "CS-27102", "--team-id", "4653482", "--dry-run")
 	output := stdout + stderr
 	require.Contains(t, output, "team_id=4653482")
 	require.NotContains(t, output, "4.653482e")

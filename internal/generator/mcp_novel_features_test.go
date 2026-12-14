@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,12 +52,12 @@ func TestMCPRegistersCobraTreeMirror(t *testing.T) {
 	assert.Contains(t, content, "func RegisterNovelFeatureTools(s *server.MCPServer) {")
 	assert.Contains(t, content, "_ = s")
 	assert.NotContains(t, content, `shellOutToCLI("snapshot")`)
-	assert.Contains(t, content, "cobratree.RegisterAll(s, cli.RootCmd(), cobratree.SiblingCLIPath)")
+	assert.Contains(t, content, "cobratree.RegisterAll(s, cli.RootCmd(), cobratree.CachedSiblingCLIPath)")
 
 	cobratreeCLIPath, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "cobratree", "cli_path.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(cobratreeCLIPath), `cliExecutableName(runtime.GOOS)`)
-	assert.Contains(t, string(cobratreeCLIPath), `os.Getenv("NOVELTEST_CLI_PATH")`)
+	assert.Contains(t, string(cobratreeCLIPath), `resolveCompanionCLI(runtime.GOOS, runtime.GOARCH, os.Executable, os.Getenv("NOVELTEST_CLI_PATH"), exec.LookPath)`)
+	assert.Contains(t, string(cobratreeCLIPath), `lookPath(cliExecutableName(goos))`)
 
 	cobratreeShellout, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "cobratree", "shellout.go"))
 	require.NoError(t, err)
@@ -246,6 +247,68 @@ func TestFrameworkCommandClassificationIsTopLevelOnly(t *testing.T) {
 	runGoCommandRequired(t, outputDir, "test", "./internal/mcp/cobratree")
 }
 
+func TestMCPEndpointToolsHiddenPreservesNovelDescendantReachability(t *testing.T) {
+	t.Parallel()
+
+	apiSpec := minimalSpec("surfacecheck")
+	apiSpec.MCP = spec.MCPConfig{EndpointTools: "hidden"}
+	apiSpec.Resources = map[string]spec.Resource{
+		"orders": {
+			Description: "Manage orders",
+			Endpoints: map[string]spec.Endpoint{
+				"list":   {Method: "GET", Path: "/orders", Description: "List orders"},
+				"create": {Method: "POST", Path: "/orders", Description: "Create order"},
+			},
+		},
+		"customers": {
+			Description: "Single-endpoint customers resource",
+			Endpoints: map[string]spec.Endpoint{
+				"list": {Method: "GET", Path: "/customers", Description: "List customers"},
+			},
+		},
+	}
+
+	outputDir := filepath.Join(t.TempDir(), "surfacecheck-pp-cli")
+	gen := New(apiSpec, outputDir)
+	gen.NovelFeatures = []NovelFeature{{
+		Name:        "Order triage",
+		Command:     "orders triage",
+		Description: "Prioritize orders that need attention.",
+		Rationale:   "Combines multiple order signals.",
+	}}
+	require.NoError(t, gen.Generate())
+
+	const runtimeTest = `package mcp
+
+import (
+	"testing"
+
+	"github.com/mark3labs/mcp-go/server"
+)
+
+func TestEndpointToolsHiddenSurfaceReachability(t *testing.T) {
+	s := server.NewMCPServer("test", "0.0.0")
+	RegisterTools(s)
+	tools := s.ListTools()
+	if _, ok := tools["orders_triage"]; !ok {
+		t.Fatalf("novel descendant missing from MCP tools: %#v", tools)
+	}
+	if _, ok := tools["orders"]; ok {
+		t.Fatalf("API resource grouping command leaked into MCP tools: %#v", tools)
+	}
+	for _, endpointTool := range []string{"orders_list", "orders_create", "customers_list"} {
+		if _, ok := tools[endpointTool]; ok {
+			t.Fatalf("endpoint tool %q leaked into MCP tools: %#v", endpointTool, tools)
+		}
+	}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "mcp", "surface_reachability_test.go"), []byte(runtimeTest), 0o644))
+
+	requireGeneratedCompiles(t, outputDir)
+	runGoCommandRequired(t, outputDir, "test", "./internal/mcp/...", "-run", "TestEndpointToolsHiddenSurfaceReachability|TestRegisterAllDescendsThroughCobraHiddenButPrunesMCPHidden")
+}
+
 func TestMCPCobraTreeSiblingCLIPathUsesWindowsExecutableSuffix(t *testing.T) {
 	t.Parallel()
 
@@ -253,6 +316,13 @@ func TestMCPCobraTreeSiblingCLIPathUsesWindowsExecutableSuffix(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), "pathcheck-pp-cli")
 	gen := New(apiSpec, outputDir)
 	require.NoError(t, gen.Generate())
+
+	cliPath, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "cobratree", "cli_path.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(cliPath), "siblingCLICandidates(goos, goarch, exe)")
+	assert.Contains(t, string(cliPath), `os.Getenv("PATHCHECK_CLI_PATH")`)
+	assert.Contains(t, string(cliPath), `resolveCompanionCLI(runtime.GOOS, runtime.GOARCH, os.Executable, os.Getenv("PATHCHECK_CLI_PATH"), exec.LookPath)`)
+	assert.Contains(t, string(cliPath), "lookPath(cliExecutableName(goos))")
 
 	var testSrc strings.Builder
 	testSrc.WriteString(`package cobratree
@@ -276,27 +346,57 @@ func TestCLIExecutableNameUsesWindowsSuffix(t *testing.T) {
 
 func TestSiblingCLICandidatesUseWindowsSuffixThenFallback(t *testing.T) {
 	exePath := filepath.Join("tmp", "bin", "pathcheck-pp-mcp.exe")
-	windowsCandidates := siblingCLICandidates("windows", exePath)
-	if len(windowsCandidates) != 2 {
-		t.Fatalf("windows candidates length = %d, want 2: %#v", len(windowsCandidates), windowsCandidates)
+	windowsCandidates := siblingCLICandidates("windows", "amd64", exePath)
+	wantWindows := []string{
+		"pathcheck-pp-cli.exe",
+		"pathcheck-pp-cli",
+		"pathcheck-pp-cli-windows-amd64.exe",
+		"pathcheck-pp-cli-windows-amd64",
+		"pathcheck-pp-cli-windows.exe",
+		"pathcheck-pp-cli-windows",
 	}
-	if got, want := filepath.Base(windowsCandidates[0]), "pathcheck-pp-cli.exe"; got != want {
-		t.Fatalf("windows candidates[0] = %q, want %q", got, want)
+	if len(windowsCandidates) != len(wantWindows) {
+		t.Fatalf("windows candidates length = %d, want %d: %#v", len(windowsCandidates), len(wantWindows), windowsCandidates)
 	}
-	if got, want := filepath.Base(windowsCandidates[1]), "pathcheck-pp-cli"; got != want {
-		t.Fatalf("windows candidates[1] = %q, want %q", got, want)
+	for i, want := range wantWindows {
+		if got := filepath.Base(windowsCandidates[i]); got != want {
+			t.Fatalf("windows candidates[%d] = %q, want %q", i, got, want)
+		}
 	}
 
-	linuxCandidates := siblingCLICandidates("linux", filepath.Join("tmp", "bin", "pathcheck-pp-mcp"))
-	if len(linuxCandidates) != 1 {
-		t.Fatalf("linux candidates length = %d, want 1: %#v", len(linuxCandidates), linuxCandidates)
+	linuxCandidates := siblingCLICandidates("linux", "amd64", filepath.Join("tmp", "bin", "pathcheck-pp-mcp"))
+	wantLinux := []string{
+		"pathcheck-pp-cli",
+		"pathcheck-pp-cli-linux-amd64",
+		"pathcheck-pp-cli-linux",
 	}
-	if got, want := filepath.Base(linuxCandidates[0]), "pathcheck-pp-cli"; got != want {
-		t.Fatalf("linux candidates[0] = %q, want %q", got, want)
+	if len(linuxCandidates) != len(wantLinux) {
+		t.Fatalf("linux candidates length = %d, want %d: %#v", len(linuxCandidates), len(wantLinux), linuxCandidates)
+	}
+	for i, want := range wantLinux {
+		if got := filepath.Base(linuxCandidates[i]); got != want {
+			t.Fatalf("linux candidates[%d] = %q, want %q", i, got, want)
+		}
+	}
+
+	darwinCandidates := siblingCLICandidates("darwin", "arm64", filepath.Join("tmp", "bin", "pathcheck-pp-mcp"))
+	wantDarwin := []string{
+		"pathcheck-pp-cli",
+		"pathcheck-pp-cli-darwin-arm64",
+		"pathcheck-pp-cli-darwin",
+	}
+	if len(darwinCandidates) != len(wantDarwin) {
+		t.Fatalf("darwin candidates length = %d, want %d: %#v", len(darwinCandidates), len(wantDarwin), darwinCandidates)
+	}
+	for i, want := range wantDarwin {
+		if got := filepath.Base(darwinCandidates[i]); got != want {
+			t.Fatalf("darwin candidates[%d] = %q, want %q", i, got, want)
+		}
 	}
 }
 `)
 	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "mcp", "cobratree", "cli_path_extra_test.go"), []byte(testSrc.String()), 0o644))
 
+	requireGeneratedCompiles(t, outputDir)
 	runGoCommandRequired(t, outputDir, "test", "./internal/mcp/cobratree")
 }

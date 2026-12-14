@@ -211,23 +211,30 @@ const phase5MarkerSchemaJSON = `{
   "title": "CLI Printing Press phase5-acceptance.json",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "api_name", "run_id", "status", "level", "matrix_size"],
+  "required": ["schema_version", "status", "level", "matrix_size", "source_fingerprint"],
   "properties": {
     "schema_version": {"type": "integer", "const": 1},
     "api_name": {"type": "string", "minLength": 1},
-    "cli_name": {"type": "string"},
     "run_id": {"type": "string", "minLength": 1},
     "status": {"type": "string", "enum": ["pass", "fail"]},
     "level": {"type": "string", "enum": ["quick", "full"]},
     "matrix_size": {"type": "integer", "minimum": 1},
-    "tests_total": {"type": "integer", "minimum": 0},
     "tests_passed": {"type": "integer", "minimum": 0},
     "tests_skipped": {"type": "integer", "minimum": 0},
+    "tests_unverified": {"type": "integer", "minimum": 0},
     "tests_failed": {"type": "integer", "minimum": 0},
-    "completed_at": {"type": "string", "format": "date-time"},
-    "summary": {"type": "string"},
+    "coverage_hollow": {"type": "boolean"},
+    "hollow_features": {"type": "array", "items": {"type": "string"}},
+    "hollow_reasons": {"type": "object", "additionalProperties": {"type": "string"}},
+    "novel_features_checked": {"type": "integer", "minimum": 0},
+    "novel_feature_coverage_skipped": {"type": "boolean"},
+    "proof_covered_features": {"type": "array", "items": {"$ref": "#/$defs/proof_covered_feature"}},
+    "live_happy_path_runs": {"type": "array", "items": {"$ref": "#/$defs/live_happy_path_run"}},
+    "skip_reason": {"type": "string"},
     "auth_context": {"$ref": "#/$defs/auth_context"},
-    "failure_summary": {"$ref": "#/$defs/failure_summary"}
+    "failure_summary": {"$ref": "#/$defs/failure_summary"},
+    "source_fingerprint": {"type": "string", "minLength": 1},
+    "source_files": {"type": "object", "additionalProperties": {"type": "string"}}
   },
   "allOf": [
     {
@@ -236,6 +243,26 @@ const phase5MarkerSchemaJSON = `{
     }
   ],
   "$defs": {
+    "proof_covered_feature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "proof"],
+      "properties": {
+        "command": {"type": "string", "minLength": 1},
+        "proof": {"type": "string", "minLength": 1}
+      }
+    },
+    "live_happy_path_run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "source_fingerprint", "ran_at"],
+      "properties": {
+        "command": {"type": "string", "minLength": 1},
+        "source_fingerprint": {"type": "string", "minLength": 1},
+        "ran_at": {"type": "string", "format": "date-time"},
+        "reused": {"type": "boolean"}
+      }
+    },
     "auth_context": {
       "type": "object",
       "additionalProperties": false,
@@ -268,7 +295,7 @@ const phase5SkipSchemaJSON = `{
   "title": "CLI Printing Press phase5-skip.json",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "api_name", "run_id", "status", "skip_reason"],
+  "required": ["schema_version", "api_name", "run_id", "status", "skip_reason", "source_fingerprint"],
   "properties": {
     "schema_version": {"type": "integer", "const": 1},
     "api_name": {"type": "string", "minLength": 1},
@@ -276,7 +303,9 @@ const phase5SkipSchemaJSON = `{
     "run_id": {"type": "string", "minLength": 1},
     "status": {"type": "string", "const": "skip"},
     "skip_reason": {"type": "string", "minLength": 1},
-    "auth_context": {"$ref": "#/$defs/auth_context"}
+    "auth_context": {"$ref": "#/$defs/auth_context"},
+    "source_fingerprint": {"type": "string", "minLength": 1},
+    "source_files": {"type": "object", "additionalProperties": {"type": "string"}}
   },
   "$defs": {
     "auth_context": {

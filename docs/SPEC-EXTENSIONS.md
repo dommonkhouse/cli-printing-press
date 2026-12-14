@@ -20,12 +20,16 @@ in the same change as any new `Extensions["x-*"]` lookup in that file.
 | `x-roles` | root or `info` | `APISpec.Roles` | No |
 | `x-tier-routing` | root or `info` | `APISpec.TierRouting` | No |
 | `x-rate-class` | root or `info` | `APISpec.RateClass` | No |
+| `x-pp-default-rate-limit` | root or `info` | `APISpec.DefaultRateLimit` | No |
 | `x-mcp` | root or `info` | `APISpec.MCP` | No |
 | `x-cache` | root or `info` | `APISpec.Cache` | No |
+| `x-learn` | root or `info` | `APISpec.Learn` | No |
 | `x-pp-query` | root | `APISpec.QuerySync` | No |
+| `x-pp-response-envelope` | root or `info` | `APISpec.ResponseEnvelopeKey` | No |
 | `x-auth-type` | `components.securitySchemes.<name>` | `APISpec.Auth.Type` | No |
 | `x-auth-format` | `components.securitySchemes.<name>` | `APISpec.Auth.Format` | No |
 | `x-prefix` | `components.securitySchemes.<name>` | `APISpec.Auth.Format` | No |
+| `x-auth-value-prefix` | `components.securitySchemes.<name>` | `APISpec.Auth.Prefix` | No |
 | `x-auth-env-vars` | `components.securitySchemes.<name>` | `APISpec.Auth.EnvVars` | No |
 | `x-auth-vars` | `components.securitySchemes.<name>` | `APISpec.Auth.EnvVarSpecs` | No |
 | `x-speakeasy-example` | `components.securitySchemes.<name>` | `APISpec.Auth.EnvVars` | No |
@@ -46,13 +50,19 @@ in the same change as any new `Extensions["x-*"]` lookup in that file.
 | `x-live-dogfood-requires-tier` | path item or operation | `Endpoint.LiveDogfoodRequiresTier` | No |
 | `x-requires-role` | operation | `Endpoint.RequiresRole` | No |
 | `x-happy-args` | operation | `Endpoint.HappyArgs` | No |
+| `x-happy-stdin` | operation | `Endpoint.HappyStdin` | No |
 | `x-pp-example` | operation | `Endpoint.Example` (verbatim Cobra example override) | No |
 | `x-pp-resource` | operation | resource name override | No |
 | `x-pp-pagination` | operation | `Endpoint.Pagination` | No |
+| `x-pp-mutation` | operation | `Endpoint.Mutation` | No |
+| `x-pp-destructive` | operation | `Endpoint.Destructive` | No |
+| `x-pp-replay-safe` | operation | `Endpoint.ReplaySafe` | No |
 | `x-pp-safe-probe` | operation | *skill guidance only; not parsed in parser.go* | No |
 | `x-pp-sync-walker` | operation | `Endpoint.Walker` | No |
+| `x-sync-params` | operation | `Endpoint.SyncParams` | No |
 | `x-pp-dispatch-param` | parameter | `Param.DispatchParam` | No |
-| `x-pp-tenant-scope-column` | path item | *reserved for follow-up tenant-scoped reconcile; not parsed yet* | No |
+| `x-pp-tenant-scope-column` | path item | `Endpoint.TenantScopeColumn` | No |
+| `x-pp-membership-field` | path item | `Endpoint.MembershipField` | No |
 
 ## `info` Extensions
 
@@ -253,6 +263,37 @@ info:
   x-rate-class: monthly
 ```
 
+### `x-pp-default-rate-limit`
+
+Sets the built-in default for the generated CLI's `--rate-limit` flag from an
+OpenAPI spec, mirroring the internal YAML `default_rate_limit` field.
+
+Parsed field: `APISpec.DefaultRateLimit`
+
+Rules:
+- Optional.
+- May be declared at the OpenAPI root or under `info`. Root takes precedence
+  when both are present.
+- The value is either the string `"auto"` (case-insensitive) or a non-negative
+  number (a JSON number or a numeric string). Any other shape is rejected with
+  a validation error.
+- `"auto"` selects the header-driven adaptive limiter so the CLI paces itself
+  to the server's `X-Ratelimit-*` headers with no hardcoded ceiling. A numeric
+  value (e.g. `2`) pins a fixed requests-per-second ceiling.
+- When absent, the generated `--rate-limit` default is `client.RateLimitAuto`
+  (the same as `"auto"`), for both sniffed and documented specs. This only
+  sets the default; the generated `--rate-limit` flag still overrides it at
+  runtime.
+
+Example:
+
+```yaml
+info:
+  title: Throttled API
+  version: "1.0"
+  x-pp-default-rate-limit: auto
+```
+
 ### `x-mcp`
 
 Declares MCP server shape for the generated CLI. Mirrors the internal YAML
@@ -284,6 +325,11 @@ Rules:
 - Shape mirrors the internal YAML `mcp:` block field-for-field: `transport`,
   `addr`, `intents`, `endpoint_tools`, `orchestration`,
   `orchestration_threshold`.
+- `orchestration: code` emits `<api>_search`, `<api>_get`, `<api>_read`, and
+  `<api>_execute`. `<api>_read` calls GET reads and codegen-marked read-only
+  POSTs. `<api>_execute` returns a preview for DELETE and other state-changing
+  calls, including mutating GETs, and performs no HTTP until `confirm` is
+  boolean `true`. Specs with no state-changing endpoints omit `<api>_execute`.
 - Validated by `validateMCP` at spec load (same allowlist as internal YAML):
   unknown transports and malformed addresses are rejected.
 
@@ -330,21 +376,71 @@ x-cache:
       resources: [quotes]
 ```
 
+### `x-learn`
+
+Declares the self-learning loop configuration for generated CLIs. Mirrors the
+internal YAML spec's top-level `learn:` block so OpenAPI-sourced prints can
+author ticker patterns, stopwords, synonym folds, and entity-lookup seeds the
+same way internal specs do.
+
+Parsed field: `APISpec.Learn` (`spec.LearnConfig`)
+
+Rules:
+- Optional. Specs without `x-learn` express no learn preference and take the
+  generator's learn-loop default. `enabled: false` is likewise treated as
+  unset under that default (a plain bool cannot express "explicitly off");
+  the authoritative opt-out is `disabled: true`.
+- May be declared at the OpenAPI root or under `info`. Root takes precedence
+  when both are present.
+- Shape mirrors the internal YAML `learn:` block field-for-field: `enabled`,
+  `disabled`, `ticker_patterns`, `stopwords`, `synonyms`,
+  `entity_lookup_seeds`.
+- `disabled: true` is the generation-time opt-out. Combining it with an
+  explicit `enabled: true` is rejected at parse time as contradictory.
+- Validated by the same learn validation as internal YAML specs: ticker
+  patterns must compile as Go regexps and must not classify every remaining
+  content token in seeded playbook `query_family_examples` as a ticker
+  (that empties QueryFamily and makes recall unreachable), seed kinds must
+  be lowercase identifiers, canonicals must be non-empty and unique within
+  a kind, and synonym pairs must be non-empty lowercase single-hop folds
+  (no chains, no self-references).
+
+Example:
+
+```yaml
+x-learn:
+  enabled: true
+  ticker_patterns:
+    - "[A-Z]{2,6}-[0-9]+"
+  stopwords: [the, of]
+  synonyms:
+    last night: yesterday
+  entity_lookup_seeds:
+    country:
+      - canonical: USA
+        aliases: [united states, america]
+```
+
 ### `x-pp-example`
 
 Overrides the generated command's `--help` Example with a verbatim, authored
-invocation. The synthesized example only includes **required** params, so an
-endpoint whose params are all optional — the common "pass one of `channelId` /
-`handle` / `url`" shape — otherwise advertises a bare command the API rejects
-with a 4xx. That broken example also fails the live-dogfood happy-path and
-json-fidelity probes, which run the Example verbatim.
+invocation. The synthesized example includes required parameters. An operation
+with no parameter examples is synthesized from the request body instead: the
+media-type `example` (or the first `examples` entry), otherwise the required
+body properties' own `example` values. An endpoint whose params are all
+optional — the common "pass one of `channelId` / `handle` / `url`" shape —
+otherwise advertises a bare command the API rejects with a 4xx. That broken
+example also fails the live-dogfood happy-path and json-fidelity probes, which
+run the Example verbatim. `pp:happy-args` is a separate surface and is not
+filled from the request-body example.
 
 Parsed field: `Endpoint.Example` (the same field the internal YAML spec sets via
 `example:`).
 
 Rules:
-- Optional. Endpoints without `x-pp-example` keep today's synthesized example
-  byte-for-byte.
+- Optional. Endpoints without `x-pp-example` keep a synthesized Example.
+  Operations that already have parameter examples keep that synthesis.
+  Body-only operations use the request-body example described above.
 - Operation-level only. The value is the full invocation including the binary
   name (`<api-slug>-pp-cli <command> <args>`); the parser normalizes it to the
   canonical two-space indent on each line, so authors may omit the leading
@@ -367,6 +463,30 @@ paths:
         - { name: channelId, in: query, required: false, schema: { type: string } }
         - { name: handle, in: query, required: false, schema: { type: string } }
         - { name: url, in: query, required: false, schema: { type: string } }
+```
+
+### `x-pp-response-envelope`
+
+Declares the exact top-level key used by an API's single-key JSON response
+wrapper, such as `result` in `{"result": {"items": [...]}}`. The generated
+client removes that wrapper before the response reaches commands, pagination,
+or sync. This is opt-in because a top-level key can also be part of a
+legitimate payload.
+
+Parsed field: `APISpec.ResponseEnvelopeKey`
+
+Rules:
+- Optional. Specs without this extension keep the response body unchanged.
+- Declared at the OpenAPI root or under `info`.
+- Must be a string; surrounding whitespace is trimmed.
+- Unwrapping applies only to successful JSON responses whose body is an object
+  with exactly one property matching the configured key. Other bodies pass
+  through unchanged.
+
+Example:
+
+```yaml
+x-pp-response-envelope: result
 ```
 
 ### `x-pp-query`
@@ -431,9 +551,19 @@ Parsed fields: `APISpec.EndpointTemplateVars` (`tenant` added),
 Rules:
 - Optional. Specs without `x-tenant-env-var` keep single-tenant behavior;
   no `{tenant}`-aware emission, no spurious env reads.
-- Declared under `info` only (path-positional templates are spec-wide).
+- Accepted at the document root or under `info` (path-positional templates
+  are spec-wide either way); the root value wins when both are set. Press
+  operators commonly place this at the document root, so the parser must
+  accept it there — an info-only reader silently drops the extension, and
+  the affected print loses tenant-aware `sync`, `config.go`, and `url.go`
+  emission with no error, only a `sync` warning at runtime that reads like
+  a resource-specific problem.
 - Value must be a non-empty string after `TrimSpace`. Whitespace-only
   values are treated as absent.
+- In a multi-spec print the binding merges across every contributing spec,
+  so the `{tenant}` wiring survives the merge; when two specs bind
+  `{tenant}` to different env-var names the merge warns on stderr naming
+  both specs and keeps the first spec's name.
 - The placeholder name is `tenant`. Specs that use a different
   placeholder (`{workspace}`, `{org}`) should set
   `EndpointTemplateVars` + `EndpointTemplateEnvOverrides` directly in
@@ -471,30 +601,36 @@ info:
 
 ### `x-pp-tenant-scope-column`
 
-Declares, on a parent collection's list path-item, the column or field name
-that identifies the tenant (e.g. workspace) scope for each row returned by
-that collection. Use it on list path-items whose synced rows are partitioned
-by a workspace or organization identifier, so that a future deletion-
-reconciliation pass can target only the rows belonging to the active tenant
-rather than pruning the entire table.
+Declares, on a collection's list path-item, the column or field name that
+identifies the tenant (e.g. workspace) scope for each row returned by that
+collection. It is self-declaring: the annotated collection's own rows carry
+this column. Use it on list path-items whose synced rows are partitioned by a
+workspace or organization identifier.
 
-This extension is **reserved and forward-looking**. It is consumed by the
-upcoming tenant-scoped deletion-reconciliation and flat fan-out work; the
-follow-up parser will map it to a `tenantScopeColumn` field on the profiled
-resource. The extension is **not parsed in the current release** and has no
-effect on generated output today. Specs without it are unaffected.
+Parsed field: `Endpoint.TenantScopeColumn`
+
+The value flows into the resource profile and is consumed in two places:
+- **Tenant-scoped dependent fan-out** (parent tables): a parent collection
+  carrying a tenant column is surfaced via `APIProfile.TenantScopedParents()`
+  into the generated `parentTenantScopeColumns` map, so dependent fan-out
+  targets only rows belonging to the active tenant.
+- **Flat tenant-scoped reconcile**: a flat resource becomes reconcilable
+  (`ReconcileMode = "flat"`) when it carries a tenant column, has a
+  stable primary key, and is not routed through a discriminator dispatcher.
+- **Single-tenant whole-table reconcile**: when a print has zero
+  `TenantScopeColumn` annotations, eligible flat resources (stable PK, no
+  discriminator) are classified `ReconcileMode = "flat_global"` and the
+  table is the partition. Unscoped resources in a mixed print stay `"none"`.
 
 Rules:
-- Optional. Absence means no tenant scoping is recorded; the current release
-  behavior is unchanged.
+- Optional. Absence means no tenant scoping is recorded for the collection.
 - Placed on the list path-item object (same level as `get:`, `post:`, etc.),
   not on an individual operation.
-- Value must be a non-empty string naming the response field that holds the
-  tenant scope (e.g. `workspace`, `workspace_slug`, `org_id`).
-- Only one column per path-item is meaningful; the field names the foreign-key
-  column whose values identify tenant boundaries in the synced rows.
-- Has no effect this round; the parser will begin reading it in the follow-up
-  tenant-scoped reconcile task.
+- Must be a string naming the response field that holds the tenant scope
+  (e.g. `workspace`, `workspace_slug`, `org_id`); non-string values are
+  ignored with a warning.
+- The field names the foreign-key column whose values identify tenant
+  boundaries in the synced rows.
 
 Example:
 
@@ -505,6 +641,40 @@ paths:
     get:
       operationId: list_projects
       summary: List or retrieve projects
+```
+
+### `x-pp-membership-field`
+
+Declares, on a parent collection's list path-item, the boolean field in that
+collection's own row payload that indicates whether the authenticated user is a
+member of the resource (e.g. `is_member`). Dependent fan-out over the parent
+table skips rows whose field is false — their sub-resources would 403 — so a
+sync reports one clear "not a member" summary instead of a 403 per
+(sub-resource, parent).
+
+Parsed field: `Endpoint.MembershipField`
+
+Rules:
+- Optional. Absence means no membership filtering is recorded.
+- Placed on the list path-item object (same level as `get:`, `post:`, etc.),
+  not on an individual operation.
+- Must be a string naming a boolean field in the row payload; non-string
+  values are ignored with a warning.
+- The field name must be a simple identifier (`^[a-zA-Z_][a-zA-Z0-9_]*$`). It
+  is interpolated into the generated store's non-member query, so dotted or
+  nested-path field names are rejected at runtime and the membership skip
+  becomes a no-op rather than filtering rows.
+- Consumed by the profiler when building dependent-sync resource metadata.
+
+Example:
+
+```yaml
+paths:
+  /workspaces/:
+    x-pp-membership-field: is_member
+    get:
+      operationId: list_workspaces
+      summary: List workspaces
 ```
 
 ### `x-path-template-env-vars`
@@ -530,7 +700,9 @@ the same 80% common-path promotion rule.
 Rules:
 - Optional. Specs without this extension keep prior behavior; the new
   field stays empty and no generated output changes.
-- Declared under `info` only (path-positional templates are spec-wide).
+- Accepted at the document root or under `info` (path-positional templates
+  are spec-wide either way); the root value wins when both are set. Same
+  root-or-info lookup as `x-tenant-env-var`.
 - Coexists with `x-tenant-env-var`; both feed the same template-vars
   bucket. The `tenant` placeholder may be set by either extension.
 - `env` and `default` values must be non-empty after `TrimSpace`.
@@ -647,6 +819,32 @@ components:
       in: header
       name: Authorization
       x-prefix: Klaviyo-API-Key
+```
+
+### `x-auth-value-prefix`
+
+Declares the Authorization scheme word for a header API key, such as `ApiToken`.
+
+Parsed field: `APISpec.Auth.Prefix`
+
+Rules:
+- Optional.
+- Only read for OpenAPI `apiKey` security schemes with `in: header`.
+- Must be a string.
+- Leading and trailing whitespace is trimmed, so a value of `ApiToken ` is stored as `ApiToken`.
+- Ignored when `Auth.Format` is already set (`x-prefix` and `x-auth-format` win).
+- The generated client emits `<prefix> <token>` and does not add the prefix again when the token already starts with it.
+
+Example:
+
+```yaml
+components:
+  securitySchemes:
+    ApiTokenAuth:
+      type: apiKey
+      in: header
+      name: Authorization
+      x-auth-value-prefix: "ApiToken "
 ```
 
 ### `x-auth-basic-username` / `x-auth-basic-password`
@@ -779,12 +977,18 @@ Rules:
 - The parser does not validate the URL shape.
 
 When the extension is absent and the spec has any auth, the parser falls back
-through the following sources in order and uses the first plausible HTTPS URL:
+through the following sources in order:
 
 1. The selected security scheme's `description` (extracted via regex).
 2. `info.description`, but only when the surrounding text mentions
    credential-related cues (`token`, `api key`, `credential`, `register`,
    `sign up`, etc.) so an unrelated URL doesn't get picked.
+
+Within either description, generic protocol references such as MDN, RFC/IETF,
+HTTPWG, and Wikipedia links are ignored. A clear credential-management surface
+(`console`, `dashboard`, `api-keys`/`apikeys`, or `settings/integrations`) wins
+over an earlier neutral URL; otherwise the first accepted non-generic URL is
+kept as the fallback.
 
 `externalDocs.url` and `info.contact.url` are intentionally **not** fallbacks
 for `KeyURL`. Those almost always point at the API's docs landing page or the
@@ -859,12 +1063,13 @@ components:
 ### `x-auth-subtype`
 
 Refines `Auth.Type` for runtime flows that need a different credential-capture
-path than the base type implies. Today the only recognized value is
-`auth0_spa_in_memory`: a bearer-token spec whose access token is held by the
-Auth0 SPA SDK with `cacheLocation: memory`. Cookie/localStorage extractors have
-no path to such a token (it lives in JS heap only), so the generator emits a
-`--auth0-spa` flag on `auth login --chrome` that drives a Chrome DevTools
-Protocol outbound-Authorization interceptor instead.
+path than the base type implies. Recognized values include
+`google_service_account`, which selects the generated Google service-account
+JWT bearer exchange scaffold, and `auth0_spa_in_memory`, a bearer-token spec
+whose access token is held by the Auth0 SPA SDK with `cacheLocation: memory`.
+Cookie/localStorage extractors have no path to the latter token (it lives in JS
+heap only), so the generator emits a `--auth0-spa` flag on `auth login --chrome`
+that drives a Chrome DevTools Protocol outbound-Authorization interceptor.
 
 Parsed field: `APISpec.Auth.Subtype`
 
@@ -872,9 +1077,13 @@ Rules:
 
 - Optional.
 - Must be a string.
-- Recognized values: `auth0_spa_in_memory`. Other values are silently dropped
+- Recognized values: `google_service_account`, `auth0_spa_in_memory`. Other values are silently dropped
   by the parser; the in-spec value never round-trips unless it matches a known
   subtype.
+- `google_service_account` is valid only with a bearer-token auth type. It
+  emits `auth service-account`, accepts a service-account JSON key through
+  `GOOGLE_APPLICATION_CREDENTIALS`, and supports a pre-minted bearer override
+  through `GOOGLE_OAUTH_ACCESS_TOKEN`.
 - Spec-level validation rejects `auth.subtype: auth0_spa_in_memory` paired with
   any non-empty `auth.type` other than `bearer_token`. Auth0 SPA tokens are
   always Authorization-bearer values; combining the subtype with `api_key` or
@@ -1201,11 +1410,48 @@ Parsed field: `Endpoint.IDField`
 
 Rules:
 - Optional.
-- Must be a string.
+- Must be a string. A dotted path (`entityInfo.entityId`) is stored verbatim
+  and walked at runtime by `LookupFieldValue`; it is not limited to a
+  single top-level key. A `+`-separated list (`date+model_permaslug`) is a
+  composite identity: generated `ExtractResourceID` joins the part values
+  with `+` at storage time. Date-shaped parts are allowed inside a
+  composite; a solo date field is not, because `CanonicalResourceID`
+  rejects ISO-date values.
 - Leading and trailing whitespace is trimmed.
 - Non-string values emit a warning and are ignored.
-- An empty or missing value falls through to the parser's response-schema
-  fallback chain: `id`, then `name`, then the first required scalar field.
+- A non-empty `x-resource-id` wins over every automatic response-schema
+  fallback.
+- An empty or missing value falls through to the parser's automatic
+  `resolveIDFieldFromResponseSchema` chain: bare `id`; then a resource-derived
+  singular key ending in `_id`, `_uuid`, `_guid`, or `_uid` (matched through
+  snake-case normalization, so camelCase and PascalCase spellings such as
+  `widgetId` are preserved when emitted); then vendor identifier keys `gid`,
+  `sid`, `uid`, `uuid`, and `guid`; then a sole remaining `<stem>_uid` /
+  camelCase `stemUid` field whose stem is the resource's own collection noun
+  (so `alertUid` matches `account-alerts-open`, while a foreign `accountUid`
+  on `/sites` falls through; two own-stem spellings stay ambiguous); then
+  URL-shaped
+  identifier keys `uri`, `self`, `selfLink`, `href`, and `url`; then `name`;
+  then the first solo-usable required scalar. A date-shaped required field
+  (OpenAPI `format: date` / `date-time`, a date-like name such as `date` /
+  `created_at`, or an ISO-date example) is never selected as a solo IDField:
+  if later required identity fields exist (string or numeric, excluding
+  mutable/metric names such as `status` or `total_tokens`), they are joined
+  with `+` as a composite identity; otherwise IDField stays empty so runtime
+  fallbacks apply. Generated `ExtractResourceID` joins part *values* with `+`
+  after escaping `\` and `+` inside each part so distinct tuples cannot
+  collide. Date-shaped parts are allowed inside a
+  composite; a solo date field is not, because `CanonicalResourceID`
+  rejects ISO-date values. URL-shaped keys qualify only
+  when the field schema is a plausible ID and either the field is required or
+  its name, title, description, or format carries an identifier hint; an
+  optional generic `url` therefore falls through to `name`.
+- URL-shaped keys intentionally trail id-shaped keys, so APIs that expose both
+  `id` and `self` keep the compact primary key.
+- Qualified URL-shaped keys intentionally win over display `name` when no
+  id-shaped key is available. A resource URL or URI is usually record-unique,
+  while display names can collide; keying on `name` would collapse two records
+  with the same display label into one local row.
 - Applies to every operation on the path item.
 
 Example:
@@ -1220,6 +1466,52 @@ paths:
         "200":
           description: OK
 ```
+
+Nested identifiers use the same extension with a dotted path. Generated
+`LookupFieldValue` walks each segment with snake/camel/Pascal spellings and
+a trailing-underscore variant, so `entityInfo.entityId` reaches a payload
+shaped like `{"entityInfo":{"entityId":"..."}}` without a hand-written
+override:
+
+```yaml
+paths:
+  /entities:
+    x-resource-id: entityInfo.entityId
+    get:
+      operationId: listEntities
+      responses:
+        "200":
+          description: OK
+```
+
+Composite identities use the same extension with `+`-separated field names.
+Generated extraction joins the part values with `+` so a date-shaped column
+can participate in the row key without becoming a solo ID:
+
+```yaml
+paths:
+  /datasets/rankings-daily:
+    x-resource-id: date+model_permaslug
+    get:
+      operationId: listRankingsDaily
+      responses:
+        "200":
+          description: OK
+```
+
+Generated dependent sync uses the resolved resource ID field when substituting
+parent IDs into child path parameters. When the resolved ID field is URL-shaped
+(`uri`, `self`, `selfLink`, `href`, or `url`), generated
+`replaceURLIDPathParam` reduces a full URL value to its trailing path segment
+before normal path escaping. This is intentional: dependent fetches whose
+upstream path expects `{id}` must not send a full URL as that path segment. Do
+not restore scheme, host, query, or earlier path components in generated path
+params.
+
+`store.BareResourceID` is a separate storage-key helper for stripping the
+NUL-delimited parent suffix from composite dependent-resource storage IDs. It is
+not part of response-schema identity selection and should not be changed to
+alter URL-shaped record identity behavior.
 
 ### `x-critical`
 
@@ -1288,6 +1580,130 @@ paths:
           description: OK
 ```
 
+### `x-pp-mutation`
+
+Overrides the generator's read/write classification when the HTTP method is
+not enough. `true` marks a GET action as state-changing (start, stop, restart,
+deploy). `false` marks a POST (or other non-GET) endpoint as a read so the
+generated command prints the response body instead of the mutation
+acknowledgment envelope. Unset RPC-over-GET operations without a read token
+fail closed (not `mcp:read-only`). A shared REST path is not RPC-over-GET, and
+a query parameter named `operation` on a concrete resource path is a filter.
+Dispatcher paths (`.cgi`, `/rpc`, `?method=` / `?operation=`) still fail closed.
+
+Parsed field: `Endpoint.Mutation`
+
+Rules:
+- Optional.
+- Unset means classify from the HTTP verb, operation name, path shape, and body shape. RPC-over-GET without a read signal is a write. Two REST GETs that share a path stay reads. A one-word collection name (`archive` on `/api/v1/archive`) and a read verb followed by a noun phrase (`list-bulk-update-history`) stay reads. A conjunction followed later by a write verb is a write even when a modifier sits between them (`getAndBulkDelete`). A GET action still needs `mutation: true`, a multi-token mutation verb (`restartApplication`), or an action path (`/{id}/reboot`, `/RemoveStandard`).
+- Must be a native boolean.
+- Applies only at the operation level.
+- When set, the generator uses this value before HTTP-verb and operation-name
+  fallbacks. Do not infer reads from filter-shaped parameter names alone;
+  use this flag or a read-shaped operation name (`search`, `list`, `query`).
+- Internal YAML uses the same boolean as `mutation:`.
+
+Example:
+
+```yaml
+paths:
+  /applications/{id}/restart:
+    get:
+      operationId: restartApplication
+      x-pp-mutation: true
+      responses:
+        "204":
+          description: Restarted
+  /sets/items:
+    post:
+      operationId: projectItems
+      x-pp-mutation: false
+      responses:
+        "200":
+          description: Matched rows
+```
+
+### `x-pp-destructive`
+
+Sets the MCP `destructiveHint` for a write that stays a write. Unset DELETE
+operations advertise `destructiveHint: true`. Unset POST, PUT, and PATCH
+operations leave the hint unset, so hosts treat them as possibly destructive.
+`false` marks an additive write (`destructiveHint: false`) without making the
+command read-only. `true` forces `destructiveHint: true`.
+
+A read (GET, `x-pp-mutation: false`, or `mcp:read-only`) keeps
+`readOnlyHint: true` and `destructiveHint: false`. This extension does not
+override that.
+
+Parsed field: `Endpoint.Destructive`
+
+Rules:
+- Optional.
+- Must be a native boolean. A string such as `"false"` is ignored.
+- Applies only at the operation level.
+- Internal YAML uses the same boolean as `destructive:`.
+
+Example:
+
+```yaml
+paths:
+  /devices/{id}/retire:
+    post:
+      operationId: retireDevice
+      responses:
+        "204":
+          description: Retired
+  /devices/{id}/tag:
+    post:
+      operationId: tagDevice
+      x-pp-destructive: false
+      responses:
+        "204":
+          description: Tagged
+```
+
+### `x-pp-replay-safe`
+
+Declares whether the generated client may replay a mutating request after an
+ambiguous failure (a transport error or a 5xx, where the server may already
+have accepted the request). `true` lets the client retry it with backoff.
+`false` forbids replay, even for verbs that are normally retried.
+
+Without this extension, POST and PATCH never replay unless the request
+carries an `Idempotency-Key`. One default is inferred: an endpoint whose body
+is a file (a multipart binary part or an opaque raw body) and whose path has
+an `upload`/`uploads` segment is treated as replay-safe, because a free
+upload can be repeated and each attempt yields an independent object. File
+uploads also get a per-attempt deadline of `--timeout` plus
+size / 128 KiB/s.
+
+Parsed field: `Endpoint.ReplaySafe`
+
+Rules:
+- Optional.
+- Must be a native boolean.
+- Applies only at the operation level.
+- Set `false` on any endpoint that starts billable work (a generation or
+  transcription submit), even when it is upload-shaped. A replayed paid
+  submit can start and bill the same job more than once.
+- Set `true` only when the API is idempotent for the request or the
+  request is free to repeat.
+- Internal YAML uses the same boolean as `replay_safe:`.
+
+Example:
+
+```yaml
+paths:
+  /media/upload:
+    post:
+      operationId: uploadMedia
+      x-pp-replay-safe: true
+  /media/transcode:
+    post:
+      operationId: transcodeUpload
+      x-pp-replay-safe: false
+```
+
 ### `x-tier`
 
 Selects a tier declared by `x-tier-routing` for a path item or one operation.
@@ -1331,11 +1747,24 @@ Rules:
 - Operation-level values override path-item-level values.
 - Must be one of `auto`, `local`, or `live`.
 - `auto` keeps the normal live-with-local-fallback behavior for store-backed
-  reads.
+  reads. Local fallback and `--data-source local` apply equality, parent
+  scope, and limit. A row-selecting parameter that cannot be applied locally
+  (`filter`, `orderBy` / `sort` / `order`, search, cursor, a page without a
+  usable limit, or an equality key that is not a stored field) fails with a
+  clear error naming those parameters
+  and suggesting `--data-source live`, instead of returning a different row
+  set. `auto` still prefers live, and surfaces that same failure when live is
+  unreachable. Projection parameters such as `fields` stay warnings.
 - `local` makes the command use local synced data for `auto` and `local`, and
   reject `--data-source live` with a clear no-live-equivalent error.
 - `live` makes the command use the remote API for `auto` and `live`, and reject
   `--data-source local` with a clear no-local-data-source error.
+- A `pp:data-source` annotation of `live` or `local` on the running command
+  rejects the opposite `--data-source` value before any network or store
+  access, including a value applied from a saved run profile. `auto`,
+  `computed`, and commands with no annotation are unchanged. A command that
+  is live or local only in some modes stays unannotated and validates in its
+  own RunE.
 
 Example:
 
@@ -1508,9 +1937,11 @@ paths:
 ### `x-happy-args`
 
 Declares live-dogfood happy-path fixture arguments for one operation. Use it
-when generic synthesized inputs cannot satisfy the endpoint contract, such as a
-search endpoint that requires `q` or a lookup endpoint that requires one of
-several conditional query flags.
+when generate-time synthesis cannot satisfy the endpoint contract: the generator
+already emits `pp:happy-args` from parameter `example`, `enum`, `default`, and
+`format` when every required input is derivable. Keep the extension for opaque
+IDs, coordinates with no schema hint, or conditional query flags that generic
+values cannot satisfy.
 
 Parsed field: `Endpoint.HappyArgs`
 
@@ -1519,9 +1950,24 @@ Rules:
 - Must be on an operation, not the root, `info`, or path item.
 - Must be a string in the runtime annotation format consumed by
   `pp:happy-args`.
-- Tokens are semicolon-separated. `<label>=value` overlays synthesized
-  positional args, and `--flag=value` overlays or adds flag/value pairs.
+- Tokens are separated by unescaped semicolons. Escape a literal semicolon as
+  `\;` (write `\\;` inside a YAML double-quoted string). `<label>=value`
+  or `label=value` overlays synthesized positional args, `--flag=value` replaces the
+  matching example flag or adds a new flag/value pair, and bare `--flag`
+  tokens are treated as boolean `--flag=true`.
+- Negative numeric flag values are emitted in `--flag=-12.3` form so Cobra
+  does not parse the value as a shorthand flag cluster.
 - Empty or whitespace-only values behave the same as absence.
+- A declared flag whose value is a placeholder literal (`example-value`,
+  `your-token-here`, or the synthetic placeholder UUID) marks the operation
+  fixture-blocked on any flag name. Use `--flag=example-value` for
+  continuation cursors, account-specific paths, and resource URLs that no
+  portable fixture can satisfy. Live dogfood then records `happy_path` and
+  `json_fidelity` as skipped with `blocked-fixture: required API parameter`
+  instead of running a value the API must reject. Placeholders that come only
+  from the Cobra `Example:` stay name-gated (id, ids, `*-id`, token, key), so
+  ordinary examples still run. A real declared value that fails still counts
+  as a failure.
 
 Example:
 
@@ -1531,6 +1977,40 @@ paths:
     get:
       operationId: listReferents
       x-happy-args: "--song-id=378195"
+      responses:
+        "200": {description: ok}
+  /items/list/continue:
+    post:
+      operationId: listItemsContinue
+      # No portable cursor exists outside the operator's account.
+      x-happy-args: "--cursor=example-value"
+      responses:
+        "200": {description: ok}
+```
+
+### `x-happy-stdin`
+
+Declares a JSON request-body fixture for a live-dogfood command that reads its
+input from stdin. The generator emits the fixture as the `pp:happy-stdin`
+annotation, and the matrix pipes it to both the happy-path and JSON-fidelity
+probes.
+
+Parsed field: `Endpoint.HappyStdin`
+
+Rules:
+- Optional.
+- Must be on an operation, not the root, `info`, or path item.
+- Must be a string containing valid JSON.
+- Commands that require stdin but do not declare this fixture are skipped with
+  reason `no-stdin-fixture`; the runner never synthesizes a request body.
+
+Example:
+
+```yaml
+paths:
+  /widgets/inspect:
+    post:
+      x-happy-stdin: '{"name":"synthetic"}'
       responses:
         "200": {description: ok}
 ```
@@ -1566,13 +2046,22 @@ Rules:
 - `key_field` (string, optional): the field to extract from each parent
   record for substitution into the child path. Defaults to the parent's
   primary key. Set this when the child path needs a non-PK field.
-- `key_param` (string, optional): the placeholder name in the child path
-  that receives the extracted value. Defaults to the first (and only)
-  `{placeholder}` in the child path when there is exactly one. **Required
-  explicitly when the child path has 0 or 2+ placeholders** — the
-  single-placeholder default would otherwise pick the wrong slot (or no
+- `key_param` (string, optional): the child request slot that receives the
+  extracted value. When that name is a `{placeholder}` in the child path,
+  generated sync substitutes it into the URL. When it is not — a query
+  parameter such as `GET /messages?roomId=` — generated sync writes the
+  parent-row value into the request `params` map. Defaults to the first
+  (and only) `{placeholder}` in the child path when there is exactly one.
+  **Required explicitly when the child path has 0 or 2+ placeholders** —
+  the single-placeholder default would otherwise pick the wrong slot (or no
   slot at all). The generator warns and drops the walker when it's ambiguous
   and `key_param` is missing.
+- Auto-detected dependents (no walker) are dropped when two or more path
+  placeholders would be filled from the same parent field, because generated
+  sync cannot tell those values apart. Generate warns with the path. Distinct
+  fields stay, even when the parent response does not declare them. Declare
+  `x-pp-sync-walker` with `key_param` to sync a dropped child. Endpoint
+  template variables are not placeholders for this check.
 - Walker-emitted dependents flow through the same `syncDependentResource`
   machinery as auto-detected ones, so concurrency/retry/cursor/Upsert
   behavior is identical.
@@ -1602,6 +2091,73 @@ paths:
           in: path
           required: true
           schema: {type: string}
+      responses:
+        "200": {description: ok}
+  /standings:
+    get:
+      summary: List standings for a game (query-param parent key)
+      x-pp-sync-walker:
+        parent: games
+        key_field: game_key
+        key_param: gameId
+      parameters:
+        - name: gameId
+          in: query
+          required: true
+          schema: {type: string}
+      responses:
+        "200": {description: ok}
+```
+
+### `x-sync-params`
+
+Query parameters applied **only** during generated sync. List/get endpoint
+commands keep the API's documented defaults; sync uses these values so a
+naive sync does not treat a default-filtered slice (`status=open`,
+`state=open`) as the complete resource.
+
+Parsed field: `Endpoint.SyncParams`
+
+Rules:
+- Optional. Absent the field, generated sync still auto-widens a
+  `status`/`state` query param whose spec `default:` is `open` when the
+  param's enum includes `all` (preferred) or `any`. That is the GitHub
+  issues / Alpaca orders / Shopify orders idiom. Other defaults (tenant
+  scope, sort, `include_*`) are not widened.
+- Operation-level only.
+- Must be an object mapping parameter names to string values. Non-string
+  values are stringified. Empty names or values are skipped. Malformed
+  values warn and are ignored rather than failing the parse.
+- Overlay order: spec `default:` (with history-hiding widen) first, then
+  `x-sync-params`, then user `--param` / `--resource-param` at runtime.
+  Sync-owned paging/since/sort keys are skipped, same as spec defaults.
+- An explicit `x-sync-params` entry for a key suppresses auto-widen for
+  that key, including `status: open` when the intended sync scope really
+  is the open slice.
+- When a resource still has an unwidened `status`/`state=open` default
+  (no `all`/`any` in the enum and no overlay) and sync stores 0 rows,
+  generated sync emits `sync_warning` with reason
+  `default_filter_hides_history` instead of silent success-with-zero.
+
+Internal YAML emits this as `sync_params:` on the endpoint with the same
+map shape.
+
+Example:
+
+```yaml
+paths:
+  /v2/orders:
+    get:
+      summary: List orders
+      x-sync-params:
+        status: all
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            default: open
+            enum: [open, closed, all]
       responses:
         "200": {description: ok}
 ```

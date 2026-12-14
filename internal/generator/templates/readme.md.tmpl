@@ -1,6 +1,7 @@
 # {{.ProseName}} CLI
 {{- $canonicalEnvVar := .Auth.CanonicalEnvVar}}
 {{- $deviceEnvVars := deviceCodeEnvVars .Auth}}
+{{- $authPersistenceCommand := authCredentialPersistenceCommand .Auth .Name}}
 {{- if and .Narrative .Narrative.Headline}}
 
 **{{.Narrative.Headline}}**
@@ -53,7 +54,7 @@ npx -y @mvanhorn/printing-press-library install {{.Name}} --agent claude-code --
 {{ if .Category}}
 ### Without Node (Go fallback)
 
-If `npx` isn't available (no Node, offline), install the CLI directly via Go (requires Go 1.26.4 or newer):
+If `npx` isn't available (no Node, offline), install the CLI directly via Go (requires Go 1.26.12 or newer):
 
 ```bash
 go install github.com/mvanhorn/printing-press-library/library/{{.Category}}/{{.Name}}/cmd/{{.Name}}-pp-cli@latest
@@ -126,12 +127,19 @@ export {{(index $deviceEnvVars 0).Name}}=<client-id>
 {{.Name}}-pp-cli auth login --device-code
 {{- end}}
 ```
-{{- else if eq .Auth.Type "oauth2"}}
+{{- else if and (eq .Auth.Type "oauth2") authLoginCommandAvailable}}
 
 The bundle reuses your local OAuth tokens — authenticate first if you haven't:
 
 ```bash
 {{.Name}}-pp-cli auth login
+```
+{{- else if and (eq .Auth.Type "oauth2") authSetupCommandAvailable}}
+
+The bundle needs credentials — set them up first if you haven't:
+
+```bash
+{{.Name}}-pp-cli auth setup
 ```
 {{- else if eq .Auth.Type "oauth2_refresh"}}
 
@@ -142,12 +150,12 @@ The bundle reuses your local OAuth2 refresh-token credentials — configure them
 export {{.Name}}="{{authEnvPlaceholder .}}"
 {{- end}}
 ```
-{{- else if and (eq .Auth.Type "bearer_token") (not $canonicalEnvVar)}}
+{{- else if and (eq .Auth.Type "bearer_token") (not $canonicalEnvVar) $authPersistenceCommand}}
 
 Store your token first if you haven't:
 
 ```bash
-{{.Name}}-pp-cli auth set-token YOUR_TOKEN_HERE
+{{$authPersistenceCommand}}
 ```
 {{- end}}
 
@@ -174,7 +182,7 @@ go install github.com/mvanhorn/printing-press-library/library/{{.Category}}/{{.N
 Install the MCP binary from this CLI's published public-library entry or pre-built release.
 {{- end}}
 
-Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json`):
+Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 
 ```json
 {
@@ -193,6 +201,19 @@ Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_
 ```
 
 </details>
+{{- if .HasMCPTransport "http"}}
+
+### Remote MCP over HTTP
+
+`{{.Name}}-pp-mcp --transport http` (or `PP_MCP_TRANSPORT=http`) serves streamable HTTP at `http://{{if .MCP.Addr}}{{.MCP.Addr}}{{else}}127.0.0.1:7777{{end}}/mcp`. It refuses to start until `{{envName .Name}}_MCP_HTTP_TOKEN` is set to at least 32 characters, and every request must send `Authorization: Bearer <token>`. The command below prints 64 hex characters and meets that minimum. Plain HTTP is allowed only on a loopback `--addr`; any other bind, including `:7777` (every interface), also needs `--tls-cert` and `--tls-key`. Requests with no `Origin` header are accepted, as are loopback origins (`localhost`, `127.0.0.1`, or `[::1]`, any port). Any other `Origin` is refused unless it is listed in `{{envName .Name}}_MCP_HTTP_ALLOWED_ORIGINS`, a comma-separated list of `scheme://host[:port]` values with no path. That list is not a CORS policy; the server does not emit CORS headers.
+
+```bash
+export {{envName .Name}}_MCP_HTTP_TOKEN="$(openssl rand -hex 32)"
+{{.Name}}-pp-mcp --transport http
+```
+
+Set `{{envName .Name}}_MCP_READ_ONLY=1` (exactly `1`) to drop mirrored commands that are not marked read-only and make the raw execute tool refuse state-changing calls. Commands marked local-write, which write only this CLI's own learn store, stay available.
+{{- end}}
 {{- if and .Narrative .Narrative.AuthNarrative}}
 
 {{if .Auth.Optional}}## Optional: API Key{{else}}## Authentication{{end}}
@@ -242,7 +263,9 @@ Get your API key from your API provider's developer portal. The key typically lo
 export {{.Name}}="<paste-your-key>"
 ```
 
-To persist credentials, use `{{$.Name}}-pp-cli auth set-token <token>`. Stored secrets live in `credentials.toml` under the data directory, not in `config.toml`.
+{{- if $authPersistenceCommand}}
+To persist credentials, use `{{$authPersistenceCommand}}`. Stored secrets live in `credentials.toml` under the data directory, not in `config.toml`.
+{{- end}}
 {{- end}}
 {{- else if eq .Auth.EffectiveOAuth2Grant "device_code"}}
 
@@ -264,6 +287,7 @@ Open the verification URL, enter the printed user code, and return to the CLI. Y
 
 ### 2. Authenticate
 
+{{- if authLoginCommandAvailable}}
 Authorize via your browser:
 
 ```bash
@@ -271,6 +295,17 @@ Authorize via your browser:
 ```
 
 This opens a browser window to complete the OAuth2 flow. Your tokens are stored locally and refreshed automatically.
+{{- else if authSetupCommandAvailable}}
+Run `{{.Name}}-pp-cli auth setup` for credential setup steps.
+{{- end}}
+{{- if authCodeSetTokenAvailable .Auth}}
+
+To store a bearer you already hold, pipe it on stdin so it does not land in shell history:
+
+```bash
+echo "$TOKEN" | {{.Name}}-pp-cli auth set-token
+```
+{{- end}}
 {{- else if eq .Auth.Type "oauth2_refresh"}}
 
 ### 2. Set Up OAuth2 Refresh Credentials
@@ -286,11 +321,13 @@ export {{.Name}}="{{authEnvPlaceholder .}}"
 
 ### 2. Set Up Credentials
 
-Get your access token from your API provider's developer portal, then store it:
+Get your access token from your API provider's developer portal{{if $authPersistenceCommand}}, then store it{{end}}:
+{{- if $authPersistenceCommand}}
 
 ```bash
-{{.Name}}-pp-cli auth set-token YOUR_TOKEN_HERE
+{{$authPersistenceCommand}}
 ```
+{{- end}}
 {{- if .BearerRefresh.Enabled}}
 
 If commands start returning auth errors after working for a while, refresh the public client bearer token from the live web bundle:
@@ -365,13 +402,15 @@ This checks your configuration{{if and (ne .Auth.Type "") (ne .Auth.Type "none")
 
 ## Unique Features
 
-These capabilities aren't available in any other tool for this API.
+{{if not .HasListedAlternatives}}{{novelExclusivityClaim}}{{end}}
 {{- $groups := groupNovelFeatures .NovelFeatures}}
 {{- if $groups}}
-{{- range $groups}}
+{{- range $i, $g := $groups}}
+{{- if or (gt $i 0) (not $.HasListedAlternatives)}}
 
-### {{.Name}}
-{{range .Features}}
+{{end -}}
+### {{$g.Name}}
+{{range $g.Features}}
 - **`{{.Command}}`** — {{.Description}}
 {{- if .WhyItMatters}}
 
@@ -450,6 +489,15 @@ export {{envName .Name}}_HOME=/srv/{{.Name}}
 
 Under `{{envName .Name}}_HOME=/srv/{{.Name}}`, the four dirs resolve to `/srv/{{.Name}}/config`, `/srv/{{.Name}}/data`, `/srv/{{.Name}}/state`, and `/srv/{{.Name}}/cache`.
 
+On Windows, set the same variable in PowerShell:
+
+```powershell
+$env:{{envName .Name}}_HOME = "C:\srv\{{.Name}}"
+{{.Name}}-pp-cli doctor
+```
+
+Under `$env:{{envName .Name}}_HOME = "C:\srv\{{.Name}}"`, the four dirs resolve to `C:\srv\{{.Name}}\config`, `C:\srv\{{.Name}}\data`, `C:\srv\{{.Name}}\state`, and `C:\srv\{{.Name}}\cache`.
+
 MCP servers do not receive CLI flags from the host. Put relocation in the host `env` block:
 
 ```json
@@ -475,6 +523,20 @@ Existing installs keep working because the platform-default rung matches the leg
 Existing installs keep working because the platform-default rung matches the legacy layout. Run `{{.Name}}-pp-cli doctor --fail-on warn` to check path warnings in automation.
 {{- end}}
 
+### Local data
+
+{{if .HasDataLayer -}}
+Reads are saved locally by default: in `--data-source auto` mode every successful read is also written to the SQLite store (`data.db`, or `data-<hash>.db` per credential) in the data directory. {{end -}}
+GET responses are cached for five minutes under `http/` in the cache directory.{{if .HasAuthCommand}} Credentials live in `credentials.toml` in the data directory.{{end}}{{if .Learn.Enabled}} The learn journal lives under `learn/` in the state directory.{{end}} `{{.Name}}-pp-cli doctor` prints the resolved paths, every store file, and the response-cache size.
+
+None of it is encrypted. New files are created owner-only; beyond that the data relies on OS account permissions and full-disk encryption (FileVault, BitLocker, LUKS).
+
+- **Erase it:** `{{.Name}}-pp-cli local-data purge` lists the store files, response cache, and learn journal it would delete; add `--yes` to delete them, or `--only store|cache|journal` to narrow it. Config and credentials are kept.
+- **Run without a local copy:** set `{{envName .Name}}_NO_LOCAL_DATA=1`. Reads go to the API{{if .HasDataLayer}} (`--data-source live`; `--data-source local` still reads an existing store){{end}}, the response cache is off (`--no-cache`), nothing new is written to the store, and `sync`{{if .HasDataLayer}} and `workflow archive`{{end}} refuse to run. Set it in an MCP host's `env` block and every command the server runs inherits it.
+{{- if .HasDataLayer}}
+- **Choose the read source without flags:** `{{envName .Name}}_DATA_SOURCE=auto|live|local` sets the `--data-source` default; an explicit flag wins.
+{{- end}}
+
 ## Commands
 {{range $name, $resource := .Resources}}
 ### {{$name}}
@@ -488,20 +550,33 @@ Existing installs keep working because the platform-default rung matches the leg
 {{- end}}
 {{- end}}
 {{end}}
+{{- if .AdditionalCommandGroups}}
+{{range .AdditionalCommandGroups}}
+### {{.Heading}}
+
+{{range .Commands}}
+- **`{{$.Name}}-pp-cli {{.Invocation}}`** - {{.Description}}
+{{end}}
+{{end}}
+{{end}}
 {{- if .Learn.Enabled}}
 
 ### Self-learning loop
 
-This CLI caches per-question discovery so repeat queries skip the walk and structurally similar queries get answered via entity substitution. Agents call `recall` before discovery and fire `teach &` after answering. See the `## Automatic learning` section in `SKILL.md` for the four-branch protocol.
+This CLI caches per-question discovery so repeat queries skip the walk and structurally similar queries get answered via entity substitution. The loop also self-captures: every invocation is journaled locally, and failed-flag corrections plus fresh teaches surface as candidates on the next `recall` for confirm/reject judgment. Agents call `recall` before discovery and fire `teach &` after answering. See the `## Automatic learning` section in `SKILL.md` for the full protocol.
 
 - **`{{$.Name}}-pp-cli recall <query>`** - Look up cached resources for a query before running discovery
 - **`{{$.Name}}-pp-cli teach`** - Record a query -> resource mapping (silent on success, safe to background with `&`)
 - **`{{$.Name}}-pp-cli learnings list`** - Inspect taught rows
 - **`{{$.Name}}-pp-cli learnings forget <query>`** - Undo a teach
+- **`{{$.Name}}-pp-cli learnings candidates`** - List auto-captured candidates awaiting confirm/reject
+- **`{{$.Name}}-pp-cli learnings stats`** - Local loop metrics: recall hit rate, teach-to-reuse, playbook resolution, candidate counts
 - **`{{$.Name}}-pp-cli teach-pattern`** - Install a query/resource template up front
 - **`{{$.Name}}-pp-cli teach-lookup`** - Add an entity mapping (e.g. country code, team alias) for pattern substitution
 
 Pass `--no-learn` or set `{{envPrefix .Name}}_NO_LEARN=true` to disable the loop for deterministic flows.
+
+The local store's schema version stamp is one-way: once this version of `{{$.Name}}-pp-cli` opens the database, older binaries refuse it with a version error — upgrade the binary rather than downgrading.
 {{- end}}
 
 ## Output Formats
@@ -515,8 +590,13 @@ Pass `--no-learn` or set `{{envPrefix .Name}}_NO_LEARN=true` to disable the loop
 # JSON for scripting and agents
 {{.Name}}-pp-cli {{$example}} --json
 
+{{- if .SelectExample}}
 # Filter to specific fields
-{{.Name}}-pp-cli {{$example}} --json --select id,name,status
+{{.Name}}-pp-cli {{$example}} --json --select {{.SelectExample}}
+{{- else}}
+# Filter to specific fields by name
+{{.Name}}-pp-cli {{$example}} --json --select <field>[,<field>...]
+{{- end}}
 
 # Dry run — show the request without sending
 {{.Name}}-pp-cli {{$example}} --dry-run
@@ -529,10 +609,15 @@ Pass `--no-learn` or set `{{envPrefix .Name}}_NO_LEARN=true` to disable the loop
 Every command supports these output flags:
 
 - `--json` — structured output for scripting and agents
-- `--select id,name,status` — filter to specific fields
+- `--compact` — keep identity, status, and timestamp fields
+- `--csv` / `--plain` — tabular rows (collection envelopes unwrap)
+- `--quiet` — one identity value per line
+- `--select <field>[,<field>...]` — filter to specific fields
 - `--dry-run` — preview the request without sending
 - `--agent` — JSON + compact + non-interactive in one flag
 {{- end}}
+
+`--csv` prefixes a leading `'` on cells and header keys that start with `=`, `+`, `-`, `@`, a tab, or a line break (including fullwidth `＝＋－＠`) so a spreadsheet does not run them as formulas. Plain signed numbers such as `-5` and `+2.5e3` are left unchanged.
 
 ## Agent Usage
 
@@ -540,13 +625,13 @@ This CLI is designed for AI agent consumption:
 
 - **Non-interactive** - never prompts, every input is a flag
 - **Pipeable** - `--json` output to stdout, errors to stderr
-- **Filterable** - `--select id,name` returns only fields you need
+- **Filterable** - `--select <field>[,<field>...]` returns only fields you need
 - **Previewable** - `--dry-run` shows the request without sending
 {{- if .HasWriteCommands}}
 {{- if or .HasCreateCommands .HasDelete}}
 - **Explicit retries** - {{if .HasCreateCommands}}add `--idempotent` to create retries{{if .HasDelete}} and {{end}}{{end}}{{if .HasDelete}}add `--ignore-missing` to delete retries{{end}} when a no-op success is acceptable
 {{- end}}
-- **Confirmable** - `--yes` for explicit confirmation of destructive actions
+- **Explicit confirmation** - `--agent` does not imply `--yes`; pass `--yes` separately only after the target, arguments, and side effects are clear
 - **Piped input** - write commands can accept structured input when their help lists `--stdin`
 {{- else}}
 - **Read-only by default** - this CLI does not create, update, delete, publish, send, or mutate remote resources
@@ -556,7 +641,7 @@ This CLI is designed for AI agent consumption:
 {{- end}}
 - **Agent-safe by default** - no colors or formatting unless `--human-friendly` is set
 
-Exit codes: `0` success, `2` usage error, `3` not found{{if .HasAuth}}, `4` auth error{{end}}, `5` API error, `7` rate limited, `10` config error.
+Exit codes: `0` success, `2` usage error, `3` not found{{if .HasAuth}}, `4` auth error{{end}}, `5` API error{{if .HasPartialFailureErr}}, `6` partial failure{{end}}, `7` rate limited{{if not .HasAuth}} or blocked{{end}}{{if .HasAsyncJobs}}, `8` async job submitted but not finished (rerun the printed recovery command; do not resubmit){{end}}, `10` config error.
 {{- if and .HasDataLayer .HasAutoRefresh}}
 
 ## Freshness
@@ -602,9 +687,12 @@ Verifies configuration{{if and (ne .Auth.Type "") (ne .Auth.Type "none")}}, cred
 
 ## Configuration
 
-Run `{{.Name}}-pp-cli doctor` to see the resolved config, data, state, and cache directories. The platform-default config path is `{{.Config.Path}}`; `--home`, `{{envName .Name}}_HOME`, and per-kind env vars can relocate it.
+{{/* Windows form matches cliutil defaultBase: os.UserHomeDir (USERPROFILE) joined with .config\<name>-pp-cli, not %APPDATA%. */ -}}
+Run `{{.Name}}-pp-cli doctor` to see the resolved config, data, state, and cache directories. The platform-default config path is `{{.Config.Path}}` on macOS/Linux and `%USERPROFILE%\.config\{{.Name}}-pp-cli\config.{{or .Config.Format "json"}}` on Windows; `--home`, `{{envName .Name}}_HOME`, and per-kind env vars can relocate it.
 
 Static request headers can be configured under `headers`; per-command header overrides take precedence.
+
+`--ca-cert`, `{{envPrefix .Name}}_CA_CERT`, or `ca_cert` adds a PEM CA bundle to the system trust roots. `--tls-server-name`, `{{envPrefix .Name}}_TLS_SERVER_NAME`, or `tls_server_name` is the name checked against the certificate when the dialed address does not match it. Precedence is flag, then environment, then the config file. A config file other users can change does not supply these settings. Certificate verification failures are not retried.
 {{- if or .Auth.EnvVarSpecs .Auth.EnvVars}}
 
 Environment variables:
@@ -664,6 +752,8 @@ This CLI uses standard HTTP transport with HTTP/2 disabled for browser-facing en
 ## HTTP Transport
 
 This CLI uses Chrome-compatible HTTP transport{{if .UsesBrowserHTTP3Transport}} over HTTP/3{{end}} for browser-facing endpoints. It does not require a resident browser process for normal API calls.
+
+TLS certificates are verified by default. For a trusted development or self-signed endpoint only, pass `--insecure` for one invocation, set `{{envPrefix .Name}}_SKIP_TLS_VERIFY=true` for the current environment, or set `skip_tls_verify = true` in the config file for a persistent override. `--insecure` overrides `--ca-cert` and `--tls-server-name`.
 {{- end}}
 {{- if .TrafficAnalysis}}
 

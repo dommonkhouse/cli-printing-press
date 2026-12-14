@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/artifacts"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
@@ -33,6 +35,13 @@ type DogfoodSpecSource string
 const (
 	DogfoodSpecSourceBundled DogfoodSpecSource = "bundled"
 	DogfoodSpecSourceCaller  DogfoodSpecSource = "caller"
+	DogfoodSpecSourceNone    DogfoodSpecSource = "none"
+)
+
+const (
+	DogfoodVerdictPass = "PASS"
+	DogfoodVerdictWarn = "WARN"
+	DogfoodVerdictFail = "FAIL"
 )
 
 type DogfoodReport struct {
@@ -146,6 +155,7 @@ type AuthCheckResult struct {
 	SpecScheme   string `json:"spec_scheme"`
 	GeneratedFmt string `json:"generated_format"`
 	Match        bool   `json:"match"`
+	Skipped      bool   `json:"skipped,omitempty"`
 	Detail       string `json:"detail"`
 }
 
@@ -182,21 +192,24 @@ type DeadCodeResult struct {
 
 type PipelineResult struct {
 	SyncCallsDomain      bool   `json:"sync_calls_domain"`
+	SyncCallsGeneric     bool   `json:"sync_calls_generic,omitempty"`
 	SearchCallsDomain    bool   `json:"search_calls_domain"`
 	DomainTables         int    `json:"domain_tables"`
 	SyncFileEmitted      bool   `json:"sync_file_emitted"`
+	SyncFileReadError    bool   `json:"sync_file_read_error,omitempty"`
 	SyncResourcesPresent bool   `json:"sync_resources_present"`
 	Detail               string `json:"detail"`
 }
 
 type ExampleCheckResult struct {
-	Tested        int      `json:"tested"`
-	WithExamples  int      `json:"with_examples"`
-	ValidExamples int      `json:"valid_examples"`
-	InvalidFlags  []string `json:"invalid_flags,omitempty"`
-	Missing       []string `json:"missing,omitempty"`
-	Skipped       bool     `json:"skipped,omitempty"`
-	Detail        string   `json:"detail"`
+	Tested             int      `json:"tested"`
+	WithExamples       int      `json:"with_examples"`
+	ValidExamples      int      `json:"valid_examples"`
+	InvalidFlags       []string `json:"invalid_flags,omitempty"`
+	Missing            []string `json:"missing,omitempty"`
+	OmittedUnderivable []string `json:"omitted_underivable,omitempty"`
+	Skipped            bool     `json:"skipped,omitempty"`
+	Detail             string   `json:"detail"`
 }
 
 type dogfoodAgentContext struct {
@@ -206,6 +219,7 @@ type dogfoodAgentContext struct {
 type dogfoodAgentCommand struct {
 	Name        string                `json:"name"`
 	Annotations map[string]string     `json:"annotations,omitempty"`
+	Runnable    bool                  `json:"runnable,omitempty"`
 	Subcommands []dogfoodAgentCommand `json:"subcommands,omitempty"`
 }
 
@@ -237,12 +251,17 @@ type WorkflowCompleteResult struct {
 }
 
 type openAPISpec struct {
+	Parsed                 *apispec.APISpec
 	Paths                  []string
 	Auth                   apispec.AuthConfig
 	Kind                   string // see apispec.KindREST / apispec.KindSynthetic
 	HTTPTransport          string
 	OAuthScopeRequirements []oauthScopeRequirement
-	NestedDataEnvelopes    map[string]nestedDataEnvelopeFixture
+	NestedDataEnvelopes    map[responseFixtureKey]nestedDataEnvelopeFixture
+	// SyncRequests are the method and path pairs bare sync issues. The mock
+	// row check uses these so a fixture for a different operation cannot
+	// raise the expected count.
+	SyncRequests []responseFixtureKey
 	// ParamDefaults maps a positional placeholder name (lowercase) to its
 	// spec-declared default value, when one is set. Verify mock-mode uses
 	// this as the first step in its lookup chain so spec authors can name
@@ -259,10 +278,29 @@ type openAPISpec struct {
 	// records the dimension as unscored). Surfaced by hackernews retro
 	// #350 finding F8.
 	IsInternalYAML bool
+	// Populated from the spec's cli_description so checkDescriptionDrift can
+	// accept root.Short values the template renders from it, not only the
+	// headline.
+	CLIDescription string
+}
+
+type responseFixtureKind string
+
+const (
+	responseFixtureNestedDataObject responseFixtureKind = "nested-data-object"
+	responseFixtureTopLevel         responseFixtureKind = "top-level"
+	responseFixtureDataArray        responseFixtureKind = "data-array"
+)
+
+type responseFixtureKey struct {
+	Method string
+	Path   string
 }
 
 type nestedDataEnvelopeFixture struct {
+	Kind     responseFixtureKind
 	ArrayKey string
+	Scalars  map[string]any
 }
 
 func (s *openAPISpec) IsSynthetic() bool {
@@ -270,6 +308,12 @@ func (s *openAPISpec) IsSynthetic() bool {
 }
 
 func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, error) {
+	canonicalDir, err := ResolveTargetDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	dir = canonicalDir
+
 	releaseHome, err := scopeSubprocessHome(findCLINames(dir)...)
 	if err != nil {
 		return nil, err
@@ -279,6 +323,13 @@ func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, er
 	cfg := dogfoodConfig{}
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if cfg.researchDir != "" {
+		canonicalResearchDir, err := ResolveTargetDir(cfg.researchDir)
+		if err != nil {
+			return nil, err
+		}
+		cfg.researchDir = canonicalResearchDir
 	}
 
 	resolvedSpec, specSource, overriddenCaller := resolveDogfoodSpec(dir, specPath)
@@ -295,16 +346,18 @@ func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, er
 		SpecPath:    specPath,
 		SpecSource:  specSource,
 		IsDeviceCLI: isDeviceCLIDir(dir),
-		Verdict:     "PASS",
+		Verdict:     DogfoodVerdictPass,
 	}
 
 	var spec *openAPISpec
+	var parsedSpec *apispec.APISpec
 	if specPath != "" {
 		loaded, err := loadDogfoodOpenAPISpec(specPath, dogfoodAuthPreferenceFromManifest(dir))
 		if err != nil {
 			return nil, err
 		}
 		spec = loaded
+		parsedSpec = loaded.Parsed
 
 		if spec.IsSynthetic() {
 			// Synthetic CLIs intentionally go beyond the spec; strict
@@ -338,9 +391,15 @@ func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, er
 		report.BrowserSessionCheck = checkBrowserSessionAuth(dir, spec.Auth)
 		report.OAuthScopeCoverage = checkOAuthScopeCoverage(dir, spec.OAuthScopeRequirements, spec.Auth)
 	} else {
+		report.SpecSource = DogfoodSpecSourceNone
+		report.PathCheck = PathCheckResult{
+			Skipped: true,
+			Detail:  "no resolvable spec; path validity not checked",
+		}
 		report.AuthCheck = AuthCheckResult{
-			Match:  true,
-			Detail: "spec not provided; auth protocol check skipped",
+			Match:   false,
+			Skipped: true,
+			Detail:  "spec not provided; auth protocol check skipped",
 		}
 		report.BrowserSessionCheck = BrowserSessionCheckResult{
 			Pass:   true,
@@ -355,12 +414,20 @@ func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, er
 	report.DeadFlags = checkDeadFlags(dir)
 	report.DeadFuncs = checkDeadFunctions(dir)
 	report.PipelineCheck = checkPipelineIntegrity(dir)
-	report.ExampleCheck = checkExamples(dir)
+	report.ExampleCheck = checkExamples(dir, parsedSpec)
 	report.WiringCheck = checkWiring(dir)
-	report.NovelFeaturesCheck = checkNovelFeatures(dir, cfg.researchDir)
+	report.NovelFeaturesCheck = checkNovelFeaturesOpts(dir, cfg.researchDir, cfg.overwriteCommandMirror)
 	report.MCPSurfaceParityCheck = checkMCPSurfaceParity(dir)
-	report.ReimplementationCheck = checkReimplementation(dir, cfg.researchDir)
-	if drift := checkDescriptionDrift(dir, cfg.researchDir); shouldReportDescriptionDrift(drift) {
+	specPaths := []string{}
+	if specPath != "" {
+		specPaths = []string{specPath}
+	}
+	report.ReimplementationCheck = checkReimplementationWithHostGate(dir, cfg.researchDir, specPaths, dnsNovelHostResolver)
+	var specCLIDescription string
+	if spec != nil {
+		specCLIDescription = spec.CLIDescription
+	}
+	if drift := checkDescriptionDrift(dir, cfg.researchDir, specCLIDescription); shouldReportDescriptionDrift(drift) {
 		report.DescriptionDriftCheck = &drift
 	}
 	report.SourceClientCheck = checkSourceClients(dir)
@@ -368,6 +435,9 @@ func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, er
 	report.TestPresence = checkTestPresence(dir)
 	report.NamingCheck = checkNamingConsistency(dir)
 	report.SyncParamDropCheck = CheckSyncParamDrop(dir, resolveTrafficAnalysisPath(cfg, specPath))
+	if report.SpecSource == DogfoodSpecSourceNone {
+		report.PathCheck.Detail = fmt.Sprintf("no resolvable spec; %d command(s) unvalidated", report.WiringCheck.CommandTree.Defined)
+	}
 	report.Issues = collectDogfoodIssues(report, spec != nil)
 	report.Verdict = deriveDogfoodVerdict(report, spec != nil)
 
@@ -379,8 +449,9 @@ func RunDogfood(dir, specPath string, opts ...DogfoodOption) (*DogfoodReport, er
 }
 
 type dogfoodConfig struct {
-	researchDir         string
-	trafficAnalysisPath string
+	researchDir            string
+	trafficAnalysisPath    string
+	overwriteCommandMirror bool
 }
 
 // DogfoodOption configures optional behavior for RunDogfood.
@@ -391,6 +462,15 @@ type DogfoodOption func(*dogfoodConfig)
 func WithResearchDir(dir string) DogfoodOption {
 	return func(c *dogfoodConfig) {
 		c.researchDir = dir
+	}
+}
+
+// WithOverwriteCommandMirror explicitly permits dogfood to discard a
+// hand-corrected command_mirror_capabilities block in favor of research.json.
+// Without it, dogfood preserves the on-disk block and reports the path.
+func WithOverwriteCommandMirror() DogfoodOption {
+	return func(c *dogfoodConfig) {
+		c.overwriteCommandMirror = true
 	}
 }
 
@@ -457,8 +537,15 @@ func checkMCPSurfaceParity(cliDir string) MCPSurfaceResult {
 // the verified list back as novel_features_built so downstream consumers
 // (README, publish) only claim what actually exists.
 func checkNovelFeatures(cliDir, researchDir string) NovelFeaturesCheckResult {
+	return checkNovelFeaturesOpts(cliDir, researchDir, false)
+}
+
+func checkNovelFeaturesOpts(cliDir, researchDir string, overwriteCommandMirror bool) NovelFeaturesCheckResult {
+	if canonicalDir, err := ResolveTargetDir(cliDir); err == nil {
+		cliDir = canonicalDir
+	}
 	if researchDir == "" {
-		return NovelFeaturesCheckResult{Skipped: true}
+		researchDir = FindResearchDir(cliDir)
 	}
 	research, err := LoadResearch(researchDir)
 	if err != nil || len(research.NovelFeatures) == 0 {
@@ -502,7 +589,7 @@ func checkNovelFeatures(cliDir, researchDir string) NovelFeaturesCheckResult {
 		} else if changed {
 			fmt.Fprintln(os.Stderr, "dogfood: synced .printing-press.json (novel_features) from novel_features_built")
 		}
-		if artifacts, err := SyncCLITranscendenceDocs(cliDir, built); err != nil {
+		if artifacts, err := syncCLITranscendenceDocs(cliDir, built, overwriteCommandMirror, len(research.Alternatives) > 0); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not sync transcendence docs: %v\n", err)
 		} else {
 			for _, artifact := range artifacts {
@@ -595,7 +682,7 @@ func novelFeatureDepthMismatch(nf NovelFeature, paths map[string]bool) *NovelFea
 	if advertised == "" || matchPath(advertised, paths) {
 		return nil
 	}
-	actualPaths := leafMatchedPaths(advertised, paths)
+	actualPaths := exactLeafMatchedPaths(advertised, paths)
 	if len(actualPaths) == 0 {
 		return nil
 	}
@@ -655,6 +742,10 @@ func looksLikePrintedCLIBinary(token string) bool {
 }
 
 func leafMatchedPaths(plan string, paths map[string]bool) []string {
+	return matchedLeafPaths(plan, paths, commandLeavesMatch)
+}
+
+func matchedLeafPaths(plan string, paths map[string]bool, match func(string, string) bool) []string {
 	_, leaf := splitCommandPath(plan)
 	if leaf == "" {
 		return nil
@@ -665,12 +756,16 @@ func leafMatchedPaths(plan string, paths map[string]bool) []string {
 		if pathLeaf == "" {
 			continue
 		}
-		if commandLeavesMatch(leaf, pathLeaf) {
+		if match(leaf, pathLeaf) {
 			out = append(out, path)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+func exactLeafMatchedPaths(plan string, paths map[string]bool) []string {
+	return matchedLeafPaths(plan, paths, func(a, b string) bool { return a == b })
 }
 
 func commandLeavesMatch(a, b string) bool {
@@ -902,13 +997,16 @@ func collectRegisteredCommands(dir string) (paths, leaves map[string]bool) {
 	leaves = map[string]bool{}
 
 	// Root detection scans the full file because the wiring function
-	// (Execute / helpers) isn't a new*Cmd constructor.
-	rootAddRe := regexp.MustCompile(`rootCmd\.AddCommand\(\s*(\w+)\s*\(`)
-	rootVarAddRe := regexp.MustCompile(`rootCmd\.AddCommand\(\s*(\w+)\b`)
+	// (Execute / helpers) isn't a new*Cmd constructor. Novel commands
+	// register through addNovelCommandIfAbsent as well as AddCommand.
+	// Hook bodies are masked before these regexes run: a nested
+	// declaration of the same name must not look like rootCmd.
+	rootAddRe := regexp.MustCompile(`(?:rootCmd\.AddCommand\(|addNovelCommandIfAbsent\(\s*rootCmd\s*,)\s*(\w+)\s*\(`)
+	rootVarAddRe := regexp.MustCompile(`(?:rootCmd\.AddCommand\(|addNovelCommandIfAbsent\(\s*rootCmd\s*,)\s*(\w+)\b`)
 	funcHeaderRe := regexp.MustCompile(`func\s+(\w+)\s*\(`)
 	useRe := cobraUseLeafRe
-	addChildRe := regexp.MustCompile(`\.AddCommand\(\s*(\w+)\s*\(`)
-	addChildVarRe := regexp.MustCompile(`\.AddCommand\(\s*(\w+)\b`)
+	addChildRe := regexp.MustCompile(`(?:\.AddCommand\(|addNovelCommandIfAbsent\(\s*\w+\s*,)\s*(\w+)\s*\(`)
+	addChildVarRe := regexp.MustCompile(`(?:\.AddCommand\(|addNovelCommandIfAbsent\(\s*\w+\s*,)\s*(\w+)\b`)
 
 	for _, file := range files {
 		data, err := os.ReadFile(file)
@@ -917,6 +1015,8 @@ func collectRegisteredCommands(dir string) (paths, leaves map[string]bool) {
 		}
 		src := string(data)
 		packageVars := packageCommandFactoryVars(src)
+		hookFactories, masked := novelHookRootFactories(src)
+		rootFuncs = append(rootFuncs, hookFactories...)
 		for _, u := range useRe.FindAllStringSubmatch(src, -1) {
 			if name := strings.Fields(u[1])[0]; name != "" {
 				leaves[name] = true
@@ -928,11 +1028,17 @@ func collectRegisteredCommands(dir string) (paths, leaves map[string]bool) {
 			if body == "" {
 				continue
 			}
+			// Masked hook bodies keep the same offsets, so root regexes
+			// skip registrations whose parent only looks like rootCmd.
+			rootBody := body
+			if len(masked) == len(src) {
+				rootBody = extractFuncBody(masked, m[1])
+			}
 			bodyVars := commandFactoryVars(body)
-			for _, rm := range rootAddRe.FindAllStringSubmatch(body, -1) {
+			for _, rm := range rootAddRe.FindAllStringSubmatch(rootBody, -1) {
 				rootFuncs = append(rootFuncs, rm[1])
 			}
-			for _, rm := range rootVarAddRe.FindAllStringSubmatch(body, -1) {
+			for _, rm := range rootVarAddRe.FindAllStringSubmatch(rootBody, -1) {
 				fn := bodyVars[rm[1]]
 				if fn == "" {
 					fn = packageVars[rm[1]]
@@ -946,10 +1052,10 @@ func collectRegisteredCommands(dir string) (paths, leaves map[string]bool) {
 			if u := useRe.FindStringSubmatch(body); u != nil {
 				entry.use = strings.Fields(u[1])[0]
 			}
-			for _, cm := range addChildRe.FindAllStringSubmatch(body, -1) {
+			for _, cm := range addChildRe.FindAllStringSubmatch(rootBody, -1) {
 				entry.children = append(entry.children, cm[1])
 			}
-			for _, cm := range addChildVarRe.FindAllStringSubmatch(body, -1) {
+			for _, cm := range addChildVarRe.FindAllStringSubmatch(rootBody, -1) {
 				fn := bodyVars[cm[1]]
 				if fn == "" {
 					fn = packageVars[cm[1]]
@@ -1170,7 +1276,9 @@ func loadDogfoodOpenAPISpec(specPath string, authPreference string) (*openAPISpe
 		if err != nil {
 			return nil, fmt.Errorf("parsing internal YAML spec: %w", err)
 		}
-		return internalSpecToDogfoodSpec(internal), nil
+		summary := internalSpecToDogfoodSpec(internal)
+		summary.Parsed = internal
+		return summary, nil
 	}
 
 	summary, summaryErr := loadOpenAPISpecData(data, specPath)
@@ -1186,10 +1294,12 @@ func loadDogfoodOpenAPISpec(specPath string, authPreference string) (*openAPISpe
 			scopeRequirements = summary.OAuthScopeRequirements
 		}
 		return &openAPISpec{
+			Parsed:                 parsed,
 			Paths:                  collectDogfoodSpecPaths(parsed.Resources),
 			Auth:                   parsed.Auth,
 			OAuthScopeRequirements: scopeRequirements,
 			NestedDataEnvelopes:    nestedDataEnvelopes,
+			SyncRequests:           defaultSyncRequestKeys(parsed, nestedDataEnvelopes),
 		}, nil
 	}
 
@@ -2107,97 +2217,21 @@ func checkDeadFlags(dir string) DeadCodeResult {
 }
 
 func checkDeadFunctions(dir string) DeadCodeResult {
-	helpersPath := filepath.Join(dir, "internal", "cli", "helpers.go")
-	data, err := os.ReadFile(helpersPath)
-	if err != nil {
+	cliDir := filepath.Join(dir, "internal", "cli")
+	helpersPath := filepath.Join(cliDir, "helpers.go")
+	if _, err := os.Stat(helpersPath); err != nil {
 		return DeadCodeResult{}
 	}
 
-	funcRe := regexp.MustCompile(`(?m)^func\s+([A-Za-z_]\w*)\s*\(`)
-	matches := funcRe.FindAllStringSubmatch(string(data), -1)
-	if len(matches) == 0 {
-		return DeadCodeResult{}
-	}
+	useFiles := append(listGoFiles(cliDir), listGoTestFiles(cliDir)...)
+	// MCP search/sql call CLI helpers such as MCPStorePath. The CLI-only
+	// scan would mark that export dead and drop the dead-code score.
+	mcpDir := filepath.Join(dir, "internal", "mcp")
+	useFiles = append(useFiles, listGoFiles(mcpDir)...)
+	useFiles = append(useFiles, listGoTestFiles(mcpDir)...)
 
-	names := make(map[string]struct{})
-	for _, match := range matches {
-		if isAllowedDeadHelper(match[1]) {
-			continue
-		}
-		names[match[1]] = struct{}{}
-	}
-
-	// Collect external sources (everything except helpers.go) for liveness seeding.
-	files := listGoFiles(filepath.Join(dir, "internal", "cli"))
-	var externalSources []string
-	for _, file := range files {
-		if filepath.Base(file) == "helpers.go" {
-			continue
-		}
-		content, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
-		externalSources = append(externalSources, string(content))
-	}
-
-	// Seed live set: functions called from external (non-helpers) files.
-	liveSet := make(map[string]bool)
-	for _, name := range sortedKeys(names) {
-		callRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
-		if slices.ContainsFunc(externalSources, callRe.MatchString) {
-			liveSet[name] = true
-		}
-	}
-
-	// Build intra-helpers call map: for each helper function, which other
-	// helper functions does its body call?
-	helperBodies := extractFunctionBodies(string(data))
-	callsMap := make(map[string][]string)
-	for _, caller := range sortedKeys(names) {
-		body, ok := helperBodies[caller]
-		if !ok {
-			continue
-		}
-		for _, callee := range sortedKeys(names) {
-			if callee == caller {
-				continue
-			}
-			callRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(callee) + `\s*\(`)
-			if callRe.MatchString(body) {
-				callsMap[caller] = append(callsMap[caller], callee)
-			}
-		}
-	}
-
-	// Iterative expansion: mark transitively reachable helpers as live.
-	for range 50 {
-		changed := false
-		for _, fn := range sortedKeys(names) {
-			if !liveSet[fn] {
-				continue
-			}
-			for _, callee := range callsMap[fn] {
-				if !liveSet[callee] {
-					liveSet[callee] = true
-					changed = true
-				}
-			}
-		}
-		if !changed {
-			break
-		}
-	}
-
-	result := DeadCodeResult{Total: len(names)}
-	for _, name := range sortedKeys(names) {
-		if liveSet[name] {
-			continue
-		}
-		result.Dead++
-		result.Items = append(result.Items, name)
-	}
-	return result
+	candidates, dead := scanFuncUses([]string{helpersPath}, useFiles)
+	return DeadCodeResult{Total: len(candidates), Dead: len(dead), Items: dead}
 }
 
 // checkNamingConsistency walks the generated CLI source and reports any
@@ -2302,27 +2336,6 @@ func lookupNamingRule(name, category string) (NamingRule, bool) {
 		}
 	}
 	return NamingRule{}, false
-}
-
-// extractFunctionBodies returns a map from function name to its body text
-// (everything between its func line and the next top-level func line).
-func extractFunctionBodies(source string) map[string]string {
-	bodies := make(map[string]string)
-	funcLineRe := regexp.MustCompile(`(?m)^func\s+([A-Za-z_]\w*)\s*\(`)
-	locs := funcLineRe.FindAllStringIndex(source, -1)
-	nameMatches := funcLineRe.FindAllStringSubmatch(source, -1)
-	for i, match := range nameMatches {
-		name := match[1]
-		start := locs[i][1]
-		var end int
-		if i+1 < len(locs) {
-			end = locs[i+1][0]
-		} else {
-			end = len(source)
-		}
-		bodies[name] = source[start:end]
-	}
-	return bodies
 }
 
 // generatorEmittedPackages names internal/* packages emitted by the Printing
@@ -2452,7 +2465,7 @@ func checkPipelineIntegrity(dir string) PipelineResult {
 		Detail: "sync/search/store files not found",
 	}
 
-	syncData, _ := os.ReadFile(filepath.Join(dir, "internal", "cli", "sync.go"))
+	syncData, syncReadErr := os.ReadFile(filepath.Join(dir, "internal", "cli", "sync.go"))
 	searchData, _ := os.ReadFile(filepath.Join(dir, "internal", "cli", "search.go"))
 	storeData, _ := os.ReadFile(filepath.Join(dir, "internal", "store", "store.go"))
 
@@ -2464,19 +2477,25 @@ func checkPipelineIntegrity(dir string) PipelineResult {
 	domainSearchRe := regexp.MustCompile(`\.Search[A-Z]\w*\s*\(`)
 
 	result.SyncCallsDomain = domainUpsertRe.MatchString(syncSource)
+	result.SyncCallsGeneric = !result.SyncCallsDomain && strings.Contains(syncSource, ".Upsert(")
 	result.SearchCallsDomain = domainSearchRe.MatchString(searchSource)
 	result.DomainTables = countDomainTables(storeSource)
-	result.SyncFileEmitted = syncSource != ""
-	result.SyncResourcesPresent = hasPopulatedSyncResources(syncSource)
+	result.SyncFileReadError = syncReadErr != nil && !errors.Is(syncReadErr, os.ErrNotExist)
+	result.SyncFileEmitted = syncReadErr == nil || result.SyncFileReadError
+	result.SyncResourcesPresent = !result.SyncFileReadError && hasPopulatedSyncResources(syncSource)
 
 	var parts []string
-	switch {
-	case result.SyncCallsDomain:
-		parts = append(parts, "sync uses domain-specific Upsert methods")
-	case strings.Contains(syncSource, ".Upsert("):
-		parts = append(parts, "sync uses generic Upsert only")
-	default:
-		parts = append(parts, "sync Upsert calls not found")
+	if result.SyncFileEmitted {
+		switch {
+		case result.SyncFileReadError:
+			parts = append(parts, "sync.go could not be read")
+		case result.SyncCallsDomain:
+			parts = append(parts, "sync uses domain-specific Upsert methods")
+		case result.SyncCallsGeneric:
+			parts = append(parts, "sync uses generic Upsert only")
+		default:
+			parts = append(parts, "sync Upsert calls not found")
+		}
 	}
 
 	switch {
@@ -2496,7 +2515,7 @@ func checkPipelineIntegrity(dir string) PipelineResult {
 	// the sync command is a no-op at runtime. Store-dependent novel commands
 	// (cookbook, pantry, top-rated, …) then ship with no advertised path to
 	// populate the store. Flag so the absence surfaces at shipcheck time.
-	if syncSource != "" && !result.SyncResourcesPresent {
+	if result.SyncFileEmitted && !result.SyncFileReadError && !result.SyncResourcesPresent {
 		parts = append(parts, "defaultSyncResources empty (sync command is a no-op)")
 	}
 
@@ -2536,7 +2555,12 @@ func hasPopulatedSyncResources(syncSource string) bool {
 
 var rootShortLiteralRe = regexp.MustCompile(`Short:\s*(` + "`[^`]*`" + `|"(?:\\.|[^"])*")`)
 
-func checkDescriptionDrift(cliDir, researchDir string) DescriptionDriftResult {
+// checkDescriptionDrift compares the descriptions in the generated CLI against
+// research.json. cliDescription is the spec's cli_description field (empty when
+// the spec is absent or not an internal YAML spec); it is accepted as a valid
+// root.Short value alongside the headline because the root.go template renders
+// Short from cli_description when the spec sets one.
+func checkDescriptionDrift(cliDir, researchDir, cliDescription string) DescriptionDriftResult {
 	if researchDir == "" {
 		return DescriptionDriftResult{Skipped: true}
 	}
@@ -2562,7 +2586,7 @@ func checkDescriptionDrift(cliDir, researchDir string) DescriptionDriftResult {
 		})
 	}
 	rootPath := filepath.Join(cliDir, "internal", "cli", "root.go")
-	if actual, ok := readRootShort(rootPath); ok && !descriptionSurfaceMatches(actual, expected) {
+	if actual, ok := readRootShort(rootPath); ok && !rootShortMatches(actual, expected, cliDescription) {
 		result.Findings = append(result.Findings, DescriptionDriftFinding{
 			Surface:  "root.Short",
 			File:     filepath.Join("internal", "cli", "root.go"),
@@ -2571,6 +2595,47 @@ func checkDescriptionDrift(cliDir, researchDir string) DescriptionDriftResult {
 		})
 	}
 	return result
+}
+
+// Two sources are valid: the research headline (existing behaviour) and the
+// rendered form of cli_description — accepted because the template prefers it
+// over the headline when the spec provides it.
+func rootShortMatches(actual, expected, cliDescription string) bool {
+	if descriptionSurfaceMatches(actual, expected) {
+		return true
+	}
+	if cliDescription == "" {
+		return false
+	}
+	rendered := renderRootShortFromCLIDescription(cliDescription)
+	return descriptionSurfaceMatches(actual, rendered)
+}
+
+// Mirrors truncateWords(200)+goRawSafe from the root.go template so the drift
+// checker can compare against the exact string the template would emit rather
+// than the raw spec field.
+func renderRootShortFromCLIDescription(cliDescription string) string {
+	if cliDescription == "" {
+		return ""
+	}
+	runes := []rune(cliDescription)
+	const max = 200
+	truncated := cliDescription
+	if len(runes) > max {
+		cut := runes[:max-1]
+		boundary := -1
+		for i := len(cut) - 1; i >= 0; i-- {
+			if unicode.IsSpace(cut[i]) {
+				boundary = i
+				break
+			}
+		}
+		if boundary > 0 {
+			cut = cut[:boundary]
+		}
+		truncated = strings.TrimRightFunc(string(cut), unicode.IsSpace) + "…"
+	}
+	return strings.ReplaceAll(truncated, "`", "'")
 }
 
 func readManifestDescription(path string) (string, bool) {
@@ -2630,62 +2695,70 @@ type dogfoodVerdictRule struct {
 }
 
 var dogfoodVerdictRules = []dogfoodVerdictRule{
-	{"FAIL", func(r *DogfoodReport, hasSpec bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, hasSpec bool) bool {
 		return hasSpec && r.PathCheck.Tested > 0 && r.PathCheck.Pct < 70
 	}},
-	{"FAIL", func(r *DogfoodReport, hasSpec bool) bool { return hasSpec && !r.IsDeviceCLI && !r.AuthCheck.Match }},
-	{"FAIL", func(r *DogfoodReport, hasSpec bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, hasSpec bool) bool { return hasSpec && !r.IsDeviceCLI && !r.AuthCheck.Match }},
+	{DogfoodVerdictFail, func(r *DogfoodReport, hasSpec bool) bool {
 		return hasSpec && r.BrowserSessionCheck.Required && !r.BrowserSessionCheck.Pass
 	}},
-	{"FAIL", func(r *DogfoodReport, hasSpec bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, hasSpec bool) bool {
 		return hasSpec && len(r.OAuthScopeCoverage.Violations) > 0
 	}},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool { return r.DeadFlags.Dead >= 3 }},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool { return r.DeadFlags.Dead >= 3 }},
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
 		return r.ExampleCheck.Tested > 0 && (r.ExampleCheck.WithExamples*100/r.ExampleCheck.Tested) < 50
 	}},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
 		return len(r.ReimplementationCheck.MissingDataSourceStrategy) > 0
 	}},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return r.DeadFlags.Dead >= 1 && r.DeadFlags.Dead <= 2 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return r.DeadFuncs.Dead >= 1 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return !r.IsDeviceCLI && !r.PipelineCheck.SyncCallsDomain }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
+		return len(r.ReimplementationCheck.AuthGetenv) > 0
+	}},
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
+		return len(r.ReimplementationCheck.UnverifiedHosts) > 0
+	}},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return r.DeadFlags.Dead >= 1 && r.DeadFlags.Dead <= 2 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return r.DeadFuncs.Dead >= 1 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool {
+		return !r.IsDeviceCLI && r.PipelineCheck.SyncFileEmitted && !r.PipelineCheck.SyncCallsDomain
+	}},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool {
 		// Issue #1156: when defaultSyncResources is emitted empty, the sync
 		// command is a runtime no-op and store-dependent novel commands have
 		// no advertised path to populate the store. Promote to WARN so the
 		// gap surfaces at shipcheck time rather than after publish.
 		return !r.IsDeviceCLI && r.PipelineCheck.SyncFileEmitted && !r.PipelineCheck.SyncResourcesPresent
 	}},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return len(r.ExampleCheck.InvalidFlags) > 0 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return !r.IsDeviceCLI && r.ExampleCheck.Skipped }},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool { return len(r.WiringCheck.CommandTree.Unregistered) > 0 }},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return len(r.ExampleCheck.InvalidFlags) > 0 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return !r.IsDeviceCLI && r.ExampleCheck.Skipped }},
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool { return len(r.WiringCheck.CommandTree.Unregistered) > 0 }},
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
 		return !r.WiringCheck.ConfigConsist.Consistent && len(r.WiringCheck.ConfigConsist.Mismatched) > 0
 	}},
 	// Pure-logic packages with zero tests fail shipcheck; prompts alone have not kept this invariant reliable.
-	{"FAIL", func(r *DogfoodReport, _ bool) bool { return len(r.TestPresence.MissingTests) > 0 }},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool { return len(r.NamingCheck.Violations) > 0 }},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool { return len(r.TestPresence.MissingTests) > 0 }},
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool { return len(r.NamingCheck.Violations) > 0 }},
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
 		return r.DescriptionDriftCheck != nil && len(r.DescriptionDriftCheck.Findings) > 0
 	}},
-	{"FAIL", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictFail, func(r *DogfoodReport, _ bool) bool {
 		return mcpSurfaceCheckActive(r.MCPSurfaceParityCheck) && !r.MCPSurfaceParityCheck.HandEdited && !r.MCPSurfaceParityCheck.Pass
 	}},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return len(r.WiringCheck.WorkflowComplete.UnmappedSteps) > 0 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return len(r.WiringCheck.WorkflowComplete.UnmappedSteps) > 0 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool {
 		return len(r.NovelFeaturesCheck.Missing) > 0 ||
 			len(r.NovelFeaturesCheck.DepthMismatches) > 0 ||
 			len(r.NovelFeaturesCheck.Stubbed) > 0
 	}},
-	{"WARN", func(r *DogfoodReport, _ bool) bool {
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool {
 		return mcpSurfaceCheckActive(r.MCPSurfaceParityCheck) && r.MCPSurfaceParityCheck.HandEdited
 	}},
 	// Surface hand-rolled responses without hard-blocking early iteration.
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return len(r.ReimplementationCheck.Suspicious) > 0 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return len(r.SyncParamDropCheck.Findings) > 0 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return len(r.SourceClientCheck.Findings) > 0 }},
-	{"WARN", func(r *DogfoodReport, _ bool) bool { return len(r.PrintJSONFilteredCheck.Findings) > 0 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return len(r.ReimplementationCheck.Suspicious) > 0 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return len(r.SyncParamDropCheck.Findings) > 0 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return len(r.SourceClientCheck.Findings) > 0 }},
+	{DogfoodVerdictWarn, func(r *DogfoodReport, _ bool) bool { return len(r.PrintJSONFilteredCheck.Findings) > 0 }},
 }
 
 func deriveDogfoodVerdict(report *DogfoodReport, hasSpec bool) string {
@@ -2694,7 +2767,7 @@ func deriveDogfoodVerdict(report *DogfoodReport, hasSpec bool) string {
 			return rule.verdict
 		}
 	}
-	return "PASS"
+	return DogfoodVerdictPass
 }
 
 func collectDogfoodIssues(report *DogfoodReport, hasSpec bool) []string {
@@ -2719,10 +2792,17 @@ func collectDogfoodIssues(report *DogfoodReport, hasSpec bool) []string {
 	if report.DeadFuncs.Dead > 0 {
 		issues = append(issues, fmt.Sprintf("%d dead helper functions found", report.DeadFuncs.Dead))
 	}
-	if !report.IsDeviceCLI && !report.PipelineCheck.SyncCallsDomain {
-		issues = append(issues, "sync uses generic Upsert only")
+	if !report.IsDeviceCLI && report.PipelineCheck.SyncFileEmitted && !report.PipelineCheck.SyncCallsDomain {
+		switch {
+		case report.PipelineCheck.SyncFileReadError:
+			issues = append(issues, "sync.go could not be read")
+		case report.PipelineCheck.SyncCallsGeneric:
+			issues = append(issues, "sync uses generic Upsert only")
+		default:
+			issues = append(issues, "sync Upsert calls not found")
+		}
 	}
-	if !report.IsDeviceCLI && report.PipelineCheck.SyncFileEmitted && !report.PipelineCheck.SyncResourcesPresent {
+	if !report.IsDeviceCLI && report.PipelineCheck.SyncFileEmitted && !report.PipelineCheck.SyncFileReadError && !report.PipelineCheck.SyncResourcesPresent {
 		issues = append(issues, "defaultSyncResources empty: sync command is a runtime no-op; store-dependent novel commands have no advertised population path")
 	}
 	if report.ExampleCheck.Tested > 0 && (report.ExampleCheck.WithExamples*100/report.ExampleCheck.Tested) < 50 {
@@ -2797,6 +2877,29 @@ func collectDogfoodIssues(report *DogfoodReport, hasSpec bool) []string {
 			report.ReimplementationCheck.Checked,
 			strings.Join(parts, "; ")))
 	}
+	if len(report.ReimplementationCheck.UnverifiedHosts) > 0 {
+		parts := make([]string, 0, len(report.ReimplementationCheck.UnverifiedHosts))
+		for _, f := range report.ReimplementationCheck.UnverifiedHosts {
+			where := f.File
+			if f.Line > 0 {
+				where = fmt.Sprintf("%s:%d", f.File, f.Line)
+			}
+			parts = append(parts, fmt.Sprintf("%s (%s) — %s", f.Command, where, f.Reason))
+		}
+		issues = append(issues, fmt.Sprintf("%d novel feature host(s) are not in research artifacts: %s",
+			len(report.ReimplementationCheck.UnverifiedHosts),
+			strings.Join(parts, "; ")))
+	}
+	if len(report.ReimplementationCheck.AuthGetenv) > 0 {
+		parts := make([]string, 0, len(report.ReimplementationCheck.AuthGetenv))
+		for _, f := range report.ReimplementationCheck.AuthGetenv {
+			parts = append(parts, fmt.Sprintf("%s (%s) — %s", f.Command, f.File, f.Reason))
+		}
+		issues = append(issues, fmt.Sprintf("%d/%d novel features read auth via os.Getenv: %s",
+			len(report.ReimplementationCheck.AuthGetenv),
+			report.ReimplementationCheck.Checked,
+			strings.Join(parts, "; ")))
+	}
 	if len(report.SyncParamDropCheck.Findings) > 0 {
 		parts := make([]string, 0, len(report.SyncParamDropCheck.Findings))
 		for _, f := range report.SyncParamDropCheck.Findings {
@@ -2855,7 +2958,7 @@ func mcpSurfaceCheckActive(result MCPSurfaceResult) bool {
 	return result.State != ""
 }
 
-func checkExamples(dir string) ExampleCheckResult {
+func checkExamples(dir string, parsedSpec *apispec.APISpec) ExampleCheckResult {
 	result := ExampleCheckResult{}
 
 	cliName := findCLIName(dir)
@@ -2889,7 +2992,9 @@ func checkExamples(dir string) ExampleCheckResult {
 		return result
 	}
 
-	for _, parts := range commandPaths {
+	specEndpoints := liveDogfoodSpecEndpoints(parsedSpec)
+	for _, command := range commandPaths {
+		parts := command.Path
 		result.Tested++
 		cmdLabel := strings.Join(parts, " ")
 
@@ -2902,6 +3007,11 @@ func checkExamples(dir string) ExampleCheckResult {
 
 		examples := extractExamplesSection(cmdOut)
 		if examples == "" {
+			if liveDogfoodOmittedExampleSkipReason(liveDogfoodCommand{Path: parts, Annotations: command.Annotations}, specEndpoints) != "" {
+				result.Tested--
+				result.OmittedUnderivable = append(result.OmittedUnderivable, cmdLabel)
+				continue
+			}
 			result.Missing = append(result.Missing, cmdLabel)
 			continue
 		}
@@ -2934,6 +3044,7 @@ func checkExamples(dir string) ExampleCheckResult {
 
 	result.InvalidFlags = uniqueSorted(result.InvalidFlags)
 	result.Missing = uniqueSorted(result.Missing)
+	result.OmittedUnderivable = uniqueSorted(result.OmittedUnderivable)
 
 	if result.Tested == 0 {
 		result.Detail = "no endpoint commands found to test"
@@ -2947,7 +3058,7 @@ func checkExamples(dir string) ExampleCheckResult {
 	return result
 }
 
-func discoverExampleCheckCommands(binaryPath string) ([][]string, error) {
+func discoverExampleCheckCommands(binaryPath string) ([]dogfoodAgentCommandPath, error) {
 	out, err := runStdoutOnly(binaryPath, 15*time.Second, "agent-context")
 	if err != nil {
 		// Device CLIs (and any CLI lacking agent-context) enumerate via --help.
@@ -2955,16 +3066,20 @@ func discoverExampleCheckCommands(binaryPath string) ([][]string, error) {
 			if len(paths) > 10 {
 				paths = sampleEvenlyCommandPaths(paths, 10)
 			}
-			return paths, nil
+			commands := make([]dogfoodAgentCommandPath, 0, len(paths))
+			for _, path := range paths {
+				commands = append(commands, dogfoodAgentCommandPath{Path: path})
+			}
+			return commands, nil
 		}
 		return nil, fmt.Errorf("agent-context failed: %w", err)
 	}
-	paths, err := dogfoodExampleCommandPathsFromAgentContext(out)
+	paths, err := dogfoodExampleCommandPathsWithAnnotationsFromAgentContext(out)
 	if err != nil {
 		return nil, err
 	}
 	if len(paths) > 10 {
-		paths = sampleEvenlyCommandPaths(paths, 10)
+		paths = sampleEvenlyAgentCommandPaths(paths, 10)
 	}
 	return paths, nil
 }
@@ -3024,18 +3139,61 @@ func formatStdoutOnlyError(err error) error {
 }
 
 func dogfoodExampleCommandPathsFromAgentContext(data []byte) ([][]string, error) {
+	items, err := dogfoodExampleCommandPathsWithAnnotationsFromAgentContext(data)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([][]string, 0, len(items))
+	for _, item := range items {
+		paths = append(paths, item.Path)
+	}
+	return paths, nil
+}
+
+type dogfoodAgentCommandPath struct {
+	Path        []string
+	Annotations map[string]string
+}
+
+func dogfoodExampleCommandPathsWithAnnotationsFromAgentContext(data []byte) ([]dogfoodAgentCommandPath, error) {
 	var ctx dogfoodAgentContext
 	if err := json.Unmarshal(data, &ctx); err != nil {
 		return nil, err
 	}
-	var paths [][]string
+	var duplicates []string
+	seenRootNames := make(map[string]struct{}, len(ctx.Commands))
+	for _, command := range ctx.Commands {
+		if _, exists := seenRootNames[command.Name]; exists {
+			duplicates = append(duplicates, command.Name)
+		} else {
+			seenRootNames[command.Name] = struct{}{}
+		}
+		collectDuplicateDogfoodCommandNames(nil, command, &duplicates)
+	}
+	if len(duplicates) > 0 {
+		return nil, fmt.Errorf("duplicate sibling command names in agent-context: %s", strings.Join(duplicates, ", "))
+	}
+	var paths []dogfoodAgentCommandPath
 	for _, command := range ctx.Commands {
 		collectDogfoodExampleCommandPaths(nil, command, &paths)
 	}
 	sort.Slice(paths, func(i, j int) bool {
-		return strings.Join(paths[i], " ") < strings.Join(paths[j], " ")
+		return strings.Join(paths[i].Path, " ") < strings.Join(paths[j].Path, " ")
 	})
 	return paths, nil
+}
+
+func collectDuplicateDogfoodCommandNames(prefix []string, command dogfoodAgentCommand, duplicates *[]string) {
+	seen := make(map[string]struct{}, len(command.Subcommands))
+	parentPath := strings.Join(append(prefix, command.Name), " ")
+	for _, subcommand := range command.Subcommands {
+		if _, exists := seen[subcommand.Name]; exists {
+			*duplicates = append(*duplicates, strings.TrimSpace(parentPath+" "+subcommand.Name))
+		} else {
+			seen[subcommand.Name] = struct{}{}
+		}
+		collectDuplicateDogfoodCommandNames(append(prefix, command.Name), subcommand, duplicates)
+	}
 }
 
 var dogfoodExampleCommandSkip = map[string]bool{
@@ -3059,14 +3217,17 @@ var dogfoodExampleCommandSkip = map[string]bool{
 	"workflow":      true,
 }
 
-func collectDogfoodExampleCommandPaths(prefix []string, command dogfoodAgentCommand, paths *[][]string) {
+func collectDogfoodExampleCommandPaths(prefix []string, command dogfoodAgentCommand, paths *[]dogfoodAgentCommandPath) {
 	if command.Name == "" || dogfoodExampleCommandSkip[command.Name] {
 		return
 	}
 
 	next := append(append([]string{}, prefix...), command.Name)
 	if len(command.Subcommands) == 0 {
-		*paths = append(*paths, next)
+		*paths = append(*paths, dogfoodAgentCommandPath{
+			Path:        next,
+			Annotations: command.Annotations,
+		})
 		return
 	}
 	for _, sub := range command.Subcommands {
@@ -3080,6 +3241,19 @@ func sampleEvenlyCommandPaths(items [][]string, n int) [][]string {
 	}
 	step := float64(len(items)) / float64(n)
 	result := make([][]string, n)
+	for i := range n {
+		idx := int(float64(i) * step)
+		result[i] = items[idx]
+	}
+	return result
+}
+
+func sampleEvenlyAgentCommandPaths(items []dogfoodAgentCommandPath, n int) []dogfoodAgentCommandPath {
+	if len(items) <= n {
+		return items
+	}
+	step := float64(len(items)) / float64(n)
+	result := make([]dogfoodAgentCommandPath, n)
 	for i := range n {
 		idx := int(float64(i) * step)
 		result[i] = items[idx]
@@ -3250,6 +3424,25 @@ func listGoFiles(dir string) []string {
 			continue
 		}
 		files = append(files, filepath.Join(dir, name))
+	}
+	sort.Strings(files)
+	return files
+}
+
+// Dead-code analysis needs non-test files for definitions while counting usage
+// across both production and test files.
+func listGoTestFiles(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+
+	var files []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		files = append(files, filepath.Join(dir, entry.Name()))
 	}
 	sort.Strings(files)
 	return files
@@ -3430,6 +3623,16 @@ func extractCommandNames(helpOutput string) []string {
 	return cmds
 }
 
+// configFieldNameRe is the shape of a config key. Dots and hyphens appear in
+// viper-style keys. Spaces and expression punctuation are not keys; a
+// quote-to-quote scan used to report the Go between adjacent literals as one.
+var configFieldNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+
+// Free literals on a matching line are kept only when they look like a
+// credential key. Explicit config.Set / viper captures skip this filter, so a
+// key such as "timeout" still counts.
+var configFieldKeywordRe = regexp.MustCompile(`(?i)token|credential|secret|key|auth`)
+
 // checkConfigConsistency scans CLI source for token/credential write and read
 // sites, then verifies they reference the same config field names.
 func checkConfigConsistency(dir string) ConfigConsistResult {
@@ -3462,9 +3665,6 @@ func checkConfigConsistency(dir string) ConfigConsistResult {
 		regexp.MustCompile(`(?i)viper\.Get\s*\(\s*"([^"]+)"`),
 	}
 
-	// Also look for string literals that name token fields
-	fieldExtractRe := regexp.MustCompile(`"([^"]*(?i:token|credential|secret|key|auth)[^"]*)"`)
-
 	writeFields := make(map[string]struct{})
 	readFields := make(map[string]struct{})
 
@@ -3475,8 +3675,8 @@ func checkConfigConsistency(dir string) ConfigConsistResult {
 		}
 		content := string(data)
 
-		collectConfigFields(content, writePatterns, fieldExtractRe, writeFields)
-		collectConfigFields(content, readPatterns, fieldExtractRe, readFields)
+		collectConfigFields(content, writePatterns, writeFields)
+		collectConfigFields(content, readPatterns, readFields)
 	}
 
 	result.WriteFields = sortedKeys(writeFields)
@@ -3511,7 +3711,7 @@ func checkConfigConsistency(dir string) ConfigConsistResult {
 	return result
 }
 
-func collectConfigFields(content string, patterns []*regexp.Regexp, fieldExtractRe *regexp.Regexp, fields map[string]struct{}) {
+func collectConfigFields(content string, patterns []*regexp.Regexp, fields map[string]struct{}) {
 	for _, pat := range patterns {
 		if !pat.MatchString(content) {
 			continue
@@ -3519,19 +3719,53 @@ func collectConfigFields(content string, patterns []*regexp.Regexp, fieldExtract
 		matches := pat.FindAllStringSubmatch(content, -1)
 		for _, m := range matches {
 			if len(m) > 1 && m[1] != "" {
-				fields[m[1]] = struct{}{}
+				addConfigField(fields, m[1])
 			}
 		}
 		for line := range strings.SplitSeq(content, "\n") {
 			if !pat.MatchString(line) {
 				continue
 			}
-			fieldMatches := fieldExtractRe.FindAllStringSubmatch(line, -1)
-			for _, fm := range fieldMatches {
-				fields[fm[1]] = struct{}{}
+			for _, lit := range goStringLiterals(line) {
+				if configFieldKeywordRe.MatchString(lit) {
+					addConfigField(fields, lit)
+				}
 			}
 		}
 	}
+}
+
+func addConfigField(fields map[string]struct{}, name string) {
+	name = strings.TrimSpace(name)
+	if name == "" || !configFieldNameRe.MatchString(name) {
+		return
+	}
+	fields[name] = struct{}{}
+}
+
+// Quote-to-quote matching treats the closer of "" and the opener of the next
+// "" as one string, so SaveTokens("", "", token, "") looked like a field.
+func goStringLiterals(line string) []string {
+	var sc scanner.Scanner
+	fs := token.NewFileSet()
+	file := fs.AddFile("", fs.Base(), len(line))
+	sc.Init(file, []byte(line), func(token.Position, string) {}, 0)
+	var lits []string
+	for {
+		_, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok != token.STRING {
+			continue
+		}
+		val, err := strconv.Unquote(lit)
+		if err != nil {
+			continue
+		}
+		lits = append(lits, val)
+	}
+	return lits
 }
 
 // workflowManifest represents the structure of workflow_verify.yaml.

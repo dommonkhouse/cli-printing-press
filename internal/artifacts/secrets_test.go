@@ -49,6 +49,62 @@ func TestRedactArchivedSpecSecretsKeepsPlaceholders(t *testing.T) {
 	require.Equal(t, string(input), got)
 }
 
+func TestRedactArchivedSpecSecretsRedactsJWTFormGitHubInstallationToken(t *testing.T) {
+	jwt := testGitHubInstallationJWT()
+	opaque := testSecret("ghs", "_", strings.Repeat("x", 40))
+	input := []byte(strings.Join([]string{
+		"Authorization: Bearer " + jwt + ". See the docs.",
+		"Authorization: Bearer " + opaque,
+		"Authorization: Bearer " + jwt + ".Next-step",
+	}, "\n"))
+
+	got := string(RedactArchivedSpecSecrets(input))
+
+	require.NotContains(t, got, jwt)
+	require.NotContains(t, got, opaque)
+	require.Contains(t, got, "Authorization: Bearer <REDACTED_GITHUB_TOKEN_EXAMPLE>. See the docs.")
+	require.Contains(t, got, "Authorization: Bearer <REDACTED_GITHUB_TOKEN_EXAMPLE>")
+	require.Contains(t, got, "Authorization: Bearer <REDACTED_GITHUB_TOKEN_EXAMPLE>.Next-step")
+}
+
+func TestRedactLiveOutputSecretsRedactsConfiguredAndVendorCredentials(t *testing.T) {
+	authSecret := "auth-secret-value-1234567890"
+	vendorSecret := "sk_live_" + strings.Repeat("a", 20)
+	input := []byte("auth=" + authSecret + " vendor=" + vendorSecret)
+
+	got := string(RedactLiveOutputSecrets(input, authSecret))
+
+	require.NotContains(t, got, authSecret)
+	require.NotContains(t, got, vendorSecret)
+	require.Contains(t, got, LiveOutputAuthEnvRedacted)
+	require.Contains(t, got, LiveOutputVendorKeyRedacted)
+}
+
+func TestRedactLiveOutputSecretsLeavesUnmatchedOutputUnchanged(t *testing.T) {
+	input := []byte("request failed with status 503")
+
+	require.Equal(t, input, RedactLiveOutputSecrets(input, "auth-secret-value-1234567890"))
+}
+
+func TestRedactLiveOutputSecretsPreservesShortValuesAndPlaceholders(t *testing.T) {
+	placeholder := "AKIAIOSFODNN7EXAMPLE"
+	awsSecret := testSecret("AKIA", "1234567890ABCDEF")
+	input := []byte("mode=test placeholder=" + placeholder + " real=" + awsSecret)
+
+	got := RedactLiveOutputSecrets(input, "test")
+
+	require.Equal(t, "mode=test placeholder="+placeholder+" real="+LiveOutputVendorKeyRedacted, string(got))
+}
+
+func TestRedactLiveOutputSecretsRedactsPartialAuthAtCaptureBoundary(t *testing.T) {
+	authSecret := "auth-secret-" + strings.Repeat("x", 5000)
+	input := []byte("prefix " + authSecret[:len(authSecret)-100])
+
+	got := RedactLiveOutputSecrets(input, authSecret)
+
+	require.Equal(t, "prefix "+LiveOutputAuthEnvRedacted, string(got))
+}
+
 func TestFindVendorPrefixSecretsReportsFileAndLine(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".manuscripts", "run-1", "research"), 0o755))
@@ -69,6 +125,34 @@ func TestFindVendorPrefixSecretsReportsFileAndLine(t *testing.T) {
 	require.Equal(t, "openrouter-api-key", byPath["spec.json"].Kind)
 	require.Equal(t, 1, byPath[".manuscripts/run-1/research/openapi.json"].Line)
 	require.Equal(t, "stripe-secret-key", byPath[".manuscripts/run-1/research/openapi.json"].Kind)
+}
+
+func TestFindVendorPrefixSecretsDetectsJWTFormGitHubInstallationToken(t *testing.T) {
+	root := t.TempDir()
+	jwt := testGitHubInstallationJWT()
+	opaqueGhs := testSecret("ghs", "_", strings.Repeat("x", 40))
+	opaqueGhp := testSecret("ghp", "_", strings.Repeat("y", 40))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "jwt.txt"), []byte("token="+jwt+". See the docs.\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "opaque-ghs.txt"), []byte("token="+opaqueGhs+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "opaque-ghp.txt"), []byte("token="+opaqueGhp+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "jwt-hyphen.txt"), []byte("token="+jwt+".Next-step\n"), 0o644))
+
+	findings, err := FindVendorPrefixSecrets(root)
+	require.NoError(t, err)
+	require.Len(t, findings, 4)
+
+	byPath := map[string]VendorPrefixSecretFinding{}
+	for _, finding := range findings {
+		byPath[finding.Path] = finding
+	}
+	require.Equal(t, "github-token", byPath["jwt.txt"].Kind)
+	require.Equal(t, "github-token", byPath["opaque-ghs.txt"].Kind)
+	require.Equal(t, "github-token", byPath["opaque-ghp.txt"].Kind)
+	require.Equal(t, "github-token", byPath["jwt-hyphen.txt"].Kind)
+	require.Equal(t, secretFingerprint(jwt), byPath["jwt.txt"].Fingerprint)
+	require.Equal(t, secretFingerprint(jwt), byPath["jwt-hyphen.txt"].Fingerprint)
+	require.Equal(t, secretFingerprint(opaqueGhs), byPath["opaque-ghs.txt"].Fingerprint)
+	require.Equal(t, secretFingerprint(opaqueGhp), byPath["opaque-ghp.txt"].Fingerprint)
 }
 
 func TestFindVendorPrefixSecretsIgnoresPlaceholdersAndBinaryFiles(t *testing.T) {
@@ -119,6 +203,26 @@ func TestFindVendorPrefixSecretsDetectsMailchimpLinearAndAnthropic(t *testing.T)
 	require.False(t, linearShortFlagged, "linear payload one char short of 40 must not match")
 	_, anthropicShortFlagged := byPath["anthropic-short.txt"]
 	require.False(t, anthropicShortFlagged, "anthropic payload one char short of 40 must not match")
+}
+
+func TestPackageSecretKindsOnLine(t *testing.T) {
+	longSecret := "PrintingPressOauth2ClientSecret: c.PrintingPressOauth2ClientSecret"
+	shortSecret := "RichAuthClientSecret: c.RichAuthClientSecret"
+	longID := "PrintingPressOauth2ClientId: c.PrintingPressOauth2ClientId"
+	longOther := "PrintingPressOauth2Oauth2AuthCode: c.PrintingPressOauth2Oauth2AuthCode"
+	realToken := `AccessToken: "` + strings.Join([]string{"pQr7sT9u", "V1wX3yZ5", "aB2cD4eF", "6gH8jK0m"}, "") + `"`
+	oldFixture := `AccessToken: "` + strings.Join([]string{"STORED-TOKEN-", "STAYS-ON-", "MATCHING-ORIGIN"}, "") + `"`
+	commentOnly := oldFixture + " // example"
+	allowlisted := `AccessToken: "STORED-EXAMPLE-TOKEN-STAYS-ON-MATCHING-ORIGIN"`
+
+	require.Equal(t, []string{"opaque-credential:secret"}, PackageSecretKindsOnLine(longSecret))
+	require.Empty(t, PackageSecretKindsOnLine(shortSecret))
+	require.Empty(t, PackageSecretKindsOnLine(longID))
+	require.Empty(t, PackageSecretKindsOnLine(longOther))
+	require.Equal(t, []string{"opaque-credential:token"}, PackageSecretKindsOnLine(realToken))
+	require.Equal(t, []string{"opaque-credential:token"}, PackageSecretKindsOnLine(oldFixture))
+	require.Equal(t, []string{"opaque-credential:token"}, PackageSecretKindsOnLine(commentOnly))
+	require.Empty(t, PackageSecretKindsOnLine(allowlisted))
 }
 
 func TestFindPackageSecretsDetectsCredentialNamedOpaqueValues(t *testing.T) {
@@ -232,6 +336,39 @@ func TestFindPackageSecretsCombinesVendorPrefixAndDeclaredCookies(t *testing.T) 
 	require.Equal(t, 1, byKind["openrouter-api-key"].Line)
 }
 
+func TestFindPackageSecretsReportsUnscannedSQLite(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "nested"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "blob.bin"), []byte{0, 's', 'k', '_', 'l', 'i', 'v', 'e', '_', '1'}, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "notes.db.md"), []byte("SQLite format 3 is a header name\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "schema.db"), []byte("authored schema\n"), 0o644))
+	header := append([]byte("SQLite format 3\x00"), []byte("page")...)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "nested", "Store.DB"), header, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "payload"), header, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "cache.sqlite-wal"), []byte{0x37, 0x7f, 0x06, 0x83, 0x00, 0x01}, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "cache.sqlite-shm"), []byte{0, 0, 0, 0}, 0o644))
+
+	result, err := FindPackageSecretsWithSuppressions(root, nil)
+	require.NoError(t, err)
+	require.Empty(t, result.Findings)
+	require.ElementsMatch(t, []string{
+		"nested/Store.DB",
+		"payload",
+		"cache.sqlite-wal",
+		"cache.sqlite-shm",
+	}, result.UnscannedSQLite)
+}
+
 func testSecret(parts ...string) string {
 	return strings.Join(parts, "")
+}
+
+// JWT-form GitHub App installation token: ghs_ + three base64url segments.
+// The header is deliberately shorter than 36 characters so the legacy
+// alphanumeric-only {36,} class cannot match across the first dot.
+func testGitHubInstallationJWT() string {
+	header := strings.Repeat("A", 20)
+	payload := testSecret(strings.Repeat("B", 40), "_", strings.Repeat("C", 39))
+	sig := testSecret(strings.Repeat("D", 40), "-", strings.Repeat("E", 39))
+	return testSecret("ghs", "_", header, ".", payload, ".", sig)
 }

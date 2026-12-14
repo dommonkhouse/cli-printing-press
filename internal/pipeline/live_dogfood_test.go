@@ -3,19 +3,173 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/artifacts"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/generator"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRunLiveDogfoodRejectsNonDirectorySourceRoot(t *testing.T) {
+	notADirectory := filepath.Join(t.TempDir(), "cli")
+	require.NoError(t, os.WriteFile(notADirectory, []byte("not a directory\n"), 0o644))
+
+	_, err := RunLiveDogfood(LiveDogfoodOptions{CLIDir: notADirectory})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "capturing phase5 source fingerprint")
+}
+
+func TestLiveDogfoodParsesGeneratedRunnableExamples(t *testing.T) {
+	apiSpec := &spec.APISpec{
+		Name:      "runnable",
+		Version:   "0.1.0",
+		BaseURL:   "https://api.example.com",
+		Owner:     "test-owner",
+		OwnerName: "Test Author",
+		Auth: spec.AuthConfig{
+			Type:    "api_key",
+			Header:  "Authorization",
+			Format:  "Bearer {token}",
+			EnvVars: []string{"RUNNABLE_TOKEN"},
+		},
+		Config: spec.ConfigSpec{
+			Format: "toml",
+			Path:   "~/.config/runnable-pp-cli/config.toml",
+		},
+		Resources: map[string]spec.Resource{
+			"items": {
+				Description: "Manage items",
+				Endpoints: map[string]spec.Endpoint{
+					"list": {Method: "GET", Path: "/items", Description: "List items"},
+				},
+			},
+		},
+	}
+	apiSpec.Learn.Enabled = true
+	outputDir := filepath.Join(t.TempDir(), "runnable-pp-cli")
+	gen := generator.New(apiSpec, outputDir)
+	gen.VisionSet = generator.VisionTemplateSet{Store: true}
+	gen.NovelFeatures = []generator.NovelFeature{
+		{
+			Name:        "Inspect state",
+			Command:     "inspect",
+			Description: "Inspect current state.",
+			Example:     `runnable-pp-cli inspect --query "weekly digest" --json`,
+		},
+	}
+	require.NoError(t, gen.Generate())
+
+	tests := []struct {
+		name        string
+		file        string
+		use         string
+		commandPath []string
+		want        []string
+	}{
+		{
+			name:        "teach",
+			file:        "teach.go",
+			use:         "teach",
+			commandPath: []string{"teach"},
+			want:        []string{"teach", "--query", "find items in category", "--resource-type", "items", "--resource", "GROUP-category"},
+		},
+		{
+			name:        "teach pattern",
+			file:        "teach.go",
+			use:         "teach-pattern",
+			commandPath: []string{"teach-pattern"},
+			want:        []string{"teach-pattern", "--query-template", "items in {entity}", "--resource-template", "GROUP-{entity:category}", "--resource-type", "items", "--entity-kind", "category", "--strategy", "substitute"},
+		},
+		{
+			name:        "teach playbook",
+			file:        "teach_playbook.go",
+			use:         "teach-playbook",
+			commandPath: []string{"teach-playbook"},
+			want:        []string{"teach-playbook", "--query", "find items in category", "--notes", "example playbook note"},
+		},
+		{
+			name:        "playbook amend",
+			file:        "teach_playbook.go",
+			use:         "amend",
+			commandPath: []string{"playbook", "amend"},
+			want:        []string{"playbook", "amend", "--query", "find items in category", "--add-note", "example correction"},
+		},
+		{
+			name:        "quoted novel feature",
+			file:        "inspect.go",
+			use:         "inspect",
+			commandPath: []string{"inspect"},
+			want:        []string{"inspect", "--query", "weekly digest", "--json"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			example := generatedCobraExample(t, filepath.Join(outputDir, "internal", "cli", tc.file), tc.use)
+			require.NotContains(t, example, "\n")
+
+			got, ok := liveDogfoodExampleArgs(liveDogfoodCommand{
+				Path: tc.commandPath,
+				Help: "Examples:\n" + example,
+			})
+			require.True(t, ok)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func generatedCobraExample(t *testing.T, filename, use string) string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, nil, 0)
+	require.NoError(t, err)
+
+	var found string
+	ast.Inspect(file, func(node ast.Node) bool {
+		literal, ok := node.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		fields := make(map[string]string)
+		for _, element := range literal.Elts {
+			keyValue, ok := element.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			key, ok := keyValue.Key.(*ast.Ident)
+			if !ok || (key.Name != "Use" && key.Name != "Example") {
+				continue
+			}
+			value, ok := keyValue.Value.(*ast.BasicLit)
+			if !ok || value.Kind != token.STRING {
+				continue
+			}
+			unquoted, unquoteErr := strconv.Unquote(value.Value)
+			require.NoError(t, unquoteErr)
+			fields[key.Name] = unquoted
+		}
+		if fields["Use"] == use {
+			found = fields["Example"]
+			return false
+		}
+		return true
+	})
+	require.NotEmpty(t, found, "generated command %q has no Example", use)
+	return found
+}
 
 func TestRunLiveDogfoodDetectsJSONParseFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -47,24 +201,174 @@ func TestRunLiveDogfoodDetectsJSONParseFailure(t *testing.T) {
 	assert.Contains(t, jsonFailure.Reason, "invalid JSON")
 }
 
-func TestRunLiveDogfoodDetectsTruncatedJSONOutput(t *testing.T) {
+func TestRunLiveDogfoodAcceptsJSONOutputBeyondDisplaySampleCap(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses a shell script as the fake binary; skip on Windows")
 	}
 
-	dir, binaryName := writeLiveDogfoodLargeJSONFixture(t)
+	for _, exitCode := range []int{0, 2} {
+		t.Run(fmt.Sprint(exitCode), func(t *testing.T) {
+			dir, binaryName := writeLiveDogfoodLargeJSONFixture(t, exitCode)
+			report, err := RunLiveDogfood(LiveDogfoodOptions{
+				CLIDir:     dir,
+				BinaryName: binaryName,
+				Level:      "full",
+				Timeout:    30 * time.Second,
+			})
+			require.NoError(t, err)
+			for _, kind := range []LiveDogfoodTestKind{LiveDogfoodTestHappy, LiveDogfoodTestJSON} {
+				result := findResultByCommandKind(report, "widgets large", kind)
+				require.NotNil(t, result)
+				assert.Equal(t, LiveDogfoodStatusPass, result.Status, result.Reason)
+				assert.Equal(t, exitCode, result.ExitCode)
+				assert.Contains(t, result.OutputSample, `"name":"<redacted>"`)
+				assert.Contains(t, result.OutputSample, "…[truncated]")
+			}
+		})
+	}
+}
+
+func TestRunLiveDogfoodSkipsUnsynthesizableBody(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir, binaryName := writeLiveDogfoodUnsynthesizableBodyFixture(t, false)
 	report, err := RunLiveDogfood(LiveDogfoodOptions{
 		CLIDir:     dir,
 		BinaryName: binaryName,
 		Level:      "full",
-		Timeout:    30 * time.Second,
+		Timeout:    2 * time.Second,
 	})
 	require.NoError(t, err)
+	assert.Equal(t, "PASS", report.Verdict, report.Tests)
 
-	result := findResultByCommandKind(report, "widgets large", LiveDogfoodTestJSON)
-	require.NotNil(t, result)
-	assert.Equal(t, LiveDogfoodStatusFail, result.Status)
-	assert.Equal(t, "output exceeded capture cap", result.Reason)
+	for _, kind := range []LiveDogfoodTestKind{LiveDogfoodTestHappy, LiveDogfoodTestJSON} {
+		result := findResultByCommandKind(report, "widgets create", kind)
+		require.NotNil(t, result, "missing %s result", kind)
+		assert.Equal(t, LiveDogfoodStatusSkip, result.Status)
+		assert.Equal(t, reasonUnsynthesizableBody, result.Reason)
+		assert.Empty(t, result.Args)
+	}
+	assert.GreaterOrEqual(t, report.Skipped, 2, report.Tests)
+}
+
+func TestRunLiveDogfoodRunsBodyFixtureWhenHappyArgsProvided(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir, binaryName := writeLiveDogfoodUnsynthesizableBodyFixture(t, true)
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "full",
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", report.Verdict, report.Tests)
+
+	for _, kind := range []LiveDogfoodTestKind{LiveDogfoodTestHappy, LiveDogfoodTestJSON} {
+		result := findResultByCommandKind(report, "widgets create", kind)
+		require.NotNil(t, result, "missing %s result", kind)
+		assert.Equal(t, LiveDogfoodStatusPass, result.Status, result.Reason)
+		require.GreaterOrEqual(t, len(result.Args), 3)
+		assert.Equal(t, []string{"widgets", "create", "--dry-run"}, result.Args[:3])
+	}
+}
+
+func TestRunLiveDogfoodRunsHappyStdinFixture(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir, binaryName := writeLiveDogfoodStdinFixture(t, `{"name":"synthetic"}`)
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "full",
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", report.Verdict, report.Tests)
+
+	happy := findResultByCommandKind(report, "widgets inspect", LiveDogfoodTestHappy)
+	require.NotNil(t, happy)
+	assert.Equal(t, LiveDogfoodStatusPass, happy.Status, happy.Reason)
+	assert.Equal(t, []string{"widgets", "inspect", "--stdin"}, happy.Args)
+
+	jsonResult := findResultByCommandKind(report, "widgets inspect", LiveDogfoodTestJSON)
+	require.NotNil(t, jsonResult)
+	assert.Equal(t, LiveDogfoodStatusPass, jsonResult.Status, jsonResult.Reason)
+	assert.Equal(t, []string{"widgets", "inspect", "--stdin", "--json"}, jsonResult.Args)
+}
+
+func TestRunLiveDogfoodSkipsUnannotatedStdinOnlyCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir, binaryName := writeLiveDogfoodStdinFixture(t, "")
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "full",
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", report.Verdict, report.Tests)
+
+	for _, kind := range []LiveDogfoodTestKind{LiveDogfoodTestHappy, LiveDogfoodTestJSON} {
+		result := findResultByCommandKind(report, "widgets inspect", kind)
+		require.NotNil(t, result)
+		assert.Equal(t, LiveDogfoodStatusSkip, result.Status)
+		assert.Equal(t, reasonNoStdinFixture, result.Reason)
+		assert.Empty(t, result.Args)
+	}
+}
+
+func TestLiveDogfoodStdinOnlyIgnoresGlobalFlags(t *testing.T) {
+	command := liveDogfoodCommand{Help: `
+Usage:
+  fixture-pp-cli widgets inspect [flags]
+
+Flags:
+      --json    Output JSON
+      --stdin   Read request body from stdin
+
+Global Flags:
+      --config   Config path
+      --timeout  Request timeout
+      --compact  Compact output
+`}
+
+	assert.True(t, liveDogfoodCommandStdinOnly(command))
+}
+
+func TestLiveDogfoodStdinFixturePreservesHappyArgs(t *testing.T) {
+	command := liveDogfoodCommand{
+		Path: []string{"widgets", "inspect"},
+		Help: `
+Usage:
+  fixture-pp-cli widgets inspect [flags]
+
+Examples:
+  fixture-pp-cli widgets inspect --name=synthetic
+
+Flags:
+      --name    Widget name
+      --stdin   Read request body from stdin
+`,
+		Annotations: map[string]string{
+			happyStdinAnnotation: `{"body":"synthetic"}`,
+		},
+	}
+
+	happyArgs, ok, _ := liveDogfoodHappyArgsParsed(command)
+	require.True(t, ok)
+	happyArgs = liveDogfoodAppendStdinArg(happyArgs)
+
+	assert.Equal(t, []string{"widgets", "inspect", "--name=synthetic", "--stdin"}, happyArgs)
 }
 
 func TestRunLiveDogfoodWritesAcceptanceMarkerOnPass(t *testing.T) {
@@ -100,9 +404,13 @@ func TestRunLiveDogfoodWritesAcceptanceMarkerOnPass(t *testing.T) {
 	assert.Equal(t, "full", marker.Level)
 	assert.Equal(t, report.MatrixSize, marker.MatrixSize)
 	assert.Equal(t, report.Passed, marker.TestsPassed)
+	assert.Equal(t, report.Unverified, marker.TestsUnverified)
+	assert.Equal(t, report.CoverageHollow, marker.CoverageHollow)
+	assert.Equal(t, report.HollowFeatures, marker.HollowFeatures)
 	assert.Equal(t, 0, marker.TestsFailed)
+	assert.NotEmpty(t, marker.SourceFingerprint)
 
-	validation := ValidatePhase5Gate(filepath.Dir(markerPath), CLIManifest{APIName: marker.APIName, RunID: marker.RunID, AuthType: "none"})
+	validation := ValidatePhase5Gate(filepath.Dir(markerPath), CLIManifest{APIName: marker.APIName, RunID: marker.RunID, AuthType: "none"}, dir)
 	assert.True(t, validation.Passed, validation.Detail)
 }
 
@@ -397,18 +705,22 @@ func TestRunLiveDogfoodMirrorsConfigAndCookieCredentialsIntoScopedHome(t *testin
 		binaryName         = "fixture-pp-cli"
 		configCredential   = "real-config-token"
 		cookieCredential   = "real-cookie-token"
+		refreshCredential  = "real-refresh-token"
 		configOriginalBody = "auth_header = \"" + configCredential + "\"\n"
 		cookieOriginalBody = `[{"name":"session","value":"` + cookieCredential + `","domain":".example.test","path":"/","secure":true}]`
+		credsOriginalBody  = "refresh_token = \"" + refreshCredential + "\"\n"
 	)
 
 	operatorHome := t.TempDir()
-	t.Setenv("HOME", operatorHome)
+	isolateLiveDogfoodOperatorPaths(t, binaryName, operatorHome)
 	configPath := filepath.Join(operatorHome, ".config", binaryName, "config.toml")
 	cookiePath := filepath.Join(operatorHome, ".local", "share", binaryName, "cookies.json")
+	credsPath := filepath.Join(operatorHome, ".local", "share", binaryName, "credentials.toml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(configPath), 0o700))
 	require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
 	require.NoError(t, os.WriteFile(configPath, []byte(configOriginalBody), 0o600))
 	require.NoError(t, os.WriteFile(cookiePath, []byte(cookieOriginalBody), 0o600))
+	require.NoError(t, os.WriteFile(credsPath, []byte(credsOriginalBody), 0o600))
 
 	dir := t.TempDir()
 	require.NoError(t, WriteCLIManifest(dir, CLIManifest{
@@ -450,6 +762,7 @@ fi
 if [ "$1" = "account" ] && [ "$2" = "show" ]; then
   config_path="$HOME/.config/fixture-pp-cli/config.toml"
   cookie_path="$HOME/.local/share/fixture-pp-cli/cookies.json"
+  creds_path="$HOME/.local/share/fixture-pp-cli/credentials.toml"
   if ! grep -q 'real-config-token' "$config_path"; then
     echo "missing mirrored config credential" >&2
     exit 1
@@ -458,8 +771,13 @@ if [ "$1" = "account" ] && [ "$2" = "show" ]; then
     echo "missing mirrored cookie credential" >&2
     exit 1
   fi
+  if ! grep -q 'real-refresh-token' "$creds_path"; then
+    echo "missing mirrored credentials.toml refresh token" >&2
+    exit 1
+  fi
   printf 'auth_header = "real-config-token-mutated"\n' > "$config_path"
   printf '[{"name":"session","value":"real-cookie-token-mutated","domain":".example.test","path":"/","secure":true}]' > "$cookie_path"
+  printf 'refresh_token = "real-refresh-token-mutated"\n' > "$creds_path"
   if [ "${3:-}" = "--json" ]; then
     echo '{"ok":true}'
     exit 0
@@ -494,6 +812,9 @@ exit 99
 	gotCookies, err := os.ReadFile(cookiePath)
 	require.NoError(t, err)
 	assert.Equal(t, cookieOriginalBody, string(gotCookies), "live dogfood must not mutate the operator's real cookies")
+	gotCreds, err := os.ReadFile(credsPath)
+	require.NoError(t, err)
+	assert.Equal(t, credsOriginalBody, string(gotCreds), "composed auth must not sync credentials.toml back")
 }
 
 // TestRunLiveDogfoodCookieAuthNoSessionSkips covers issue #3104: a cookie-auth
@@ -550,7 +871,7 @@ fi
 
 if [ "$1" = "account" ] && [ "$2" = "show" ]; then
   echo "HTTP 401: couldn't authenticate; login required" >&2
-  exit 1
+  exit 4
 fi
 
 echo "unexpected args: $*" >&2
@@ -568,6 +889,13 @@ exit 99
 	require.NoError(t, err)
 	assert.Equal(t, liveDogfoodVerdictCookieAuthNoSession, report.Verdict, report.Tests)
 	assert.Equal(t, 0, report.Failed, "cookie-auth 401s must not count as failures")
+	countedSkips := 0
+	for _, result := range report.Tests {
+		if result.Status == LiveDogfoodStatusSkip || result.Status == LiveDogfoodStatusUnverified {
+			countedSkips++
+		}
+	}
+	assert.Equal(t, countedSkips, report.Skipped, "report skipped count must match persisted test evidence")
 
 	// The runner writes the skip marker, not the fail acceptance marker.
 	_, err = os.Stat(markerPath)
@@ -580,11 +908,12 @@ exit 99
 	assert.Equal(t, "skip", marker.Status)
 	assert.Equal(t, phase5SkipReasonCookieAuthNoHarnessSession, marker.SkipReason)
 	assert.Equal(t, "cookie", marker.AuthContext.Type)
+	assert.NotEmpty(t, marker.SourceFingerprint)
 
 	// The promote gate accepts the skip marker.
 	validation := ValidatePhase5Gate(filepath.Dir(skipPath), CLIManifest{
 		APIName: marker.APIName, RunID: marker.RunID, AuthType: "cookie",
-	})
+	}, dir)
 	assert.True(t, validation.Passed, validation.Detail)
 	assert.Equal(t, "skip", validation.Status)
 }
@@ -763,7 +1092,8 @@ exit 99
 	require.Error(t, err)
 	require.NotNil(t, report, "sync-back errors must not discard the completed live dogfood report")
 	assert.Contains(t, err.Error(), "operator config changed during dogfood")
-	assert.Equal(t, "PASS", report.Verdict, report.Tests)
+	assert.Equal(t, "FAIL", report.Verdict, report.Tests)
+	assert.Greater(t, report.Failed, 0)
 
 	gotConfig, err := os.ReadFile(configPath)
 	require.NoError(t, err)
@@ -773,9 +1103,20 @@ exit 99
 	require.NoError(t, err, "sync-back errors must not suppress the Phase 5 acceptance marker")
 	var marker Phase5GateMarker
 	require.NoError(t, json.Unmarshal(data, &marker))
-	assert.Equal(t, "pass", marker.Status)
+	assert.Equal(t, "fail", marker.Status)
 	assert.Equal(t, report.MatrixSize, marker.MatrixSize)
 	assert.Equal(t, report.Passed, marker.TestsPassed)
+	assert.Equal(t, report.Failed, marker.TestsFailed)
+	require.NotNil(t, marker.FailureSummary)
+	assert.Contains(t, marker.FailureSummary.Commands, "live-dogfood")
+
+	validation := ValidatePhase5Gate(filepath.Dir(markerPath), CLIManifest{
+		APIName:  marker.APIName,
+		RunID:    marker.RunID,
+		AuthType: "oauth2_refresh",
+	}, dir)
+	assert.False(t, validation.Passed, "sync-back failure must not leave a promotable pass marker")
+	assert.Equal(t, "fail", validation.Status)
 }
 
 func TestSyncLiveDogfoodCredentialMirrorsRejectsOperatorConfigConflict(t *testing.T) {
@@ -834,7 +1175,7 @@ printf '{"ok":true}'
 	assert.Equal(t, "2", string(count), "auth-shaped 401 should be retried once")
 }
 
-func TestRunLiveDogfoodSkipsPersistentAuth401AsRunnerCredentialUnavailable(t *testing.T) {
+func TestRunLiveDogfoodClassifiesTypedAuth401AsUnverifiedNeedsAccess(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses a shell script as the fake binary; skip on Windows")
 	}
@@ -842,6 +1183,8 @@ func TestRunLiveDogfoodSkipsPersistentAuth401AsRunnerCredentialUnavailable(t *te
 	dir := t.TempDir()
 	binaryName := "fixture-pp-cli"
 	writeTestManifestForLiveDogfood(t, dir)
+	countPath := filepath.Join(t.TempDir(), "count")
+	t.Setenv("PRINTING_PRESS_TEST_COUNT", countPath)
 	writeStubBinary(t, dir, binaryName, `if [ "$1" = "agent-context" ]; then
   cat <<'JSON'
 {
@@ -869,7 +1212,7 @@ HELP
   exit 0
 fi
 
-count_file="count"
+count_file="$PRINTING_PRESS_TEST_COUNT"
 count=0
 if [ -f "$count_file" ]; then
   count=$(cat "$count_file")
@@ -877,7 +1220,7 @@ fi
 count=$((count + 1))
 printf '%s' "$count" > "$count_file"
 echo 'Error: GET /api/v2/account/settings returned HTTP 401: {"error":"Could not authenticate you"}' >&2
-exit 1
+exit 4
 `)
 
 	report, err := RunLiveDogfood(LiveDogfoodOptions{
@@ -890,17 +1233,54 @@ exit 1
 
 	happy := findResultByCommandKind(report, "account show-settings", LiveDogfoodTestHappy)
 	require.NotNil(t, happy, "expected account show-settings happy_path result")
-	assert.Equal(t, LiveDogfoodStatusSkip, happy.Status)
-	assert.Equal(t, reasonUnavailableRunnerCredentials, happy.Reason)
+	assert.Equal(t, LiveDogfoodStatusUnverified, happy.Status)
+	assert.Equal(t, reasonUnverifiedNeedsAccess, happy.Reason)
 
 	jsonResult := findResultByCommandKind(report, "account show-settings", LiveDogfoodTestJSON)
 	require.NotNil(t, jsonResult, "expected account show-settings json_fidelity result")
-	assert.Equal(t, LiveDogfoodStatusSkip, jsonResult.Status)
-	assert.Equal(t, reasonUnavailableRunnerCredentials, jsonResult.Reason)
+	assert.Equal(t, LiveDogfoodStatusUnverified, jsonResult.Status)
+	assert.Equal(t, reasonUnverifiedNeedsAccess, jsonResult.Reason)
 
-	count, err := os.ReadFile(filepath.Join(dir, "count"))
+	count, err := os.ReadFile(countPath)
 	require.NoError(t, err)
-	assert.Equal(t, "2", string(count), "persistent auth-shaped 401 should retry once before skip classification")
+	assert.Equal(t, "2", string(count), "typed auth denial may retry once before classification")
+	_, err = os.Stat(filepath.Join(dir, "count"))
+	assert.True(t, os.IsNotExist(err), "auth retry counter must not land in the CLI directory")
+}
+
+func TestLiveDogfoodUnverifiedNeedsAccessRequiresTypedAuthExit(t *testing.T) {
+	tests := []struct {
+		name string
+		run  liveDogfoodRun
+		want bool
+	}{
+		{
+			name: "typed 401",
+			run:  liveDogfoodRun{exitCode: liveDogfoodAuthExitCode, stderr: "HTTP 401: unauthorized"},
+			want: true,
+		},
+		{
+			name: "typed 403 permission denial",
+			run:  liveDogfoodRun{exitCode: liveDogfoodAuthExitCode, stderr: "HTTP 403: permission denied"},
+			want: true,
+		},
+		{
+			name: "crash with 403 is a real failure",
+			run:  liveDogfoodRun{exitCode: 1, stderr: "HTTP 403: permission denied"},
+			want: false,
+		},
+		{
+			name: "typed auth exit without denial is not access unverified",
+			run:  liveDogfoodRun{exitCode: liveDogfoodAuthExitCode, stderr: "authentication failed"},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, liveDogfoodUnverifiedNeedsAccess(tt.run))
+		})
+	}
 }
 
 func TestRunLiveDogfoodRefreshesStageBinaryBeforeResolving(t *testing.T) {
@@ -975,6 +1355,221 @@ func main() {
 	happy := findResultByCommandKind(report, "widgets list", LiveDogfoodTestHappy)
 	require.NotNil(t, happy)
 	assert.Equal(t, LiveDogfoodStatusPass, happy.Status)
+}
+
+func TestLiveDogfoodBinaryPathRebuildsStaleRootBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the stale root binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/live-dogfood-root-refresh-test\n\ngo 1.23\n"), 0o644))
+	cmdDir := filepath.Join(dir, "cmd", binaryName)
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	mainPath := filepath.Join(cmdDir, "main.go")
+	require.NoError(t, os.WriteFile(mainPath, []byte("package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/live-dogfood-root-refresh-test/internal/fixture\"\n)\n\nfunc main() { fmt.Print(fixture.Value) }\n"), 0o644))
+	internalDir := filepath.Join(dir, "internal", "fixture")
+	require.NoError(t, os.MkdirAll(internalDir, 0o755))
+	internalPath := filepath.Join(internalDir, "fixture.go")
+	require.NoError(t, os.WriteFile(internalPath, []byte("package fixture\n\nconst Value = \"current source\"\n"), 0o644))
+
+	rootPath := writeStubBinary(t, dir, binaryName, `echo "stale root"`)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(rootPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(mainPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(internalPath, newTime, newTime))
+
+	path, cleanup, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.Equal(t, rootPath, path)
+
+	out, err := exec.Command(path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "current source", string(out))
+}
+
+func TestLiveDogfoodBinaryPathRebuildsForSourceOutsideCmdAndInternal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the stale root binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/live-dogfood-module-source-test\n\ngo 1.23\n"), 0o644))
+	cmdDir := filepath.Join(dir, "cmd", binaryName)
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	mainPath := filepath.Join(cmdDir, "main.go")
+	require.NoError(t, os.WriteFile(mainPath, []byte("package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/live-dogfood-module-source-test/pkg/version\"\n)\n\nfunc main() { fmt.Print(version.Value) }\n"), 0o644))
+	packageDir := filepath.Join(dir, "pkg", "version")
+	require.NoError(t, os.MkdirAll(packageDir, 0o755))
+	packagePath := filepath.Join(packageDir, "version.go")
+	require.NoError(t, os.WriteFile(packagePath, []byte("package version\n\nconst Value = \"current package source\"\n"), 0o644))
+
+	rootPath := writeStubBinary(t, dir, binaryName, `echo "stale root"`)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(rootPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(mainPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(packagePath, newTime, newTime))
+
+	path, cleanup, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.Equal(t, rootPath, path)
+
+	out, err := exec.Command(path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "current package source", string(out))
+}
+
+func TestLiveDogfoodBinaryPathRebuildsForLocalReplaceDependency(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the stale root binary; skip on Windows")
+	}
+
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "fixture-cli")
+	sharedDir := filepath.Join(parent, "shared")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.MkdirAll(sharedDir, 0o755))
+	binaryName := "fixture-pp-cli"
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "go.mod"), []byte("module example.com/live-dogfood-shared\n\ngo 1.23\n"), 0o644))
+	sharedPath := filepath.Join(sharedDir, "version.go")
+	require.NoError(t, os.WriteFile(sharedPath, []byte("package shared\n\nconst Value = \"current shared source\"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/live-dogfood-local-replace-test\n\ngo 1.23\n\nrequire example.com/live-dogfood-shared v0.0.0\n\nreplace example.com/live-dogfood-shared => ../shared\n"), 0o644))
+	cmdDir := filepath.Join(dir, "cmd", binaryName)
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	mainPath := filepath.Join(cmdDir, "main.go")
+	require.NoError(t, os.WriteFile(mainPath, []byte("package main\n\nimport (\n\t\"fmt\"\n\tshared \"example.com/live-dogfood-shared\"\n)\n\nfunc main() { fmt.Print(shared.Value) }\n"), 0o644))
+
+	rootPath := writeStubBinary(t, dir, binaryName, `echo "stale root"`)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(rootPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(mainPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(sharedPath, newTime, newTime))
+
+	path, cleanup, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.Equal(t, rootPath, path)
+
+	out, err := exec.Command(path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "current shared source", string(out))
+}
+
+func TestLiveDogfoodBinaryPathKeepsFreshRootBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fresh root binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	modulePath := filepath.Join(dir, "go.mod")
+	require.NoError(t, os.WriteFile(modulePath, []byte("module example.com/live-dogfood-root-fresh-test\n\ngo 1.23\n"), 0o644))
+	cmdDir := filepath.Join(dir, "cmd", binaryName)
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	mainPath := filepath.Join(cmdDir, "main.go")
+	require.NoError(t, os.WriteFile(mainPath, []byte("package main\n\nfunc main() {}\n"), 0o644))
+
+	rootPath := writeStubBinary(t, dir, binaryName, `echo "fresh root"`)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	freshTime := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(modulePath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(mainPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(rootPath, freshTime, freshTime))
+
+	path, cleanup, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.Equal(t, rootPath, path)
+
+	out, err := exec.Command(path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "fresh root\n", string(out))
+	contents, err := os.ReadFile(rootPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(contents), `echo "fresh root"`)
+}
+
+func TestLiveDogfoodBinaryPathIgnoresFresherStaleRootWhenStageExists(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the stale root binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	modulePath := filepath.Join(dir, "go.mod")
+	require.NoError(t, os.WriteFile(modulePath, []byte("module example.com/live-dogfood-stage-priority-test\n\ngo 1.23\n"), 0o644))
+	cmdDir := filepath.Join(dir, "cmd", binaryName)
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	mainPath := filepath.Join(cmdDir, "main.go")
+	require.NoError(t, os.WriteFile(mainPath, []byte("package main\n\nfunc main() {}\n"), 0o644))
+	oldTime := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(modulePath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(mainPath, oldTime, oldTime))
+
+	stagedDir := filepath.Join(dir, "build", "stage", "bin")
+	require.NoError(t, os.MkdirAll(stagedDir, 0o755))
+	stagedPath := filepath.Join(stagedDir, binaryName)
+	require.NoError(t, os.WriteFile(stagedPath, []byte("#!/bin/sh\necho staged\n"), 0o755))
+	stageTime := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(stagedPath, stageTime, stageTime))
+
+	rootPath := writeStubBinary(t, dir, binaryName, `echo stale-root`)
+	require.NoError(t, os.Chtimes(rootPath, time.Now(), time.Now()))
+
+	path, cleanup, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	want, err := filepath.Abs(stagedPath)
+	require.NoError(t, err)
+	require.Equal(t, want, path)
+
+	out, err := exec.Command(path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "staged\n", string(out))
+}
+
+func TestLiveDogfoodBinaryPathReportsCommandDirectoryErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the root binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	rootPath := writeStubBinary(t, dir, binaryName, `echo "existing root"`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cmd"), []byte("not a directory"), 0o644))
+
+	_, _, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.ErrorContains(t, err, "rebuilding stale live dogfood binary")
+
+	out, runErr := exec.Command(rootPath).CombinedOutput()
+	require.NoError(t, runErr, string(out))
+	assert.Equal(t, "existing root\n", string(out))
+}
+
+func TestLiveDogfoodBinaryPathKeepsBinaryWithoutSourceTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the root binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	rootPath := writeStubBinary(t, dir, binaryName, `echo "binary only"`)
+
+	path, cleanup, err := liveDogfoodBinaryPath(dir, binaryName)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.Equal(t, rootPath, path)
+
+	out, err := exec.Command(path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "binary only\n", string(out))
 }
 
 func TestRunLiveDogfoodDoesNotLeaveFallbackDogfoodBinary(t *testing.T) {
@@ -1194,11 +1789,12 @@ printf '"}'
 `, liveDogfoodMaxOutputBytes+1024)
 	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o700))
 
-	run := runLiveDogfoodProcess(binPath, dir, nil, 30*time.Second)
+	run := runLiveDogfoodProcess(binPath, dir, []string{"--json"}, 30*time.Second)
 	require.NoError(t, run.err)
 	assert.True(t, run.stdoutTruncated)
+	assert.True(t, run.stdoutJSONCheck)
+	assert.True(t, run.stdoutJSONValid)
 	assert.False(t, validLiveDogfoodJSONOutput(run.stdout))
-	assert.Equal(t, "output exceeded capture cap", liveDogfoodInvalidJSONReason(run, "invalid JSON"))
 }
 
 func TestLiveDogfoodResultRedactsOutputSamplePII(t *testing.T) {
@@ -1208,12 +1804,80 @@ func TestLiveDogfoodResultRedactsOutputSamplePII(t *testing.T) {
 		exitCode: 0,
 	}
 
-	result := liveDogfoodResult("widgets list", LiveDogfoodTestHappy, []string{"widgets", "list"}, run)
+	result := liveDogfoodResult("widgets list", LiveDogfoodTestHappy, []string{"widgets", "list"}, run, "")
 
 	require.NotContains(t, result.OutputSample, "Jane Doe")
 	require.NotContains(t, result.OutputSample, "jane@example.com")
 	require.Contains(t, result.OutputSample, `"name":"<redacted>"`)
 	require.Contains(t, result.OutputSample, `"email":"<redacted>"`)
+}
+
+func TestLiveDogfoodResultRedactsAuthEnvAndVendorSecretsAcrossOutputParts(t *testing.T) {
+	authSecret := "auth-secret-value-1234567890"
+	vendorSecret := "sk_live_" + strings.Repeat("a", 20)
+	run := liveDogfoodRun{
+		stdout:   "request failed with key " + authSecret[:len(authSecret)/2],
+		stderr:   authSecret[len(authSecret)/2:] + " and vendor token " + vendorSecret,
+		exitCode: 1,
+	}
+
+	result := liveDogfoodResult("widgets list", LiveDogfoodTestHappy, []string{"widgets", "list"}, run, authSecret)
+
+	require.NotContains(t, result.OutputSample, authSecret)
+	require.NotContains(t, result.OutputSample, vendorSecret)
+	require.Contains(t, result.OutputSample, artifacts.LiveOutputAuthEnvRedacted)
+	require.Contains(t, result.OutputSample, artifacts.LiveOutputVendorKeyRedacted)
+}
+
+func TestLiveDogfoodResultKeepsPIIRedactionWithAuthRedaction(t *testing.T) {
+	authSecret := "auth-secret-value-1234567890"
+	run := liveDogfoodRun{
+		stdout:   `{"name":"Jane Doe","auth":"` + authSecret[:len(authSecret)/2],
+		stderr:   authSecret[len(authSecret)/2:] + `"}`,
+		exitCode: 0,
+	}
+
+	result := liveDogfoodResult("widgets list", LiveDogfoodTestHappy, []string{"widgets", "list"}, run, authSecret)
+
+	require.NotContains(t, result.OutputSample, "Jane Doe")
+	require.Contains(t, result.OutputSample, `"name":"<redacted>"`)
+	require.Contains(t, result.OutputSample, artifacts.LiveOutputAuthEnvRedacted)
+}
+
+func TestLiveDogfoodResultLeavesOutputWithoutSecretsUnchanged(t *testing.T) {
+	run := liveDogfoodRun{stdout: "request failed", stderr: " with status 503", exitCode: 1}
+
+	result := liveDogfoodResult("widgets list", LiveDogfoodTestHappy, []string{"widgets", "list"}, run, "")
+
+	require.Equal(t, sampleOutputParts(run.stdout, run.stderr), result.OutputSample)
+}
+
+func TestRunLiveDogfoodRedactsAuthEnvOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	secret := "auth-secret-value-1234567890"
+	t.Setenv("PP_TEST_AUTH_SECRET", secret)
+	dir, binaryName := writeLiveDogfoodFixture(t, true)
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "quick",
+		Timeout:    2 * time.Second,
+		AuthEnv:    "PP_TEST_AUTH_SECRET",
+	})
+	require.NoError(t, err)
+
+	happy := findResultByCommandKind(report, "widgets list", LiveDogfoodTestHappy)
+	require.NotNil(t, happy)
+	require.NotContains(t, happy.OutputSample, secret)
+	require.Contains(t, happy.OutputSample, artifacts.LiveOutputAuthEnvRedacted)
+
+	jsonResult := findResultByCommandKind(report, "widgets list", LiveDogfoodTestJSON)
+	require.NotNil(t, jsonResult)
+	require.NotContains(t, jsonResult.OutputSample, secret)
+	require.Contains(t, jsonResult.OutputSample, artifacts.LiveOutputAuthEnvRedacted)
 }
 
 func TestRunLiveDogfoodErrorPathAcceptsExpectedNonZeroExit(t *testing.T) {
@@ -1251,6 +1915,9 @@ func TestLiveDogfoodMutatingLeafDetectionTokenizesCommandNames(t *testing.T) {
 		"request-send-money",
 		"transfer",
 		"set-token",
+		"sync",
+		"rename",
+		"create-folder",
 	} {
 		assert.True(t, isMutatingLeaf(name), "%s should be treated as mutating", name)
 	}
@@ -1276,6 +1943,47 @@ func TestLiveDogfoodCommandMutatesPrefersEndpointMethod(t *testing.T) {
 		Path:        []string{"accounts", "plain-name"},
 		Annotations: map[string]string{"pp:method": "POST"},
 	}))
+	assert.True(t, liveDogfoodCommandMutates(liveDogfoodCommand{
+		Path: []string{"courses", "publish"},
+	}))
+	assert.True(t, liveDogfoodCommandMutates(liveDogfoodCommand{
+		Path: []string{"courses", "publish"},
+		Annotations: map[string]string{
+			"mcp:read-only": "false",
+		},
+	}))
+	assert.False(t, liveDogfoodCommandMutation(liveDogfoodCommand{
+		Path:        []string{"courses", "publish"},
+		Annotations: map[string]string{"pp:method": "GET"},
+	}).unclassified)
+	assert.True(t, liveDogfoodCommandMutation(liveDogfoodCommand{
+		Path: []string{"courses", "publish"},
+	}).unclassified)
+	assert.True(t, liveDogfoodCommandMutates(liveDogfoodCommand{
+		Path: []string{"sync"},
+	}))
+	assert.False(t, liveDogfoodCommandMutation(liveDogfoodCommand{
+		Path: []string{"sync"},
+	}).unclassified)
+}
+
+func TestLiveDogfoodCommandMutatesHonorsLocalWrite(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, liveDogfoodCommandMutates(liveDogfoodCommand{
+		Path: []string{"teach"},
+		Annotations: map[string]string{
+			"pp:method":       "GET",
+			"mcp:local-write": "true",
+		},
+	}))
+	assert.False(t, liveDogfoodCommandMutates(liveDogfoodCommand{
+		Path: []string{"teach"},
+		Annotations: map[string]string{
+			"mcp:read-only":   "true",
+			"mcp:local-write": "true",
+		},
+	}))
 }
 
 func TestHappyPathFileFixtureSkip(t *testing.T) {
@@ -1294,6 +2002,11 @@ func TestHappyPathFileFixtureSkip(t *testing.T) {
 		{
 			name:     "no file flag",
 			args:     []string{"sync", "--limit", "5"},
+			wantSkip: false,
+		},
+		{
+			name:     "boolean csv followed by another flag",
+			args:     []string{"items", "list", "--csv", "--limit", "10"},
 			wantSkip: false,
 		},
 		{
@@ -1366,7 +2079,7 @@ func TestHappyPathFileFixtureSkip(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := happyPathFileFixtureSkip(tc.args, cliDir)
+			got := happyPathFileFixtureSkipForCommand(liveDogfoodCommand{}, tc.args, cliDir)
 			if tc.wantSkip {
 				assert.NotEmpty(t, got, "expected skip reason")
 				if tc.wantPrefix != "" {
@@ -1377,6 +2090,187 @@ func TestHappyPathFileFixtureSkip(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHappyPathFileFixtureSkipDetectsPositionalFiles(t *testing.T) {
+	t.Parallel()
+
+	cliDir := t.TempDir()
+	command := liveDogfoodCommand{
+		Path: []string{"notes", "ingest"},
+		Help: "Usage:\n  cli notes ingest <pdf-or-docx> [flags]\n",
+	}
+
+	got := happyPathFileFixtureSkipForCommand(command, []string{"notes", "ingest", "report.pdf"}, cliDir)
+	assert.Equal(t, "file fixture required: <pdf-or-docx> report.pdf", got)
+
+	existing := filepath.Join(cliDir, "report.pdf")
+	require.NoError(t, os.WriteFile(existing, []byte("fixture"), 0o600))
+	assert.Empty(t, happyPathFileFixtureSkipForCommand(command, []string{"notes", "ingest", "report.pdf"}, cliDir))
+
+	command.Annotations = map[string]string{happyArgsAnnotation: "<pdf-or-docx>=missing.docx"}
+	args, ok := liveDogfoodHappyArgs(command)
+	require.True(t, ok)
+	assert.Equal(t, "file fixture required: <pdf-or-docx> missing.docx",
+		happyPathFileFixtureSkipForCommand(command, args, cliDir))
+
+	for _, name := range []string{"document-id", "doctor-id"} {
+		command.Help = fmt.Sprintf("Usage:\n  cli notes ingest <%s> [flags]\n", name)
+		assert.Empty(t, happyPathFileFixtureSkipForCommand(command,
+			[]string{"notes", "ingest", "doc-123"}, cliDir), name)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "documentID", value: "doc-123"},
+		{name: "user-profile", value: "alice"},
+		{name: "json", value: "{\"title\":\"inline\"}"},
+		{name: "yaml", value: "title: inline"},
+	} {
+		command.Help = fmt.Sprintf("Usage:\n  cli notes ingest <%s> [flags]\n", tc.name)
+		assert.Empty(t, happyPathFileFixtureSkipForCommand(command,
+			[]string{"notes", "ingest", tc.value}, cliDir), tc.name)
+	}
+
+	command.Help = "Usage:\n  cli items get <id> [flags]\n\nFlags:\n      --csv   Output CSV\n"
+	assert.Empty(t, happyPathFileFixtureSkipForCommand(command,
+		[]string{"items", "get", "--csv", "item-123"}, cliDir))
+
+	command.Help = "Usage:\n  cli notes ingest <path> [flags]\n"
+	assert.Empty(t, happyPathFileFixtureSkipForCommand(command,
+		[]string{"notes", "ingest", "/v1/documents"}, cliDir))
+	assert.Equal(t, "file fixture required: <path> /tmp/missing.pdf",
+		happyPathFileFixtureSkipForCommand(command,
+			[]string{"notes", "ingest", "/tmp/missing.pdf"}, cliDir))
+
+	command.Help = "Usage:\n  cli notes ingest <inputFile> [flags]\n\nFlags:\n      --verbose   Show progress\n"
+	assert.Equal(t, "file fixture required: <inputfile> missing.pdf",
+		happyPathFileFixtureSkipForCommand(command,
+			[]string{"notes", "ingest", "--verbose", "missing.pdf"}, cliDir))
+
+	command.Help = "Usage:\n  cli notes ingest [inputFile] [flags]\n\nFlags:\n      --limit int   Maximum records\n"
+	assert.Empty(t, happyPathFileFixtureSkipForCommand(command,
+		[]string{"notes", "ingest", "--limit", "1"}, cliDir))
+
+	command.Help = "Usage:\n  cli notes ingest <pdf-or-docx> [flags]\n\nFlags:\n      --format string   Output format\n"
+	assert.Equal(t, "file fixture required: <pdf-or-docx> missing.pdf",
+		happyPathFileFixtureSkipForCommand(command,
+			[]string{"notes", "ingest", "--format", "csv", "missing.pdf"}, cliDir))
+}
+
+func TestRunLiveDogfoodSkipsMissingPositionalFileFixture(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryPath := filepath.Join(dir, "fixture-pp-cli")
+	script := `#!/bin/sh
+if [ "$1" = "notes" ] && [ "$2" = "ingest" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Ingest a note.
+
+Usage:
+  fixture-pp-cli notes ingest <pdf-or-docx> [flags]
+
+Examples:
+  fixture-pp-cli notes ingest missing.pdf
+
+Flags:
+      --json   Output JSON
+HELP
+  exit 0
+fi
+echo "unexpected invocation: $*" >&2
+exit 99
+`
+	require.NoError(t, os.WriteFile(binaryPath, []byte(script), 0o755))
+
+	results := runLiveDogfoodCommand(liveDogfoodCommand{
+		Path: []string{"notes", "ingest"},
+		Annotations: map[string]string{
+			noErrorPathProbeAnnotation: "true",
+		},
+	}, resolveCtx{
+		binaryPath: binaryPath,
+		cliDir:     dir,
+		cache:      newCompanionCache(),
+		timeout:    5 * time.Second,
+	})
+
+	var happy *LiveDogfoodTestResult
+	var jsonResult *LiveDogfoodTestResult
+	for i := range results {
+		switch results[i].Kind {
+		case LiveDogfoodTestHappy:
+			happy = &results[i]
+		case LiveDogfoodTestJSON:
+			jsonResult = &results[i]
+		}
+	}
+	require.NotNil(t, happy)
+	assert.Equal(t, LiveDogfoodStatusSkip, happy.Status)
+	assert.Equal(t, "file fixture required: <pdf-or-docx> missing.pdf", happy.Reason)
+
+	require.NotNil(t, jsonResult)
+	assert.Equal(t, LiveDogfoodStatusSkip, jsonResult.Status)
+	assert.Equal(t, happy.Reason, jsonResult.Reason)
+}
+
+func TestLiveDogfoodHappyArgsReplacesNegativeExampleValues(t *testing.T) {
+	command := liveDogfoodCommand{
+		Path: []string{"map"},
+		Help: `Usage:
+  cli map [flags]
+
+Examples:
+  cli map --south 34.5 --west -122.1 --north 35.6 --east -121.9
+`,
+		Annotations: map[string]string{
+			happyArgsAnnotation: "--south=34.5;--west=139.0;--north=35.6;--east=140.9",
+		},
+	}
+
+	args, ok := liveDogfoodHappyArgs(command)
+	require.True(t, ok)
+	assert.Equal(t,
+		[]string{"map", "--south", "34.5", "--west", "139.0", "--north", "35.6", "--east", "140.9"},
+		args,
+	)
+
+	command.Annotations[happyArgsAnnotation] = "--west=-122.1"
+	args, ok = liveDogfoodHappyArgs(command)
+	require.True(t, ok)
+	assert.Equal(t, []string{"map", "--south", "34.5", "--west=-122.1", "--north", "35.6", "--east=-121.9"}, args)
+
+	booleanExample := liveDogfoodCommand{
+		Path: []string{"items", "get"},
+		Help: `Usage:
+  cli items get <value> [flags]
+
+Examples:
+  cli items get --verbose -1
+`,
+	}
+	args, ok = liveDogfoodHappyArgs(booleanExample)
+	require.True(t, ok)
+	assert.Equal(t, []string{"items", "get", "--verbose", "-1"}, args)
+
+	valueBeforePositional := liveDogfoodCommand{
+		Path: []string{"items", "get"},
+		Help: `Usage:
+  cli items get <id> [flags]
+
+Examples:
+  cli items get --tags a,b
+`,
+		Annotations: map[string]string{happyArgsAnnotation: "<id>=real-123"},
+	}
+	args, ok = liveDogfoodHappyArgs(valueBeforePositional)
+	require.True(t, ok)
+	assert.Equal(t, []string{"items", "get", "real-123", "--tags", "a,b"}, args)
 }
 
 func TestRunLiveDogfoodHappyPathHandlesShellCommentInExample(t *testing.T) {
@@ -1393,11 +2287,11 @@ func TestRunLiveDogfoodHappyPathHandlesShellCommentInExample(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	happy := findResultByCommandKind(report, "sync", LiveDogfoodTestHappy)
-	require.NotNil(t, happy, "expected sync happy_path result")
+	happy := findResultByCommandKind(report, "status", LiveDogfoodTestHappy)
+	require.NotNil(t, happy, "expected status happy_path result")
 	assert.Equal(t, LiveDogfoodStatusPass, happy.Status,
 		"trailing '# comment' in Cobra Example must not bleed into happy_path argv (reason=%q)", happy.Reason)
-	assert.Equal(t, []string{"sync"}, happy.Args,
+	assert.Equal(t, []string{"status"}, happy.Args,
 		"happy_path argv must contain only the subcommand path, not the comment text")
 }
 
@@ -1416,22 +2310,22 @@ if [ "$1" = "agent-context" ]; then
   cat <<'JSON'
 {
   "commands": [
-    {"name":"sync"}
+    {"name":"status"}
   ]
 }
 JSON
   exit 0
 fi
 
-if [ "$1" = "sync" ] && [ "${2:-}" = "--help" ]; then
+if [ "$1" = "status" ] && [ "${2:-}" = "--help" ]; then
   cat <<'HELP'
-Refresh local cache.
+Show service status.
 
 Usage:
-  fixture-pp-cli sync [flags]
+  fixture-pp-cli status [flags]
 
 Examples:
-  fixture-pp-cli sync                       # full schema + records refresh
+  fixture-pp-cli status                     # include service health
 
 Flags:
       --json    Output JSON
@@ -1439,18 +2333,18 @@ HELP
   exit 0
 fi
 
-if [ "$1" = "sync" ]; then
-  # Anything past 'sync' means the example's trailing comment leaked into
+if [ "$1" = "status" ]; then
+  # Anything past 'status' means the example's trailing comment leaked into
   # argv — fail loudly so the test catches the regression.
   if [ "$#" -gt 1 ] && [ "${2}" != "--json" ]; then
-    echo "unexpected sync args: $*" >&2
+    echo "unexpected status args: $*" >&2
     exit 4
   fi
   if [ "${2:-}" = "--json" ]; then
-    echo '{"synced":true}'
+    echo '{"ok":true}'
     exit 0
   fi
-  echo 'synced'
+  echo 'ok'
   exit 0
 fi
 
@@ -1669,8 +2563,8 @@ if [ "$1" = "agent-context" ]; then
 {
   "commands": [
     {"name":"reports","subcommands":[
-      {"name":"prospects"},
-      {"name":"summary"}
+      {"name":"prospects","annotations":{"pp:method":"GET"}},
+      {"name":"summary","annotations":{"pp:method":"GET"}}
     ]},
     {"name":"events","subcommands":[
       {"name":"list","annotations":{"pp:method":"GET","mcp:read-only":"true"}}
@@ -1843,7 +2737,7 @@ if [ "$1" = "agent-context" ]; then
 {
   "commands": [
     {"name":"reports","subcommands":[
-      {"name":"broken-filter"}
+      {"name":"broken-filter","annotations":{"pp:method":"GET"}}
     ]}
   ]
 }
@@ -1992,12 +2886,23 @@ func TestValidLiveDogfoodJSONOutputAcceptsNDJSON(t *testing.T) {
 	assert.False(t, validLiveDogfoodJSONOutput(""))
 }
 
+func TestValidLiveDogfoodJSONReaderRequiresJSONLBoundaries(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, validLiveDogfoodJSONReader(strings.NewReader(`{"event":"start"}`)))
+	assert.True(t, validLiveDogfoodJSONReader(strings.NewReader("{\"event\":\"start\"}\n{\"event\":\"done\"}\n")))
+	assert.False(t, validLiveDogfoodJSONReader(strings.NewReader(`{"event":"start"}{"event":"done"}`)))
+}
+
 func TestLiveDogfoodUnavailableForRunnerDoesNotHideNotFound(t *testing.T) {
 	t.Parallel()
 
 	assert.True(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{stderr: "HTTP 403 permission denied"}))
+	assert.False(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{exitCode: 1, stderr: "HTTP 403 permission denied"}))
+	assert.False(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{exitCode: 1, stderr: `HTTP 401: {"error":"Couldn't authenticate you"}`}))
 	assert.True(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{stderr: "your credentials are valid but lack access"}))
 	assert.True(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{stderr: `HTTP 401: {"error":"Couldn't authenticate you"}`}))
+	assert.True(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{stderr: `HTTP 401: {"code":124,"message":"Invalid access token."}`}))
 	assert.False(t, liveDogfoodUnavailableForRunner(liveDogfoodRun{stderr: "HTTP 404 NotFound"}))
 }
 
@@ -2024,8 +2929,23 @@ func TestLiveDogfoodAuth401OutputMatchesGooglePhrases(t *testing.T) {
 			want: true,
 		},
 		{
+			name:   "invalid access token",
+			output: `Error: GET /users/me returned HTTP 401: {"code":124,"message":"Invalid access token."}`,
+			want:   true,
+		},
+		{
+			name:   "bare unauthorized",
+			output: `Error: GET /users/me returned HTTP 401: {"error":"Unauthorized"}`,
+			want:   true,
+		},
+		{
 			name:   "non 401",
 			output: `Error: GET /widgets returned HTTP 404: {"error":"not found"}`,
+			want:   false,
+		},
+		{
+			name:   "404 with auth-ish wording",
+			output: `Error: GET /widgets returned HTTP 404: {"error":"invalid access token"}`,
 			want:   false,
 		},
 	}
@@ -2035,6 +2955,72 @@ func TestLiveDogfoodAuth401OutputMatchesGooglePhrases(t *testing.T) {
 			t.Parallel()
 
 			assert.Equal(t, tt.want, liveDogfoodAuth401Output(strings.ToLower(tt.output)))
+		})
+	}
+}
+
+func TestLiveDogfoodAuth401TypedExitCode(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		run            liveDogfoodRun
+		wantAuth401    bool
+		wantRunnerSkip bool
+	}{
+		{
+			name: "typed auth exit with unrecognized vendor wording",
+			run: liveDogfoodRun{
+				exitCode: liveDogfoodAuthExitCode,
+				stderr:   `Error: GET /users/me returned HTTP 401: {"code":9999,"message":"Nope."}`,
+			},
+			wantAuth401:    true,
+			wantRunnerSkip: true,
+		},
+		{
+			name: "typed auth exit without a 401",
+			run: liveDogfoodRun{
+				exitCode: liveDogfoodAuthExitCode,
+				stderr:   `Error: no credentials configured`,
+			},
+			wantAuth401:    false,
+			wantRunnerSkip: false,
+		},
+		{
+			name: "typed auth exit with auth wording on a non-401",
+			run: liveDogfoodRun{
+				exitCode: liveDogfoodAuthExitCode,
+				stderr:   `Error: GET /users/me returned HTTP 404: {"message":"Invalid access token."}`,
+			},
+			wantAuth401:    false,
+			wantRunnerSkip: false,
+		},
+		{
+			name: "unrecognized wording on a generic failure exit",
+			run: liveDogfoodRun{
+				exitCode: 1,
+				stderr:   `Error: GET /users/me returned HTTP 401: {"code":9999,"message":"Nope."}`,
+			},
+			wantAuth401:    false,
+			wantRunnerSkip: false,
+		},
+		{
+			name: "recognized wording on a generic failure exit",
+			run: liveDogfoodRun{
+				exitCode: 1,
+				stderr:   `Error: GET /users/me returned HTTP 401: {"code":124,"message":"Invalid access token."}`,
+			},
+			wantAuth401:    true,
+			wantRunnerSkip: false,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.wantAuth401, liveDogfoodAuth401(tt.run))
+			assert.Equal(t, tt.wantRunnerSkip, liveDogfoodUnavailableForRunner(tt.run))
 		})
 	}
 }
@@ -2157,7 +3143,7 @@ func TestRunLiveDogfoodSkipsDestructiveByDefault(t *testing.T) {
 			destructiveSkips++
 		}
 	}
-	assert.Equal(t, 4, destructiveSkips)
+	assert.Equal(t, 5, destructiveSkips)
 
 	widgetsHelp := findResultByCommandKind(report, "widgets list", LiveDogfoodTestHelp)
 	require.NotNil(t, widgetsHelp)
@@ -2458,6 +3444,336 @@ func TestFinalizeLiveDogfoodReportVerdictGate(t *testing.T) {
 	}
 }
 
+func TestFinalizeLiveDogfoodReportTracksUnverifiedCoverage(t *testing.T) {
+	report := &LiveDogfoodReport{
+		Level:   "full",
+		Verdict: "PASS",
+		Tests: []LiveDogfoodTestResult{
+			{Status: LiveDogfoodStatusPass, Kind: LiveDogfoodTestHappy, Args: []string{"widgets", "list"}},
+			{Status: LiveDogfoodStatusFail},
+			{Status: LiveDogfoodStatusUnverified, Reason: reasonUnverifiedNeedsAccess},
+			{Status: LiveDogfoodStatusSkip, Reason: reasonRequiredParamFixture},
+		},
+	}
+
+	finalizeLiveDogfoodReport(report, "")
+
+	assert.Equal(t, 2, report.MatrixSize)
+	assert.Equal(t, 1, report.Passed)
+	assert.Equal(t, 1, report.Failed)
+	assert.Equal(t, 2, report.Skipped)
+	assert.Equal(t, 2, report.Unverified)
+	assert.Equal(t, 50.0, report.PassRate)
+}
+
+func TestFinalizeLiveDogfoodCoverageReportsHollowNovelFeatures(t *testing.T) {
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		NovelFeatures: []NovelFeature{{Name: "Digest", Command: "digest"}},
+	}, researchDir))
+
+	report := &LiveDogfoodReport{
+		Commands: []string{"digest"},
+		Tests: []LiveDogfoodTestResult{
+			{Command: "digest", Kind: LiveDogfoodTestHelp, Status: LiveDogfoodStatusPass},
+			{Command: "digest", Kind: LiveDogfoodTestHappy, Status: LiveDogfoodStatusSkip, Reason: reasonRequiredParamFixture},
+		},
+	}
+
+	finalizeLiveDogfoodCoverage(report, researchDir, liveDogfoodProofContext{})
+
+	assert.True(t, report.CoverageHollow)
+	assert.Equal(t, []string{"digest"}, report.HollowFeatures)
+}
+
+func TestFinalizeLiveDogfoodCoverageDoesNotCountDryRunAsExecution(t *testing.T) {
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		NovelFeatures: []NovelFeature{{Name: "Digest", Command: "digest"}},
+	}, researchDir))
+
+	report := &LiveDogfoodReport{
+		Commands: []string{"digest"},
+		Tests: []LiveDogfoodTestResult{
+			{Command: "digest", Kind: LiveDogfoodTestHappy, Status: LiveDogfoodStatusPass, Args: []string{"digest", "--dry-run"}},
+		},
+	}
+
+	finalizeLiveDogfoodCoverage(report, researchDir, liveDogfoodProofContext{})
+
+	assert.True(t, report.CoverageHollow)
+	assert.Equal(t, []string{"digest"}, report.HollowFeatures)
+}
+
+func TestFinalizeLiveDogfoodCoverageRecognizesLiveNovelFeatureExecution(t *testing.T) {
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		NovelFeatures: []NovelFeature{{Name: "Digest", Command: "digest"}},
+	}, researchDir))
+
+	report := &LiveDogfoodReport{
+		Commands: []string{"digest"},
+		Tests: []LiveDogfoodTestResult{
+			{Command: "digest", Kind: LiveDogfoodTestHappy, Status: LiveDogfoodStatusPass, Args: []string{"digest"}},
+		},
+	}
+
+	finalizeLiveDogfoodCoverage(report, researchDir, liveDogfoodProofContext{})
+
+	assert.False(t, report.CoverageHollow)
+	assert.Empty(t, report.HollowFeatures)
+	require.NotNil(t, report.NovelFeaturesChecked)
+	assert.Equal(t, 1, *report.NovelFeaturesChecked)
+	assert.False(t, report.NovelFeatureCoverageSkipped)
+}
+
+func TestFinalizeLiveDogfoodCoverageWithoutResearchDirDoesNotFail(t *testing.T) {
+	report := &LiveDogfoodReport{Verdict: "PASS", Commands: []string{"digest"}}
+	finalizeLiveDogfoodCoverage(report, "  ", liveDogfoodProofContext{})
+	finalizeLiveDogfoodCoverage(nil, t.TempDir(), liveDogfoodProofContext{})
+
+	assert.Equal(t, "PASS", report.Verdict)
+	assert.Nil(t, report.NovelFeaturesChecked)
+	assert.False(t, report.NovelFeatureCoverageSkipped)
+	assert.False(t, report.CoverageHollow)
+}
+
+func TestFinalizeLiveDogfoodCoverageFallsBackToParentResearch(t *testing.T) {
+	runDir := t.TempDir()
+	researchSubdir := filepath.Join(runDir, "research")
+	require.NoError(t, os.MkdirAll(researchSubdir, 0o755))
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		NovelFeatures: []NovelFeature{{Name: "Digest", Command: "digest"}},
+	}, runDir))
+
+	report := &LiveDogfoodReport{
+		Verdict:  "PASS",
+		Commands: []string{"digest"},
+		Tests: []LiveDogfoodTestResult{
+			{Command: "digest", Kind: LiveDogfoodTestHelp, Status: LiveDogfoodStatusPass},
+		},
+	}
+
+	finalizeLiveDogfoodCoverage(report, researchSubdir, liveDogfoodProofContext{})
+
+	assert.Equal(t, "PASS", report.Verdict)
+	assert.True(t, report.CoverageHollow)
+	assert.Equal(t, []string{"digest"}, report.HollowFeatures)
+	require.NotNil(t, report.NovelFeaturesChecked)
+	assert.Equal(t, 1, *report.NovelFeaturesChecked)
+	assert.False(t, report.NovelFeatureCoverageSkipped)
+	assert.Empty(t, report.ResearchLoadError)
+}
+
+func TestFinalizeLiveDogfoodCoverageMissingResearchDoesNotPass(t *testing.T) {
+	runDir := t.TempDir()
+	researchSubdir := filepath.Join(runDir, "research")
+	require.NoError(t, os.MkdirAll(researchSubdir, 0o755))
+
+	report := &LiveDogfoodReport{
+		Verdict:  "PASS",
+		Commands: []string{"digest"},
+		Tests: []LiveDogfoodTestResult{
+			{Command: "digest", Kind: LiveDogfoodTestHelp, Status: LiveDogfoodStatusPass},
+		},
+	}
+
+	finalizeLiveDogfoodCoverage(report, researchSubdir, liveDogfoodProofContext{})
+
+	assert.Equal(t, DogfoodVerdictFail, report.Verdict)
+	assert.False(t, report.CoverageHollow)
+	assert.Empty(t, report.HollowFeatures)
+	assert.Nil(t, report.NovelFeaturesChecked)
+	assert.True(t, report.NovelFeatureCoverageSkipped)
+	assert.Contains(t, report.ResearchLoadError, "research.json not found")
+	assert.Contains(t, report.ResearchLoadError, researchSubdir)
+	require.NotEmpty(t, report.Tests)
+	last := report.Tests[len(report.Tests)-1]
+	assert.Equal(t, LiveDogfoodStatusFail, last.Status)
+	assert.Equal(t, "novel-feature-coverage", last.Command)
+}
+
+func TestFinalizeLiveDogfoodCoverageUnparseableResearchDoesNotUseParent(t *testing.T) {
+	runDir := t.TempDir()
+	researchSubdir := filepath.Join(runDir, "research")
+	require.NoError(t, os.MkdirAll(researchSubdir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(researchSubdir, "research.json"), []byte("{"), 0o644))
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		NovelFeatures: []NovelFeature{{Name: "Digest", Command: "digest"}},
+	}, runDir))
+
+	report := &LiveDogfoodReport{
+		Verdict:  "PASS",
+		Commands: []string{"digest"},
+		Tests: []LiveDogfoodTestResult{
+			{Command: "digest", Kind: LiveDogfoodTestHelp, Status: LiveDogfoodStatusPass},
+		},
+	}
+
+	finalizeLiveDogfoodCoverage(report, researchSubdir, liveDogfoodProofContext{})
+
+	assert.Equal(t, DogfoodVerdictFail, report.Verdict)
+	assert.False(t, report.CoverageHollow, "unparseable research.json must not fall back to a parent that would flag hollow coverage")
+	assert.Empty(t, report.HollowFeatures)
+	assert.Nil(t, report.NovelFeaturesChecked)
+	assert.True(t, report.NovelFeatureCoverageSkipped)
+	assert.Contains(t, report.ResearchLoadError, researchSubdir)
+	assert.NotContains(t, report.ResearchLoadError, "not found in")
+}
+
+func TestFinalizeLiveDogfoodCoverageEmptyNovelFeaturesStillRuns(t *testing.T) {
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{APIName: "demo"}, researchDir))
+
+	report := &LiveDogfoodReport{Verdict: "PASS", Commands: []string{"digest"}}
+	finalizeLiveDogfoodCoverage(report, researchDir, liveDogfoodProofContext{})
+
+	assert.Equal(t, "PASS", report.Verdict)
+	assert.False(t, report.CoverageHollow)
+	assert.False(t, report.NovelFeatureCoverageSkipped)
+	require.NotNil(t, report.NovelFeaturesChecked)
+	assert.Equal(t, 0, *report.NovelFeaturesChecked)
+}
+
+func TestLoadResearchNearDir(t *testing.T) {
+	t.Run("reads the given directory", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, writeResearchJSON(&ResearchResult{
+			NovelFeatures: []NovelFeature{{Command: "digest"}},
+		}, dir))
+		got, err := loadResearchNearDir(dir)
+		require.NoError(t, err)
+		require.Len(t, got.NovelFeatures, 1)
+	})
+
+	t.Run("falls back one parent when the file is absent", func(t *testing.T) {
+		runDir := t.TempDir()
+		sub := filepath.Join(runDir, "research")
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		require.NoError(t, writeResearchJSON(&ResearchResult{
+			NovelFeatures: []NovelFeature{{Command: "digest"}},
+		}, runDir))
+		got, err := loadResearchNearDir(sub)
+		require.NoError(t, err)
+		require.Len(t, got.NovelFeatures, 1)
+	})
+
+	t.Run("missing file and missing parent", func(t *testing.T) {
+		runDir := t.TempDir()
+		sub := filepath.Join(runDir, "research")
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		_, err := loadResearchNearDir(sub)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+		assert.Contains(t, err.Error(), sub)
+	})
+
+	t.Run("unparseable file does not fall back", func(t *testing.T) {
+		runDir := t.TempDir()
+		sub := filepath.Join(runDir, "research")
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(sub, "research.json"), []byte("{"), 0o644))
+		require.NoError(t, writeResearchJSON(&ResearchResult{
+			NovelFeatures: []NovelFeature{{Command: "digest"}},
+		}, runDir))
+		_, err := loadResearchNearDir(sub)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), sub)
+		assert.NotContains(t, err.Error(), "not found")
+	})
+
+	t.Run("unparseable parent when the file is absent", func(t *testing.T) {
+		runDir := t.TempDir()
+		sub := filepath.Join(runDir, "research")
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(runDir, "research.json"), []byte("{"), 0o644))
+		_, err := loadResearchNearDir(sub)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), runDir)
+	})
+
+	t.Run("empty directory", func(t *testing.T) {
+		_, err := loadResearchNearDir("  ")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty")
+	})
+
+	t.Run("does not walk above the relative root", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		_, err := loadResearchNearDir(".")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+		assert.NotContains(t, err.Error(), "loading")
+	})
+}
+
+func TestWriteLiveDogfoodAcceptanceRecordsNovelFeatureCoverage(t *testing.T) {
+	cliDir := t.TempDir()
+	require.NoError(t, WriteCLIManifest(cliDir, CLIManifest{
+		SchemaVersion: 1,
+		APIName:       "demo",
+		CLIName:       "demo-pp-cli",
+		RunID:         "run-1",
+		AuthType:      "none",
+	}))
+	runDir := t.TempDir()
+	proofsDir := filepath.Join(runDir, "proofs")
+	markerPath := filepath.Join(proofsDir, Phase5AcceptanceFilename)
+	checked := 1
+	report := &LiveDogfoodReport{
+		Verdict:              "PASS",
+		Level:                "full",
+		MatrixSize:           1,
+		Passed:               1,
+		CoverageHollow:       true,
+		HollowFeatures:       []string{"digest"},
+		NovelFeaturesChecked: &checked,
+	}
+	err := writeLiveDogfoodAcceptance(LiveDogfoodOptions{
+		CLIDir:              cliDir,
+		WriteAcceptancePath: markerPath,
+	}, report, SourceFingerprint{Digest: "abc", Files: map[string]string{"go.mod": "abc"}})
+	require.NoError(t, err)
+
+	data, err := os.ReadFile(markerPath)
+	require.NoError(t, err)
+	var marker Phase5GateMarker
+	require.NoError(t, json.Unmarshal(data, &marker))
+	assert.Equal(t, "pass", marker.Status)
+	require.NotNil(t, marker.NovelFeaturesChecked)
+	assert.Equal(t, 1, *marker.NovelFeaturesChecked)
+	assert.False(t, marker.NovelFeatureCoverageSkipped)
+
+	failed := &LiveDogfoodReport{
+		Verdict:                     DogfoodVerdictFail,
+		Level:                       "full",
+		MatrixSize:                  1,
+		Passed:                      0,
+		Failed:                      1,
+		NovelFeatureCoverageSkipped: true,
+		ResearchLoadError:           "novel-feature coverage skipped: research.json not found",
+		Tests: []LiveDogfoodTestResult{{
+			Command: "novel-feature-coverage",
+			Kind:    LiveDogfoodTestHappy,
+			Status:  LiveDogfoodStatusFail,
+			Reason:  "novel-feature coverage skipped: research.json not found",
+		}},
+	}
+	failPath := filepath.Join(proofsDir, "fail-"+Phase5AcceptanceFilename)
+	err = writeLiveDogfoodAcceptance(LiveDogfoodOptions{
+		CLIDir:              cliDir,
+		WriteAcceptancePath: failPath,
+	}, failed, SourceFingerprint{Digest: "abc", Files: map[string]string{"go.mod": "abc"}})
+	require.NoError(t, err)
+	failData, err := os.ReadFile(failPath)
+	require.NoError(t, err)
+	var failMarker Phase5GateMarker
+	require.NoError(t, json.Unmarshal(failData, &failMarker))
+	assert.Equal(t, "fail", failMarker.Status)
+	assert.True(t, failMarker.NovelFeatureCoverageSkipped)
+	assert.Nil(t, failMarker.NovelFeaturesChecked)
+}
+
 func TestLiveDogfoodQuickCommandsSamplesAcrossFamilies(t *testing.T) {
 	commands := []liveDogfoodCommand{
 		{Path: []string{"across-admins"}},
@@ -2659,6 +3975,8 @@ func TestRunLiveDogfoodSkipsFeatureAbsentNotFound(t *testing.T) {
 	require.NotNil(t, jsonResult)
 	assert.Equal(t, LiveDogfoodStatusSkip, jsonResult.Status)
 	assert.Equal(t, "blocked-fixture: feature absent for runner credentials", jsonResult.Reason)
+	assert.Equal(t, happy.OutputSample, jsonResult.OutputSample)
+	assert.NotEmpty(t, jsonResult.OutputSample, "the skipped JSON row must retain the live API evidence")
 }
 
 func TestRunLiveDogfoodSkipsPPInteractiveAnnotation(t *testing.T) {
@@ -2924,6 +4242,7 @@ func TestResolveCommandPositionalsSkipPaths(t *testing.T) {
 	_, skipped, reason, _ := resolveCommandPositionals(cmd, []string{"widgets", "search", "x"}, 0, ctx)
 	assert.True(t, skipped)
 	assert.Contains(t, reason, "non-id positional")
+	assert.Contains(t, reason, happyArgsFixtureHint)
 
 	// id-shape positional (bare `id`) but no companion → skip.
 	cmd = liveDogfoodCommand{
@@ -2933,6 +4252,7 @@ func TestResolveCommandPositionalsSkipPaths(t *testing.T) {
 	_, skipped, reason, _ = resolveCommandPositionals(cmd, []string{"widgets", "get", "x"}, 0, ctx)
 	assert.True(t, skipped)
 	assert.Contains(t, reason, "no list companion")
+	assert.Contains(t, reason, happyArgsFixtureHint)
 
 	// camelCase id-shape positional (movieId) but no companion → skip.
 	cmd = liveDogfoodCommand{
@@ -2948,8 +4268,32 @@ func TestResolveCommandPositionalsSkipPaths(t *testing.T) {
 		Path: []string{"get"},
 		Help: "Usage:\n  cli get <id> <name> [flags]\n",
 	}
-	_, skipped, _, _ = resolveCommandPositionals(cmd, []string{"get", "x", "y"}, 0, ctx)
+	_, skipped, reason, _ = resolveCommandPositionals(cmd, []string{"get", "x", "y"}, 0, ctx)
 	assert.True(t, skipped)
+	assert.Contains(t, reason, "fewer segments than placeholders")
+	assert.Contains(t, reason, happyArgsFixtureHint)
+
+	// A top-level command with one positional is valid. Without an explicit
+	// fixture it still skips because no real ID source is available, but the
+	// reason must come from fixture resolution rather than a false path-depth
+	// rejection.
+	cmd = liveDogfoodCommand{
+		Path: []string{"last-bus"},
+		Help: "Usage:\n  cli last-bus <stop> [flags]\n",
+	}
+	_, skipped, reason, _ = resolveCommandPositionals(cmd, []string{"last-bus", "example-stop"}, 0, ctx)
+	assert.True(t, skipped)
+	assert.NotContains(t, reason, "fewer segments than placeholders")
+	assert.Contains(t, reason, happyArgsFixtureHint)
+
+	// A positional pp:happy-args fixture makes the same top-level command
+	// runnable without a companion lookup.
+	cmd.Annotations = map[string]string{happyArgsAnnotation: "stop=Śrem"}
+	args, ok := liveDogfoodHappyArgs(cmd)
+	require.True(t, ok)
+	args, skipped, reason, _ = resolveCommandPositionals(cmd, args, 1, ctx)
+	assert.False(t, skipped, reason)
+	assert.Equal(t, []string{"last-bus", "Śrem"}, args)
 }
 
 func TestResolveCommandPositionalsMixedStoreAndCompanionSourceIsUntagged(t *testing.T) {
@@ -3128,6 +4472,149 @@ func TestAppendDryRunArg(t *testing.T) {
 	})
 }
 
+func TestAppendJSONArgDoesNotOverrideExplicitOutputMode(t *testing.T) {
+	assert.Equal(t, []string{"items", "list", "--csv"}, appendJSONArg([]string{"items", "list", "--csv"}))
+	assert.Equal(t, []string{"items", "list", "--quiet"}, appendJSONArg([]string{"items", "list", "--quiet"}))
+	assert.Equal(t, []string{"items", "list", "--agent"}, appendJSONArg([]string{"items", "list", "--agent"}))
+	assert.Equal(t, []string{"items", "list", "--format", "csv", "--json"}, appendJSONArg([]string{"items", "list", "--format", "csv"}))
+	assert.Equal(t, []string{"export", "items", "--output", "data.jsonl"}, appendJSONArg([]string{"export", "items", "--output", "data.jsonl"}))
+	assert.Equal(t, []string{"export", "items", "--format", "jsonl", "--json"},
+		appendJSONArg(removeNonJSONOutputModes([]string{"export", "items", "--format", "jsonl", "--output", "data.jsonl"})))
+	assert.Equal(t, []string{"items", "list", "--csv=false", "--json"}, appendJSONArg([]string{"items", "list", "--csv=false"}))
+	assert.Equal(t, []string{"items", "list", "--json=false", "--json"}, appendJSONArg([]string{"items", "list", "--json=false"}))
+	assert.Equal(t, []string{"items", "list", "--json"}, appendJSONArg([]string{"items", "list", "--json"}))
+	assert.Equal(t, []string{"items", "list", "--json", "--csv"}, appendJSONArg([]string{"items", "list", "--json", "--csv"}))
+	assert.Equal(t, []string{"items", "list", "--json", "--", "-122.1"}, appendJSONArg([]string{"items", "list", "--", "-122.1"}))
+}
+
+func TestProtectLiveDogfoodNegativeNumericPositionals(t *testing.T) {
+	args := []string{"map", "--verbose", "-122.1", "--json"}
+	assert.Equal(t,
+		[]string{"map", "--verbose", "--json", "--", "-122.1"},
+		protectLiveDogfoodNegativeNumericPositionals(args, []string{"map"}, 1, nil, nil),
+	)
+	assert.Equal(t, []string{"map", "--west", "-122.1"},
+		protectLiveDogfoodNegativeNumericPositionals([]string{"map", "--west", "-122.1"}, []string{"map"}, 0, nil, nil),
+	)
+
+	valueFlags := map[string]struct{}{"west": {}}
+	normalized := normalizeLiveDogfoodNegativeNumericArgs(
+		[]string{"map", "--west", "-122.1"}, []string{"map"}, 1, valueFlags)
+	assert.Equal(t, []string{"map", "--west=-122.1"}, normalized)
+	assert.Equal(t, normalized,
+		protectLiveDogfoodNegativeNumericPositionals(normalized, []string{"map"}, 1, valueFlags, nil),
+	)
+	ambiguous := []string{"forecast", "--units", "metric", "-122.3"}
+	assert.Equal(t, ambiguous,
+		protectLiveDogfoodNegativeNumericPositionals(ambiguous, []string{"forecast"}, 2, nil, nil))
+	assert.Equal(t,
+		[]string{"forecast", "--verbose", "--", "city", "-122.3"},
+		protectLiveDogfoodNegativeNumericPositionals(
+			[]string{"forecast", "--verbose", "city", "-122.3"}, []string{"forecast"}, 2, nil,
+			map[string]struct{}{"verbose": {}}))
+}
+
+func TestHasExplicitNonJSONOutputMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "csv", args: []string{"items", "list", "--csv"}, want: true},
+		{name: "plain", args: []string{"items", "list", "--plain"}, want: true},
+		{name: "quiet", args: []string{"items", "list", "--quiet"}, want: true},
+		{name: "json", args: []string{"items", "list", "--json"}, want: false},
+		{name: "agent", args: []string{"items", "list", "--agent"}, want: false},
+		{name: "domain format flag", args: []string{"items", "list", "--format", "csv"}, want: false},
+		{name: "output destination", args: []string{"export", "items", "--output", "data.jsonl"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, hasExplicitNonJSONOutputMode(tc.args))
+		})
+	}
+}
+
+func TestLiveDogfoodFlagValueNames(t *testing.T) {
+	help := `Flags:
+	      --west float   Western longitude
+	      --verbose      Show progress
+	      --format string Output format
+      --resources strings Resource names
+`
+	valueFlags := liveDogfoodFlagValueNames(help)
+	assert.Contains(t, valueFlags, "west")
+	assert.Contains(t, valueFlags, "format")
+	assert.Contains(t, valueFlags, "resources")
+	assert.NotContains(t, valueFlags, "verbose")
+}
+
+func TestRunLiveDogfoodRunsJSONProbeWithoutConflictingOutputMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryPath := filepath.Join(dir, "fixture-pp-cli")
+	script := `#!/bin/sh
+if [ "$1" = "items" ] && [ "$2" = "list" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+List items.
+
+Usage:
+  fixture-pp-cli items list [flags]
+
+Examples:
+  fixture-pp-cli items list --csv
+
+Flags:
+      --csv     Output CSV
+      --json    Output JSON
+HELP
+  exit 0
+fi
+if [ "$1" = "items" ] && [ "$2" = "list" ] && [ "${3:-}" = "--csv" ]; then
+  echo 'id,name'
+  exit 0
+fi
+if [ "$1" = "items" ] && [ "$2" = "list" ] && [ "${3:-}" = "--json" ]; then
+  echo '{"items":[]}'
+  exit 0
+fi
+echo "unexpected args: $*" >&2
+exit 99
+`
+	require.NoError(t, os.WriteFile(binaryPath, []byte(script), 0o755))
+
+	command := liveDogfoodCommand{
+		Path: []string{"items", "list"},
+		Annotations: map[string]string{
+			"pp:method": "GET",
+		},
+	}
+	results := runLiveDogfoodCommand(command, resolveCtx{
+		binaryPath: binaryPath,
+		cliDir:     dir,
+		cache:      newCompanionCache(),
+		timeout:    5 * time.Second,
+	})
+
+	var happy, jsonResult *LiveDogfoodTestResult
+	for i := range results {
+		result := &results[i]
+		switch result.Kind {
+		case LiveDogfoodTestHappy:
+			happy = result
+		case LiveDogfoodTestJSON:
+			jsonResult = result
+		}
+	}
+	require.NotNil(t, happy)
+	assert.Equal(t, LiveDogfoodStatusPass, happy.Status, happy.Reason)
+	require.NotNil(t, jsonResult)
+	assert.Equal(t, LiveDogfoodStatusPass, jsonResult.Status, jsonResult.Reason)
+	assert.Equal(t, []string{"items", "list", "--json"}, jsonResult.Args)
+}
+
 func TestCommandSupportsDryRun(t *testing.T) {
 	tests := []struct {
 		name string
@@ -3214,9 +4701,9 @@ if [ "$1" = "agent-context" ]; then
 {
   "commands": [
     {"name":"widgets","subcommands":[
-      {"name":"list"},
-      {"name":"get"},
-      {"name":"broken"}
+      {"name":"list","annotations":{"pp:method":"GET"}},
+      {"name":"get","annotations":{"pp:method":"GET"}},
+      {"name":"broken","annotations":{"pp:method":"GET"}}
     ]},
     {"name":"completion","subcommands":[{"name":"bash"}]}
   ]
@@ -3274,6 +4761,9 @@ HELP
 fi
 
 if [ "$1" = "widgets" ] && [ "$2" = "list" ]; then
+  if [ -n "${PP_TEST_AUTH_SECRET:-}" ]; then
+    printf 'auth=%s\n' "$PP_TEST_AUTH_SECRET" >&2
+  fi
   if [ "${3:-}" = "--json" ]; then
     echo '{"results":[{"id":"123"}]}'
     exit 0
@@ -3509,7 +4999,7 @@ exit 99
 	return dir, binaryName
 }
 
-func writeLiveDogfoodLargeJSONFixture(t *testing.T) (dir string, binaryName string) {
+func writeLiveDogfoodLargeJSONFixture(t *testing.T, exitCode int) (dir string, binaryName string) {
 	t.Helper()
 
 	dir = t.TempDir()
@@ -3517,6 +5007,10 @@ func writeLiveDogfoodLargeJSONFixture(t *testing.T) (dir string, binaryName stri
 	writeTestManifestForLiveDogfood(t, dir)
 
 	binPath := filepath.Join(dir, binaryName)
+	prefix := `{"id":"first","name":"Jane Doe"}` + "\n" + `{"data":"`
+	if exitCode != 0 {
+		prefix = `{"verdict":"NO-GO","id":"first","name":"Jane Doe","data":"`
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 set -u
 
@@ -3524,7 +5018,7 @@ if [ "$1" = "agent-context" ]; then
   cat <<'JSON'
 {
   "commands": [
-    {"name":"widgets","subcommands":[{"name":"large"}]}
+    {"name":"widgets","subcommands":[{"name":"large","annotations":{"pp:method":"GET","pp:typed-exit-codes":"0,2"}}]}
   ]
 }
 JSON
@@ -3549,11 +5043,10 @@ fi
 
 if [ "$1" = "widgets" ] && [ "$2" = "large" ]; then
   if [ "${3:-}" = "--json" ]; then
-    printf '{"id":"first"}\n'
-    printf '{"data":"'
+    printf '%s'
     head -c %d /dev/zero | tr '\0' 'x'
     printf '"}\n'
-    exit 0
+    exit %d
   fi
   echo 'large widgets'
   exit 0
@@ -3561,8 +5054,160 @@ fi
 
 echo "unexpected args: $*" >&2
 exit 99
-`, liveDogfoodMaxOutputBytes+1024)
+`, prefix, liveDogfoodMaxOutputBytes+1024, exitCode)
 	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+	return dir, binaryName
+}
+
+func writeLiveDogfoodUnsynthesizableBodyFixture(t *testing.T, happyArgs bool) (dir string, binaryName string) {
+	t.Helper()
+
+	dir = t.TempDir()
+	binaryName = "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	specHappyArgs := ""
+	if happyArgs {
+		specHappyArgs = "        happy_args: \"--dry-run=true\"\n"
+	}
+	spec := fmt.Sprintf(`name: body-fixture
+version: "0.1.0"
+base_url: "https://api.example.com"
+auth:
+  type: none
+config:
+  format: toml
+  path: "~/.config/body-fixture/config.toml"
+resources:
+  widgets:
+    description: "Manage widgets"
+    endpoints:
+      create:
+        method: POST
+        path: "/widgets"
+        description: "Create a widget"
+%s        body:
+          - name: payload
+            type: object
+            required: true
+        response:
+          type: object
+`, specHappyArgs)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "spec.yaml"), []byte(spec), 0o644))
+
+	annotation := ""
+	if happyArgs {
+		annotation = `,"pp:happy-args":"--dry-run=true"`
+	}
+
+	binPath := filepath.Join(dir, binaryName)
+	script := fmt.Sprintf(`#!/bin/sh
+set -u
+
+if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{
+  "commands": [
+    {"name":"widgets","subcommands":[
+      {"name":"create","annotations":{"pp:endpoint":"widgets.create","pp:method":"POST","pp:path":"/widgets"%s}}
+    ]}
+  ]
+}
+JSON
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "create" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Create a widget.
+
+Usage:
+  fixture-pp-cli widgets create [flags]
+
+Examples:
+  fixture-pp-cli widgets create --dry-run
+
+Flags:
+      --json    Output JSON
+
+Global Flags:
+      --dry-run  Preview without sending
+HELP
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "create" ]; then
+  case " $* " in
+    *" --dry-run "*) echo '{"action":"post","status":0,"success":false,"dry_run":true}' ;;
+    *" --json "*) echo '{"ok":true}' ;;
+    *) echo 'dry-run' ;;
+  esac
+  exit 0
+fi
+
+echo "unexpected args: $*" >&2
+exit 99
+`, annotation)
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+	return dir, binaryName
+}
+
+func writeLiveDogfoodStdinFixture(t *testing.T, happyStdin string) (dir string, binaryName string) {
+	t.Helper()
+
+	dir = t.TempDir()
+	binaryName = "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	annotation := ""
+	if happyStdin != "" {
+		annotation = fmt.Sprintf(`,"pp:happy-stdin":%q`, happyStdin)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+set -u
+
+if [ "${1:-}" = "agent-context" ]; then
+  cat <<'JSON'
+{
+  "commands": [
+    {"name":"widgets","subcommands":[
+      {"name":"inspect","annotations":{"pp:endpoint":"widgets.inspect","pp:method":"POST","pp:path":"/widgets/inspect"%s}}
+    ]}
+  ]
+}
+JSON
+  exit 0
+fi
+
+if [ "${1:-}" = "widgets" ] && [ "${2:-}" = "inspect" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Inspect widgets.
+
+Usage:
+  fixture-pp-cli widgets inspect [flags]
+
+Examples:
+  fixture-pp-cli widgets inspect --stdin
+
+Flags:
+      --json    Output JSON
+      --stdin   Read request body from stdin
+HELP
+  exit 0
+fi
+
+if [ "${1:-}" = "widgets" ] && [ "${2:-}" = "inspect" ]; then
+  input=$(cat)
+  if [ "$input" != '{"name":"synthetic"}' ]; then
+    echo "unexpected stdin: $input" >&2
+    exit 99
+  fi
+  echo '{"ok":true}'
+  exit 0
+fi
+
+echo "unexpected args: $*" >&2
+exit 99
+`, annotation)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, binaryName), []byte(script), 0o755))
 	return dir, binaryName
 }
 
@@ -3694,7 +5339,7 @@ if [ "$1" = "agent-context" ]; then
 {
   "commands": [
     {"name":"api-keys","subcommands":[
-      {"name":"refresh","annotations":{"pp:endpoint":"api-keys.keys-refresh"}}
+      {"name":"refresh","annotations":{"pp:endpoint":"api-keys.keys-refresh","pp:method":"POST"}}
     ]},
     {"name":"widgets","subcommands":[
       {"name":"list"}
@@ -4064,7 +5709,8 @@ Examples:
   fixture-pp-cli projects tasks update P1 T7
 
 Flags:
-      --json    Output JSON
+      --json      Output JSON
+      --dry-run   Show request without sending
 HELP
   exit 0
 fi
@@ -4075,6 +5721,16 @@ if [ "$1" = "projects" ] && [ "$2" = "tasks" ] && [ "${3:-}" = "update" ]; then
   if [ "${4:-}" = "__printing_press_invalid__" ]; then
     echo 'invalid project' >&2
     exit 2
+  fi
+  has_dry_run=0
+  for a in "$@"; do
+    case "$a" in
+      --dry-run|--dry-run=*) has_dry_run=1 ;;
+    esac
+  done
+  if [ "$has_dry_run" = "1" ]; then
+    echo '{"action":"update","resource":"tasks","status":0,"success":false,"dry_run":true}'
+    exit 0
   fi
   if [ "${6:-}" = "--json" ]; then
     echo '{"id":"T7","status":"updated"}'
@@ -4571,18 +6227,20 @@ func TestRunLiveDogfoodResolveSuccessChainedMultiPositional(t *testing.T) {
 
 	// The chain walks projects list → projects tasks list P1, threading the
 	// resolved P1 into the second list call. The final probe is
-	// `projects tasks update P1 T7`.
+	// `projects tasks update P1 T7 --dry-run` (update advertises --dry-run so
+	// the mutator stays preview-only).
 	got := findResultByCommandKind(report, "projects tasks update", LiveDogfoodTestHappy)
 	require.NotNil(t, got, "expected projects tasks update happy_path in report")
 	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
+	assert.Contains(t, got.Args, "--dry-run")
 
 	lines := readArgvLog(t, argvLog)
 	assert.GreaterOrEqual(t, countArgvLines(lines, "projects list", "--json"), 1,
 		"expected projects list --json (depth-0 companion) in argv log")
 	assert.GreaterOrEqual(t, countArgvLines(lines, "projects tasks list", "P1", "--json"), 1,
 		"expected projects tasks list P1 --json (depth-1 companion threading P1) in argv log")
-	assert.GreaterOrEqual(t, countArgvLines(lines, "projects tasks update P1 T7"), 1,
-		"expected projects tasks update P1 T7 (post-chain probe) in argv log")
+	assert.GreaterOrEqual(t, countArgvLines(lines, "projects tasks update P1 T7", "--dry-run"), 1,
+		"expected projects tasks update P1 T7 --dry-run (post-chain preview probe) in argv log")
 }
 
 func TestRunLiveDogfoodResolveSuccessCacheHit(t *testing.T) {
@@ -4652,6 +6310,7 @@ func TestRunLiveDogfoodResolveSuccessNegativeCacheSentinel(t *testing.T) {
 		"first sibling (describe) should skip with fresh companion-failure reason")
 	assert.Contains(t, descResult.Reason, "list companion failed at depth",
 		"first sibling reason should reference the actual depth-keyed failure, not the cached sentinel")
+	assert.Contains(t, descResult.Reason, happyArgsFixtureHint)
 
 	getResult := findResultByCommandKind(report, "failing-resource get", LiveDogfoodTestHappy)
 	require.NotNil(t, getResult)
@@ -4659,6 +6318,7 @@ func TestRunLiveDogfoodResolveSuccessNegativeCacheSentinel(t *testing.T) {
 		"second sibling (get) should skip via the cached negative-cache sentinel")
 	assert.Contains(t, getResult.Reason, "list companion previously failed at depth",
 		"second sibling reason should reference the cached sentinel, not re-fail the companion")
+	assert.Contains(t, getResult.Reason, happyArgsFixtureHint)
 
 	// Filter to the actual companion call (--json excludes --help). The
 	// walker probes `failing-resource list` for both happy_path and
@@ -4837,13 +6497,22 @@ func TestRunLiveDogfoodSearchErrorPathMutationFallthrough(t *testing.T) {
 //     --dry-run, exits 1 (modeling the live-API placeholder-body rejection
 //     class). When PRINTING_PRESS_TEST_DRY_RUN_BROKEN=1, exits 1 even with
 //     --dry-run, modeling a broken dry-run preview (R3).
-//   - widgets destroy — mutator (leaf in mutatingVerbs) that does NOT
+//   - widgets destroy - mutator (leaf in mutatingVerbs) that does NOT
 //     advertise --dry-run (hand-written novel command shape). The matrix
-//     should fail the gate's second leg and keep today behavior: no
-//     --dry-run injection and no error_path_real entry.
-//   - widgets get — non-mutator (read). Advertises --dry-run via the
-//     persistent root flag, but the matrix must not inject because the leaf
-//     is not in mutatingVerbs.
+//     must skip live execution unless --allow-destructive is set.
+//   - widgets get - annotated GET read. Advertises --dry-run via the
+//     persistent root flag, but happy_path must not inject because the
+//     endpoint method marks it as read-only. dry_run_json still probes
+//     `--dry-run --json`.
+//   - widgets lookup - annotated read-only command. Advertises --dry-run via
+//     the persistent root flag, but happy_path must not inject because the
+//     MCP annotation marks it as read-only. dry_run_json still probes.
+//   - widgets publish - unclassified no-method command that advertises
+//     --dry-run. The matrix must inject --dry-run instead of executing live.
+//   - widgets activate - unclassified no-method command without --dry-run.
+//     The matrix must skip it before invoking the binary.
+//   - sync - unannotated store-population command that advertises --dry-run.
+//     The matrix must treat it as mutating and inject --dry-run.
 func writeLiveDogfoodDryRunFixture(t *testing.T) (dir string, binaryName string) {
 	t.Helper()
 
@@ -4865,10 +6534,14 @@ if [ "$1" = "agent-context" ]; then
   cat <<'JSON'
 {
   "commands": [
+    {"name":"sync"},
     {"name":"widgets","subcommands":[
       {"name":"create"},
       {"name":"destroy"},
-      {"name":"get"},
+      {"name":"get","annotations":{"pp:method":"GET"}},
+      {"name":"lookup","annotations":{"mcp:read-only":"true"}},
+      {"name":"publish"},
+      {"name":"activate"},
       {"name":"update"}
     ]}
   ]
@@ -4884,6 +6557,35 @@ for a in "$@"; do
     --dry-run|--dry-run=*) has_dry_run=1 ;;
   esac
 done
+
+# ---------- sync: unannotated store-population command with --dry-run advertised ----------
+if [ "$1" = "sync" ] && [ "${2:-}" = "--help" ]; then
+  cat <<'HELP'
+Sync the source into the local store.
+
+Usage:
+  fixture-pp-cli sync [flags]
+
+Examples:
+  fixture-pp-cli sync
+
+Flags:
+      --json   Output JSON
+
+Global Flags:
+      --dry-run   Show request without sending
+HELP
+  exit 0
+fi
+
+if [ "$1" = "sync" ]; then
+  if [ "$has_dry_run" = "1" ]; then
+    echo '{"action":"sync","status":0,"success":false,"dry_run":true}'
+    exit 0
+  fi
+  echo 'unexpected live sync invocation' >&2
+  exit 99
+fi
 
 # ---------- widgets create: mutator with --dry-run advertised ----------
 if [ "$1" = "widgets" ] && [ "$2" = "create" ] && [ "${3:-}" = "--help" ]; then
@@ -4912,7 +6614,7 @@ if [ "$1" = "widgets" ] && [ "$2" = "create" ]; then
   fi
   if [ "$has_dry_run" = "1" ]; then
     # Dry-run preview envelope shape mirrors what the generated CLI emits.
-    echo '{"action":"post","resource":"widgets","path":"/widgets","status":0,"success":false,"dry_run":true}'
+    echo '{"action":"post","resource":"widgets","path":"/widgets","dry_run":true,"success":true}'
     exit 0
   fi
   if [ "${PRINTING_PRESS_TEST_PERMISSIVE_API:-0}" = "1" ]; then
@@ -4976,12 +6678,91 @@ fi
 
 if [ "$1" = "widgets" ] && [ "$2" = "get" ]; then
   if [ "$has_dry_run" = "1" ]; then
-    # Read commands must never receive --dry-run from the matrix; surface as fail.
-    echo 'unexpected --dry-run on read command' >&2
-    exit 99
+    echo '{"action":"get","status":0,"success":false,"dry_run":true}'
+    exit 0
   fi
   echo '{"id":"42"}'
   exit 0
+fi
+
+# ---------- widgets lookup: read-only annotated command with --dry-run advertised globally ----------
+if [ "$1" = "widgets" ] && [ "$2" = "lookup" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Look up widgets.
+
+Usage:
+  fixture-pp-cli widgets lookup [flags]
+
+Examples:
+  fixture-pp-cli widgets lookup
+
+Flags:
+      --json   Output JSON
+
+Global Flags:
+      --dry-run   Show request without sending
+HELP
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "lookup" ]; then
+  if [ "$has_dry_run" = "1" ]; then
+    echo '{"action":"lookup","status":0,"success":false,"dry_run":true}'
+    exit 0
+  fi
+  echo '{"id":"42"}'
+  exit 0
+fi
+
+# ---------- widgets publish: unclassified command with --dry-run advertised ----------
+if [ "$1" = "widgets" ] && [ "$2" = "publish" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Publish widgets.
+
+Usage:
+  fixture-pp-cli widgets publish [flags]
+
+Examples:
+  fixture-pp-cli widgets publish
+
+Flags:
+      --json   Output JSON
+
+Global Flags:
+      --dry-run   Show request without sending
+HELP
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "publish" ]; then
+  if [ "$has_dry_run" = "1" ]; then
+    echo '{"action":"publish","resource":"widgets","status":0,"success":false,"dry_run":true}'
+    exit 0
+  fi
+  echo 'unexpected live publish invocation' >&2
+  exit 99
+fi
+
+# ---------- widgets activate: unclassified command without --dry-run advertised ----------
+if [ "$1" = "widgets" ] && [ "$2" = "activate" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Activate widgets.
+
+Usage:
+  fixture-pp-cli widgets activate [flags]
+
+Examples:
+  fixture-pp-cli widgets activate
+
+Flags:
+      --json   Output JSON
+HELP
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "activate" ]; then
+  echo 'unexpected live activate invocation' >&2
+  exit 99
 fi
 
 # ---------- widgets update <id>: mutator with positional + no list companion ----------
@@ -5032,6 +6813,61 @@ func runDryRunFixtureMatrix(t *testing.T, dir, binaryName string) *LiveDogfoodRe
 	return report
 }
 
+func writeLiveDogfoodSyncNoDryRunFixture(t *testing.T) (dir string, binaryName string, argvLogPath string) {
+	t.Helper()
+
+	dir = t.TempDir()
+	binaryName = "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	argvLogPath = filepath.Join(t.TempDir(), "argv.log")
+
+	binPath := filepath.Join(dir, binaryName)
+	script := `#!/bin/sh
+set -u
+
+if [ -n "${PRINTING_PRESS_TEST_ARGV_LOG:-}" ]; then
+  printf '%s\n' "$*" >> "$PRINTING_PRESS_TEST_ARGV_LOG"
+fi
+
+if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{
+  "commands": [
+    {"name":"sync"}
+  ]
+}
+JSON
+  exit 0
+fi
+
+if [ "$1" = "sync" ] && [ "${2:-}" = "--help" ]; then
+  cat <<'HELP'
+Sync the source into the local store.
+
+Usage:
+  fixture-pp-cli sync [flags]
+
+Examples:
+  fixture-pp-cli sync
+
+Flags:
+      --json   Output JSON
+HELP
+  exit 0
+fi
+
+if [ "$1" = "sync" ]; then
+  echo 'unexpected live sync invocation' >&2
+  exit 99
+fi
+
+echo "unexpected args: $*" >&2
+exit 99
+`
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+	return dir, binaryName, argvLogPath
+}
+
 func TestRunLiveDogfoodInjectsDryRunForMutator(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses a shell script as the fake binary; skip on Windows")
@@ -5079,21 +6915,31 @@ func TestRunLiveDogfoodHappyPathFailsOnBrokenDryRun(t *testing.T) {
 		"broken --dry-run preview must surface as happy_path failure (R3)")
 }
 
-func TestRunLiveDogfoodSkipsDryRunInjectionForMutatorWithoutFlag(t *testing.T) {
+func TestRunLiveDogfoodSkipsLiveMutatorWithoutDryRunUnlessAllowed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test uses a shell script as the fake binary; skip on Windows")
 	}
 	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
 	report := runDryRunFixtureMatrix(t, dir, binaryName)
 
-	// widgets destroy has a leaf in mutatingVerbs but its help does NOT
-	// advertise --dry-run. The gate's second leg falsifies, so the matrix
-	// must keep today-behavior. The fixture surfaces a regression as exit 99.
 	got := findResultByCommandKind(report, "widgets destroy", LiveDogfoodTestHappy)
 	require.NotNil(t, got)
-	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
-	assert.NotContains(t, got.Args, "--dry-run",
-		"expected matrix to skip --dry-run injection for mutators without the flag advertised")
+	assert.Equal(t, LiveDogfoodStatusSkip, got.Status)
+	assert.Equal(t, reasonMutatingRequiresAllowDestructive, got.Reason)
+	assert.NotContains(t, got.Args, "--dry-run")
+
+	allowed, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:           dir,
+		BinaryName:       binaryName,
+		Level:            "full",
+		Timeout:          2 * time.Second,
+		AllowDestructive: true,
+	})
+	require.NoError(t, err)
+	live := findResultByCommandKind(allowed, "widgets destroy", LiveDogfoodTestHappy)
+	require.NotNil(t, live)
+	assert.Equal(t, LiveDogfoodStatusPass, live.Status, live.Reason)
+	assert.NotContains(t, live.Args, "--dry-run")
 }
 
 func TestRunLiveDogfoodSkipsDryRunInjectionForReadCommand(t *testing.T) {
@@ -5103,14 +6949,312 @@ func TestRunLiveDogfoodSkipsDryRunInjectionForReadCommand(t *testing.T) {
 	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
 	report := runDryRunFixtureMatrix(t, dir, binaryName)
 
-	// widgets get is a read command. Even though --dry-run is advertised
-	// (as a global flag), the leaf is not in mutatingVerbs, so injection
-	// must not happen. Fixture surfaces a regression as exit 99.
+	// widgets get is a GET endpoint. Even though --dry-run is advertised
+	// (as a global flag), the endpoint method marks it as read-only, so
+	// injection must not happen. Fixture surfaces a regression as exit 99.
 	got := findResultByCommandKind(report, "widgets get", LiveDogfoodTestHappy)
 	require.NotNil(t, got)
 	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
 	assert.NotContains(t, got.Args, "--dry-run",
-		"expected matrix to skip --dry-run injection on non-mutator read commands")
+		"expected matrix to skip --dry-run injection on GET endpoint commands")
+
+	dryRunJSON := findResultByCommandKind(report, "widgets get", LiveDogfoodTestDryRunJSON)
+	require.NotNil(t, dryRunJSON, "read commands that advertise --dry-run must still get a dry_run_json probe")
+	assert.Equal(t, LiveDogfoodStatusPass, dryRunJSON.Status, dryRunJSON.Reason)
+	assert.Contains(t, dryRunJSON.Args, "--dry-run")
+	assert.Contains(t, dryRunJSON.Args, "--json")
+}
+
+func TestRunLiveDogfoodSkipsDryRunInjectionForReadOnlyAnnotatedCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+
+	got := findResultByCommandKind(report, "widgets lookup", LiveDogfoodTestHappy)
+	require.NotNil(t, got)
+	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
+	assert.NotContains(t, got.Args, "--dry-run",
+		"expected matrix to skip --dry-run injection on read-only annotated commands")
+
+	dryRunJSON := findResultByCommandKind(report, "widgets lookup", LiveDogfoodTestDryRunJSON)
+	require.NotNil(t, dryRunJSON)
+	assert.Equal(t, LiveDogfoodStatusPass, dryRunJSON.Status, dryRunJSON.Reason)
+}
+
+func TestRunLiveDogfoodDryRunJSONFailsReadOnlyNovelWithProse(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	writeStubBinary(t, dir, binaryName, `#!/bin/sh
+set -u
+
+if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{"commands":[{"name":"digest","annotations":{"mcp:read-only":"true"}}]}
+JSON
+  exit 0
+fi
+
+if [ "$1" = "digest" ] && [ "${2:-}" = "--help" ]; then
+  cat <<'HELP'
+Summarize recent items.
+
+Usage:
+  fixture-pp-cli digest [flags]
+
+Examples:
+  fixture-pp-cli digest
+
+Flags:
+      --json   Output JSON
+
+Global Flags:
+      --dry-run   Show request without sending
+HELP
+  exit 0
+fi
+
+if [ "$1" = "digest" ]; then
+  echo 'would summarize recent items'
+  exit 0
+fi
+
+echo "unexpected args: $*" >&2
+exit 99
+`)
+
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "full",
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+	got := findResultByCommandKind(report, "digest", LiveDogfoodTestDryRunJSON)
+	require.NotNil(t, got)
+	assert.Equal(t, LiveDogfoodStatusFail, got.Status)
+	assert.Equal(t, "invalid JSON", got.Reason)
+	assert.Contains(t, got.Args, "--dry-run")
+	assert.Contains(t, got.Args, "--json")
+}
+
+func TestRunLiveDogfoodDryRunJSONSkipsMutatingUnlessAllowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+
+	got := findResultByCommandKind(report, "widgets create", LiveDogfoodTestDryRunJSON)
+	require.NotNil(t, got)
+	assert.Equal(t, LiveDogfoodStatusSkip, got.Status)
+	assert.Equal(t, reasonMutatingRequiresAllowDestructive, got.Reason)
+	assert.Empty(t, got.Args, "mutating dry_run_json must not invoke the binary without --allow-destructive")
+
+	allowed, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:           dir,
+		BinaryName:       binaryName,
+		Level:            "full",
+		Timeout:          2 * time.Second,
+		AllowDestructive: true,
+	})
+	require.NoError(t, err)
+	live := findResultByCommandKind(allowed, "widgets create", LiveDogfoodTestDryRunJSON)
+	require.NotNil(t, live)
+	assert.Equal(t, LiveDogfoodStatusPass, live.Status, live.Reason)
+	assert.Contains(t, live.Args, "--name=demo")
+	assert.Contains(t, live.Args, "--dry-run")
+	assert.Contains(t, live.Args, "--json")
+}
+
+func TestRunLiveDogfoodDryRunJSONUsesHappyArgsForRequiredPositionals(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	writeStubBinary(t, dir, binaryName, `#!/bin/sh
+set -u
+
+if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{"commands":[{"name":"widgets","subcommands":[{"name":"get","annotations":{"pp:method":"GET"}}]}]}
+JSON
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "get" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Get a widget.
+
+Usage:
+  fixture-pp-cli widgets get <id> [flags]
+
+Examples:
+  fixture-pp-cli widgets get 42
+
+Flags:
+      --json   Output JSON
+
+Global Flags:
+      --dry-run   Show request without sending
+HELP
+  exit 0
+fi
+
+if [ "$1" = "widgets" ] && [ "$2" = "get" ]; then
+  has_dry_run=0
+  for a in "$@"; do
+    case "$a" in
+      --dry-run|--dry-run=*) has_dry_run=1 ;;
+    esac
+  done
+  if [ -z "${3:-}" ] || [ "${3:-}" = "--dry-run" ] || [ "${3:-}" = "--json" ]; then
+    echo 'accepts 1 arg(s), received 0' >&2
+    exit 1
+  fi
+  if [ "$has_dry_run" = "1" ]; then
+    echo '{"action":"get","status":0,"success":false,"dry_run":true}'
+    exit 0
+  fi
+  echo '{"id":"42"}'
+  exit 0
+fi
+
+echo "unexpected args: $*" >&2
+exit 99
+`)
+
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "full",
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+	got := findResultByCommandKind(report, "widgets get", LiveDogfoodTestDryRunJSON)
+	require.NotNil(t, got)
+	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
+	assert.Equal(t, []string{"widgets", "get", "42", "--json", "--dry-run"}, got.Args)
+}
+
+func TestLiveDogfoodDryRunJSONContract(t *testing.T) {
+	t.Parallel()
+
+	pass, reason := liveDogfoodDryRunJSONContract(liveDogfoodRun{
+		exitCode: 0,
+		stdout:   `{"dry_run":true,"action":"digest","would":"run digest; no changes made"}`,
+	}, false)
+	assert.Equal(t, LiveDogfoodStatusPass, pass)
+	assert.Empty(t, reason)
+
+	failJSON, reason := liveDogfoodDryRunJSONContract(liveDogfoodRun{
+		exitCode: 0,
+		stdout:   "would do the thing",
+	}, false)
+	assert.Equal(t, LiveDogfoodStatusFail, failJSON)
+	assert.Equal(t, "invalid JSON", reason)
+
+	failAction, reason := liveDogfoodDryRunJSONContract(liveDogfoodRun{
+		exitCode: 0,
+		stdout:   `{"dry_run":true,"action":""}`,
+	}, true)
+	assert.Equal(t, LiveDogfoodStatusFail, failAction)
+	assert.Equal(t, "empty dry-run action", reason)
+
+	skipHonour, reason := liveDogfoodDryRunJSONContract(liveDogfoodRun{
+		exitCode: 0,
+		stdout:   `{"id":"42"}`,
+	}, false)
+	assert.Equal(t, LiveDogfoodStatusSkip, skipHonour)
+	assert.Equal(t, "command does not honour --dry-run", reason)
+
+	failHonour, reason := liveDogfoodDryRunJSONContract(liveDogfoodRun{
+		exitCode: 0,
+		stdout:   `{"id":"42"}`,
+	}, true)
+	assert.Equal(t, LiveDogfoodStatusFail, failHonour)
+	assert.Equal(t, "missing dry_run:true", reason)
+}
+
+func TestRunLiveDogfoodInjectsDryRunForUnclassifiedCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+
+	got := findResultByCommandKind(report, "widgets publish", LiveDogfoodTestHappy)
+	require.NotNil(t, got, "expected widgets publish happy_path result in matrix")
+	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
+	assert.Contains(t, got.Args, "--dry-run",
+		"expected matrix to inject --dry-run into unclassified commands that advertise it")
+}
+
+func TestRunLiveDogfoodInjectsDryRunForUnannotatedSync(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+
+	got := findResultByCommandKind(report, "sync", LiveDogfoodTestHappy)
+	require.NotNil(t, got, "expected sync happy_path result in matrix")
+	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
+	assert.Contains(t, got.Args, "--dry-run",
+		"expected matrix to inject --dry-run into unannotated sync")
+}
+
+func TestRunLiveDogfoodSkipsUnannotatedSyncWithoutDryRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName, argvLogPath := writeLiveDogfoodSyncNoDryRunFixture(t)
+	t.Setenv("PRINTING_PRESS_TEST_ARGV_LOG", argvLogPath)
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+
+	got := findResultByCommandKind(report, "sync", LiveDogfoodTestHappy)
+	require.NotNil(t, got, "expected sync happy_path result in matrix")
+	assert.Equal(t, LiveDogfoodStatusSkip, got.Status, got.Reason)
+	assert.Equal(t, reasonSyncDryRunRequired, got.Reason)
+	assert.Empty(t, got.Args, "skipped sync must not include executable mutation args")
+
+	lines := readArgvLog(t, argvLogPath)
+	syncCalls := 0
+	for _, line := range lines {
+		if line == "sync" {
+			syncCalls++
+		}
+	}
+	assert.Equal(t, 1, syncCalls, "only the explicit pre-sync hydration may invoke sync without --dry-run")
+}
+
+func TestRunLiveDogfoodSkipsUnclassifiedCommandWithoutDryRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	argvLogPath := filepath.Join(t.TempDir(), "argv.log")
+	t.Setenv("PRINTING_PRESS_TEST_ARGV_LOG", argvLogPath)
+	dir, binaryName := writeLiveDogfoodDryRunFixture(t)
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+
+	got := findResultByCommandKind(report, "widgets activate", LiveDogfoodTestHappy)
+	require.NotNil(t, got, "expected widgets activate happy_path result in matrix")
+	assert.Equal(t, LiveDogfoodStatusSkip, got.Status, got.Reason)
+	assert.Equal(t, reasonUnclassifiedNoMethod, got.Reason)
+	assert.Empty(t, got.Args, "skipped unclassified command must not include executable mutation args")
+
+	lines := readArgvLog(t, argvLogPath)
+	assert.Equal(t, 0, countArgvLines(lines, "widgets activate")-countArgvLines(lines, "widgets activate --help"),
+		"unclassified command without --dry-run must not invoke the binary")
 }
 
 func TestRunLiveDogfoodSkipsErrorPathRealForMutatorWithDryRun(t *testing.T) {
@@ -5170,6 +7314,7 @@ func TestRunLiveDogfoodErrorPathRealSkipMatchesHappyPathReason(t *testing.T) {
 		"error_path_real skip reason must match happy_path skip reason")
 	assert.Contains(t, errorReal.Reason, "no list companion",
 		"resolve-skipped reason should surface the list-companion gap")
+	assert.Contains(t, errorReal.Reason, happyArgsFixtureHint)
 }
 
 func TestRunLiveDogfoodSkipsErrorPathForMutatorWithDryRun(t *testing.T) {
@@ -5249,7 +7394,7 @@ Examples:
 	args, ok = liveDogfoodHappyArgs(syntheticFlagCmd)
 	require.True(t, ok)
 	assert.Equal(t, []string{"users", "get-by-ids", "--ids", "example-value", "--format=json"}, args)
-	assert.Equal(t, reasonRequiredParamFixture, happyPathSyntheticParamFixtureSkip(syntheticFlagCmd, args),
+	assert.Equal(t, reasonRequiredParamFixture, happyPathSyntheticParamFixtureSkip(syntheticFlagCmd, args, parseHappyArgsAnnotation(syntheticFlagCmd.Annotations[happyArgsAnnotation]), false),
 		"flag-only pp:happy-args must still skip unresolved synthetic ID fixtures")
 
 	boolFlagCmd := liveDogfoodCommand{
@@ -5264,7 +7409,7 @@ Examples:
 	}
 	args, ok = liveDogfoodHappyArgs(boolFlagCmd)
 	require.True(t, ok)
-	assert.Equal(t, []string{"widgets", "get", "--verbose", "true", "widget-1"}, args,
+	assert.Equal(t, []string{"widgets", "get", "--verbose", "widget-1"}, args,
 		"boolean flag overlay must not consume the following positional")
 
 	filterBoolFlagCmd := liveDogfoodCommand{
@@ -5279,7 +7424,7 @@ Examples:
 	}
 	args, ok = liveDogfoodHappyArgs(filterBoolFlagCmd)
 	require.True(t, ok)
-	assert.Equal(t, []string{"widgets", "get", "--filter", "active", "--verbose", "true", "widget-1"}, args,
+	assert.Equal(t, []string{"widgets", "get", "--filter", "active", "--verbose", "widget-1"}, args,
 		"preceding flag values must not be counted as consumed positionals")
 
 	// Flag-only pp:happy-args overlays the runnable Example but still leaves
@@ -5380,6 +7525,18 @@ func TestHappyArgsContainSyntheticFlagPlaceholder(t *testing.T) {
 		[]string{"widgets", "search", "--query", "example-value"},
 		[]string{"widgets", "search"},
 	))
+	assert.True(t, happyArgsContainSyntheticPositionalPlaceholder(
+		[]string{"notes", "get", "550e8400-e29b-41d4-a716-446655440000"},
+		[]string{"notes", "get"},
+	))
+	assert.True(t, happyArgsContainSyntheticPositionalPlaceholder(
+		[]string{"notes", "get", "--", "550e8400-e29b-41d4-a716-446655440000"},
+		[]string{"notes", "get"},
+	))
+	assert.False(t, happyArgsContainSyntheticPositionalPlaceholder(
+		[]string{"last-bus", "Śrem"},
+		[]string{"last-bus"},
+	))
 }
 
 func TestLiveDogfoodSyntheticPositionalValueHandlesBooleanFlags(t *testing.T) {
@@ -5432,6 +7589,8 @@ func TestLiveDogfoodSkipsInteractiveAuthCommands(t *testing.T) {
 		{Name: "login"},
 		{Name: "logout"},
 		{Name: "auth", Subcommands: []dogfoodAgentCommand{{Name: "login"}}},
+		{Name: "group", Runnable: true, Subcommands: []dogfoodAgentCommand{{Name: "run"}}},
+		{Name: "generated", Runnable: true, Annotations: map[string]string{liveDogfoodParentGroupAnnotation: "true"}, Subcommands: []dogfoodAgentCommand{{Name: "run"}}},
 		{Name: "tasks", Subcommands: []dogfoodAgentCommand{{Name: "list"}}},
 	}
 	var cmds []liveDogfoodCommand
@@ -5447,5 +7606,509 @@ func TestLiveDogfoodSkipsInteractiveAuthCommands(t *testing.T) {
 	assert.NotContains(t, names, "login")
 	assert.NotContains(t, names, "logout")
 	assert.NotContains(t, names, "auth login")
+	assert.Contains(t, names, "group", "runnable parents must be included")
+	assert.Contains(t, names, "group run")
+	assert.NotContains(t, names, "generated", "generated parent shims must stay out of the matrix")
+	assert.Contains(t, names, "generated run")
 	assert.Contains(t, names, "tasks list", "non-auth commands must still be collected")
+}
+
+func TestDiscoverLiveDogfoodCommandsPreservesRunnableParents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir := t.TempDir()
+	path := writeStubBinary(t, dir, "fixture-pp-cli", `if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{
+  "commands": [
+    {"name":"group","runnable":true,"subcommands":[{"name":"run"}]},
+    {"name":"generated","runnable":true,"annotations":{"pp:parent-group":"true"},"subcommands":[{"name":"run"}]}
+  ]
+}
+JSON
+  exit 0
+fi
+exit 99
+`)
+
+	commands, err := discoverLiveDogfoodCommands(path)
+	require.NoError(t, err)
+	var names []string
+	for _, command := range commands {
+		names = append(names, strings.Join(command.Path, " "))
+	}
+	assert.Equal(t, []string{"generated run", "group", "group run"}, names)
+}
+
+// TestLiveDogfoodSuccessExitCodes covers the helper that WU-1 (retro F1)
+// added: the success set is exit 0 plus any pp:typed-exit-codes the command
+// declares, or an "Exit codes:" help block, defaulting to {0}.
+func TestLiveDogfoodSuccessExitCodes(t *testing.T) {
+	t.Run("annotation wins", func(t *testing.T) {
+		codes := liveDogfoodSuccessExitCodes(liveDogfoodCommand{
+			Annotations: map[string]string{typedExitCodesAnnotation: "0,2"},
+		})
+		assert.True(t, codes[0])
+		assert.True(t, codes[2])
+		assert.False(t, codes[1])
+	})
+
+	t.Run("help block fallback when no annotation", func(t *testing.T) {
+		help := "Do a thing.\n\nExit codes:\n  0  success\n  3  not found\n\nFlags:\n      --json\n"
+		codes := liveDogfoodSuccessExitCodes(liveDogfoodCommand{Help: help})
+		assert.True(t, codes[0])
+		assert.True(t, codes[3])
+		assert.False(t, codes[2])
+	})
+
+	t.Run("default is exit 0 only", func(t *testing.T) {
+		codes := liveDogfoodSuccessExitCodes(liveDogfoodCommand{})
+		assert.Equal(t, map[int]bool{0: true}, codes)
+	})
+
+	t.Run("exit 0 is always included even when the annotation omits it", func(t *testing.T) {
+		codes := liveDogfoodSuccessExitCodes(liveDogfoodCommand{
+			Annotations: map[string]string{typedExitCodesAnnotation: "2"},
+		})
+		assert.True(t, codes[0], "a normal exit-0 run must still count as success")
+		assert.True(t, codes[2])
+	})
+
+	t.Run("exit 0 is always included even when the help block omits it", func(t *testing.T) {
+		help := "Do a thing.\n\nExit codes:\n  3  not found\n\nFlags:\n      --json\n"
+		codes := liveDogfoodSuccessExitCodes(liveDogfoodCommand{Help: help})
+		assert.True(t, codes[0], "a normal exit-0 run must still count as success")
+		assert.True(t, codes[3])
+	})
+}
+
+func TestRunLiveDogfoodSkipsDeclaredNonzeroSuccessExits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+
+	dir, binaryName := writeLiveDogfoodTypedExitFixture(t)
+	report, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:     dir,
+		BinaryName: binaryName,
+		Level:      "full",
+		Timeout:    5 * time.Second,
+	})
+	require.NoError(t, err)
+
+	declaredHappy := findResultByCommandKind(report, "records verify", LiveDogfoodTestHappy)
+	require.NotNil(t, declaredHappy, "expected records verify happy_path result")
+	assert.Equal(t, LiveDogfoodStatusSkip, declaredHappy.Status)
+	assert.Equal(t, "declared non-zero exit 2", declaredHappy.Reason)
+	declaredJSON := findResultByCommandKind(report, "records verify", LiveDogfoodTestJSON)
+	require.NotNil(t, declaredJSON, "expected records verify json_fidelity result")
+	assert.Equal(t, LiveDogfoodStatusSkip, declaredJSON.Status)
+	assert.Equal(t, "declared non-zero exit 2", declaredJSON.Reason)
+
+	declaredError := findResultByCommandKind(report, "records verify", LiveDogfoodTestError)
+	require.NotNil(t, declaredError, "expected records verify error_path result")
+	assert.Equal(t, LiveDogfoodStatusPass, declaredError.Status, declaredError.Reason)
+
+	undeclaredHappy := findResultByCommandKind(report, "items verify", LiveDogfoodTestHappy)
+	require.NotNil(t, undeclaredHappy, "expected items verify happy_path result")
+	assert.Equal(t, LiveDogfoodStatusFail, undeclaredHappy.Status)
+	assert.Equal(t, "exit 2", undeclaredHappy.Reason)
+
+	assert.Equal(t, 3, report.Passed)
+	assert.Equal(t, 2, report.Failed)
+	assert.Equal(t, 3, report.Skipped)
+	assert.Equal(t, 5, report.MatrixSize)
+}
+
+func writeLiveDogfoodTypedExitFixture(t *testing.T) (dir string, binaryName string) {
+	t.Helper()
+
+	dir = t.TempDir()
+	binaryName = "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+
+	binPath := filepath.Join(dir, binaryName)
+	script := `#!/bin/sh
+set -u
+
+if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{
+  "commands": [
+    {"name":"records","subcommands":[
+      {"name":"verify","annotations":{"pp:method":"GET","pp:typed-exit-codes":"0,2","pp:happy-args":"<dataset>=current"}}
+    ]},
+    {"name":"items","subcommands":[
+      {"name":"verify","annotations":{"pp:method":"GET"}}
+    ]}
+  ]
+}
+JSON
+  exit 0
+fi
+
+if [ "$1" = "records" ] && [ "$2" = "verify" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Verify records.
+
+Usage:
+  fixture-pp-cli records verify <dataset> [flags]
+
+Examples:
+  fixture-pp-cli records verify current
+
+Flags:
+      --json    Output JSON
+HELP
+  exit 0
+fi
+
+if [ "$1" = "items" ] && [ "$2" = "verify" ] && [ "${3:-}" = "--help" ]; then
+  cat <<'HELP'
+Verify items.
+
+Usage:
+  fixture-pp-cli items verify [flags]
+
+Examples:
+  fixture-pp-cli items verify
+
+Flags:
+      --json    Output JSON
+HELP
+  exit 0
+fi
+
+if [ "$1" = "records" ] && [ "$2" = "verify" ]; then
+  echo 'no records supplied; nothing to verify' >&2
+  exit 2
+fi
+
+if [ "$1" = "items" ] && [ "$2" = "verify" ]; then
+  echo 'no items supplied; nothing to verify' >&2
+  exit 2
+fi
+
+echo "unexpected args: $*" >&2
+exit 99
+`
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+	return dir, binaryName
+}
+
+func TestLiveDogfoodExampleArgsJoinsBackslashContinuations(t *testing.T) {
+	cmd := liveDogfoodCommand{
+		Path: []string{"teach-pattern"},
+		Help: `Usage:
+  cli teach-pattern [flags]
+
+Examples:
+  cli teach-pattern \
+    --query-template "items in {entity}" \
+    --resource-template "GROUP-{entity:category}" \
+    --resource-type items \
+    --entity-kind category \
+    --strategy substitute
+`,
+	}
+	args, ok := liveDogfoodExampleArgs(cmd)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"teach-pattern", "--query-template", "items in {entity}",
+		"--resource-template", "GROUP-{entity:category}",
+		"--resource-type", "items", "--entity-kind", "category",
+		"--strategy", "substitute",
+	}, args)
+}
+
+func TestLiveDogfoodExampleArgsSeparatesDistinctExamples(t *testing.T) {
+	cmd := liveDogfoodCommand{
+		Path: []string{"widgets", "get"},
+		Help: `Usage:
+  cli widgets get <id> [flags]
+
+Examples:
+  cli widgets list --verbose
+  cli widgets get widget-1 --format=summary
+`,
+	}
+	args, ok := liveDogfoodExampleArgs(cmd)
+	require.True(t, ok)
+	assert.Equal(t, []string{"widgets", "get", "widget-1", "--format=summary"}, args)
+}
+
+func TestLiveDogfoodExampleArgsDoesNotMergeDistinctExamplesWhenTargetFirst(t *testing.T) {
+	cmd := liveDogfoodCommand{
+		Path: []string{"widgets", "list"},
+		Help: `Usage:
+  cli widgets list [flags]
+
+Examples:
+  cli widgets list --verbose
+  cli widgets get widget-1 --format=summary
+`,
+	}
+	args, ok := liveDogfoodExampleArgs(cmd)
+	require.True(t, ok)
+	assert.Equal(t, []string{"widgets", "list", "--verbose"}, args)
+}
+
+func writeLiveHappyPathFixture(t *testing.T) (dir, binaryName, argvLog string) {
+	t.Helper()
+	dir = t.TempDir()
+	binaryName = "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	argvLog = filepath.Join(t.TempDir(), "argv.log")
+	script := `#!/bin/sh
+set -u
+if [ "$1" = "agent-context" ]; then
+  cat <<'JSON'
+{"commands":[
+  {"name":"render","annotations":{"pp:method":"POST","pp:live-happy-path":"true"}},
+  {"name":"publish","annotations":{"pp:method":"POST"}},
+  {"name":"bake","annotations":{"pp:live-happy-path":"true"}},
+  {"name":"fetch","annotations":{"mcp:read-only":"true","pp:live-happy-path":"true"}}
+]}
+JSON
+  exit 0
+fi
+if [ "${2:-}" = "--help" ]; then
+  cat <<HELP
+Do the thing.
+
+Usage:
+  fixture-pp-cli $1 [flags]
+
+Examples:
+  fixture-pp-cli $1 --prompt=demo --dry-run
+
+Flags:
+      --prompt string   Prompt
+
+Global Flags:
+      --dry-run   Show request without sending
+      --json      Output as JSON
+HELP
+  exit 0
+fi
+printf '%s\n' "$*" >> "$PRINTING_PRESS_TEST_ARGV_LOG"
+for a in "$@"; do
+  case "$a" in
+    --dry-run) echo '{"dry_run":true,"action":"preview"}'; exit 0 ;;
+  esac
+done
+pwd >> "$PRINTING_PRESS_TEST_ARGV_LOG.pwd"
+echo '{"id":"live-1"}' > side-effect.json
+echo '{"id":"live-1"}'
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, binaryName), []byte(script), 0o755))
+	return dir, binaryName, argvLog
+}
+
+func liveHappyArgvLines(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+func TestRunLiveDogfoodLiveHappyPathRequiresAnnotationAndAllowDestructive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName, argvLog := writeLiveHappyPathFixture(t)
+	t.Setenv("PRINTING_PRESS_TEST_ARGV_LOG", argvLog)
+
+	// Annotation alone: still dry-run only.
+	report := runDryRunFixtureMatrix(t, dir, binaryName)
+	// A read-only opted-in command runs for real either way, but from a
+	// scratch directory so its writes stay out of the CLI tree.
+	fetch := findResultByCommandKind(report, "fetch", LiveDogfoodTestHappy)
+	require.NotNil(t, fetch)
+	assert.Equal(t, LiveDogfoodStatusPass, fetch.Status, fetch.Reason)
+	_, fetchStat := os.Stat(filepath.Join(dir, "side-effect.json"))
+	assert.True(t, os.IsNotExist(fetchStat), "opted-in read-only happy path must not write into the CLI directory")
+	got := findResultByCommandKind(report, "render", LiveDogfoodTestHappy)
+	require.NotNil(t, got)
+	assert.Equal(t, LiveDogfoodStatusPass, got.Status, got.Reason)
+	assert.Contains(t, got.Args, "--dry-run")
+	for _, line := range liveHappyArgvLines(t, argvLog) {
+		if strings.HasPrefix(line, "fetch") {
+			continue
+		}
+		assert.Contains(t, line, "--dry-run", "no live mutator invocation without --allow-destructive")
+	}
+	require.NoError(t, os.Remove(argvLog))
+
+	// Annotation plus --allow-destructive: exactly one live run.
+	allowed, err := RunLiveDogfood(LiveDogfoodOptions{
+		CLIDir:           dir,
+		BinaryName:       binaryName,
+		Level:            "full",
+		Timeout:          2 * time.Second,
+		AllowDestructive: true,
+	})
+	require.NoError(t, err)
+	live := findResultByCommandKind(allowed, "render", LiveDogfoodTestHappy)
+	require.NotNil(t, live)
+	assert.Equal(t, LiveDogfoodStatusPass, live.Status, live.Reason)
+	assert.NotContains(t, live.Args, "--dry-run")
+	assert.Contains(t, live.Args, "--json")
+	jsonResult := findResultByCommandKind(allowed, "render", LiveDogfoodTestJSON)
+	require.NotNil(t, jsonResult)
+	assert.Equal(t, LiveDogfoodStatusPass, jsonResult.Status, jsonResult.Reason)
+
+	liveRenders := 0
+	livePublishes := 0
+	for _, line := range liveHappyArgvLines(t, argvLog) {
+		if strings.Contains(line, "--dry-run") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "render"):
+			liveRenders++
+		case strings.HasPrefix(line, "publish"):
+			livePublishes++
+		}
+	}
+	assert.Equal(t, 1, liveRenders, "the approved live side effect must run exactly once")
+	_, statErr := os.Stat(filepath.Join(dir, "side-effect.json"))
+	assert.True(t, os.IsNotExist(statErr), "live happy-path writes must not land in the CLI directory")
+
+	// A mutator without the annotation keeps its dry-run happy path even
+	// under --allow-destructive.
+	other := findResultByCommandKind(allowed, "publish", LiveDogfoodTestHappy)
+	require.NotNil(t, other)
+	assert.Contains(t, other.Args, "--dry-run")
+	assert.Equal(t, 0, livePublishes)
+
+	// An unclassified command (no method, no verb) that opts in is treated
+	// as classified for the approved live run instead of being skipped.
+	bake := findResultByCommandKind(allowed, "bake", LiveDogfoodTestHappy)
+	require.NotNil(t, bake)
+	assert.Equal(t, LiveDogfoodStatusPass, bake.Status, bake.Reason)
+	assert.NotContains(t, bake.Args, "--dry-run")
+}
+
+func TestFinalizeLiveDogfoodCoverageCountsLiveHappyPathRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir, binaryName, argvLog := writeLiveHappyPathFixture(t)
+	t.Setenv("PRINTING_PRESS_TEST_ARGV_LOG", argvLog)
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		NovelFeatures: []NovelFeature{{Name: "Render", Command: "render"}},
+	}, researchDir))
+
+	dry, err := RunLiveDogfood(LiveDogfoodOptions{CLIDir: dir, BinaryName: binaryName, Level: "full", Timeout: 2 * time.Second, ResearchDir: researchDir})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"render"}, dry.HollowFeatures)
+
+	live, err := RunLiveDogfood(LiveDogfoodOptions{CLIDir: dir, BinaryName: binaryName, Level: "full", Timeout: 2 * time.Second, ResearchDir: researchDir, AllowDestructive: true})
+	require.NoError(t, err)
+	assert.False(t, live.CoverageHollow)
+	assert.Empty(t, live.HollowFeatures)
+}
+
+func TestRemoveDryRunArgsStopsAtTerminator(t *testing.T) {
+	got := removeDryRunArgs([]string{"render", "--dry-run", "--prompt", "x", "--dry-run=true", "--", "--dry-run"})
+	assert.Equal(t, []string{"render", "--prompt", "x", "--", "--dry-run"}, got)
+}
+
+func TestCopyCLIDirFixturesCopiesInputsWithoutRewritingArgs(t *testing.T) {
+	cliDir := t.TempDir()
+	scratch := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "input.png"), []byte("img"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(cliDir, "fixtures", "set"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "fixtures", "set", "a.txt"), []byte("a"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "report.json"), []byte("keep"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(cliDir, "after.txt"), []byte("after"), 0o644))
+
+	args := []string{"upload", "./input.png", "--image=@input.png", "--dir", "fixtures", "--output-file=report.json", "missing.png", "../escape", "--", "after.txt"}
+	before := append([]string{}, args...)
+	require.NoError(t, copyCLIDirFixtures(args, 1, cliDir, scratch))
+	assert.Equal(t, before, args, "args must not be rewritten")
+
+	for rel, want := range map[string]string{
+		"input.png":          "img",
+		"fixtures/set/a.txt": "a",
+		"report.json":        "keep",
+		"after.txt":          "after",
+	} {
+		got, err := os.ReadFile(filepath.Join(scratch, rel))
+		require.NoError(t, err, rel)
+		assert.Equal(t, want, string(got), rel)
+	}
+	// A write to the scratch copy never reaches the CLI tree.
+	require.NoError(t, os.WriteFile(filepath.Join(scratch, "report.json"), []byte("overwritten"), 0o644))
+	got, err := os.ReadFile(filepath.Join(cliDir, "report.json"))
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(got))
+	_, err = os.Stat(filepath.Join(scratch, "missing.png"))
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestRunLiveDogfoodLiveHappyPathKeepsExplicitOutputArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as the fake binary; skip on Windows")
+	}
+	dir := t.TempDir()
+	binaryName := "fixture-pp-cli"
+	writeTestManifestForLiveDogfood(t, dir)
+	argvLog := filepath.Join(t.TempDir(), "argv.log")
+	t.Setenv("PRINTING_PRESS_TEST_ARGV_LOG", argvLog)
+	script := `#!/bin/sh
+set -u
+if [ "$1" = "agent-context" ]; then
+  echo '{"commands":[{"name":"render","annotations":{"pp:method":"POST","pp:live-happy-path":"true","pp:happy-args":"--output=out.png"}}]}'
+  exit 0
+fi
+if [ "${2:-}" = "--help" ]; then
+  cat <<HELP
+Render.
+
+Usage:
+  fixture-pp-cli render [flags]
+
+Examples:
+  fixture-pp-cli render --output=out.png --dry-run
+
+Flags:
+      --output string   Output file
+
+Global Flags:
+      --dry-run   Show request without sending
+      --json      Output as JSON
+HELP
+  exit 0
+fi
+printf '%s\n' "$*" >> "$PRINTING_PRESS_TEST_ARGV_LOG"
+echo ok
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, binaryName), []byte(script), 0o755))
+	report, err := RunLiveDogfood(LiveDogfoodOptions{CLIDir: dir, BinaryName: binaryName, Level: "full", Timeout: 2 * time.Second, AllowDestructive: true})
+	require.NoError(t, err)
+	happy := findResultByCommandKind(report, "render", LiveDogfoodTestHappy)
+	require.NotNil(t, happy)
+	assert.Equal(t, LiveDogfoodStatusPass, happy.Status, happy.Reason)
+	assert.Contains(t, happy.Args, "--output=out.png", "the approved output destination must be kept")
+	jsonResult := findResultByCommandKind(report, "render", LiveDogfoodTestJSON)
+	require.NotNil(t, jsonResult)
+	assert.Equal(t, LiveDogfoodStatusSkip, jsonResult.Status)
+	assert.Equal(t, reasonLiveHappyExplicitOutputMode, jsonResult.Reason)
+	live := 0
+	for _, line := range liveHappyArgvLines(t, argvLog) {
+		if strings.HasPrefix(line, "render") && !strings.Contains(line, "--dry-run") {
+			live++
+		}
+	}
+	assert.Equal(t, 1, live)
 }

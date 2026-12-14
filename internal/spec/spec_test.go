@@ -56,6 +56,8 @@ func TestParseStytch(t *testing.T) {
 	assert.Equal(t, "/users", list.Path)
 	assert.NotNil(t, list.Pagination)
 	assert.Equal(t, "cursor", list.Pagination.Type)
+	assert.Equal(t, "cursor", list.Pagination.CursorParam)
+	assert.Equal(t, "cursor", list.Pagination.NextCursorPath)
 
 	// Users create endpoint
 	create := users.Endpoints["create"]
@@ -190,6 +192,40 @@ resources:
 	assert.Equal(t, "per_page", list.Pagination.LimitParam)
 }
 
+func TestParsePaginationCursorFieldAlias(t *testing.T) {
+	t.Parallel()
+
+	yamlSpec := []byte(`
+name: cursor-pagination
+base_url: https://api.example.com
+auth:
+  type: none
+resources:
+  contacts:
+    endpoints:
+      list:
+        method: GET
+        path: /contacts
+        response:
+          type: array
+          item: Contact
+        response_path: results
+        pagination:
+          type: cursor
+          cursor_param: after
+          cursor_field: paging.next.after
+          limit_param: limit
+`)
+	s, err := ParseBytes(yamlSpec)
+	require.NoError(t, err)
+
+	list := s.Resources["contacts"].Endpoints["list"]
+	require.NotNil(t, list.Pagination)
+	assert.Equal(t, "after", list.Pagination.CursorParam)
+	assert.Equal(t, "paging.next.after", list.Pagination.NextCursorPath)
+	assert.Equal(t, "results", list.ResponsePath)
+}
+
 func TestParseEndpointExampleAndHappyArgs(t *testing.T) {
 	t.Parallel()
 
@@ -206,6 +242,7 @@ resources:
         path: /geography/counties
         example: "fixture-api-pp-cli geography counties --zip 60614"
         happy_args: "--zip=60614"
+        happy_stdin: '{"query":"synthetic"}'
         live_dogfood_requires_tier: enterprise
         params:
           - name: zip
@@ -222,6 +259,7 @@ resources:
 	counties := s.Resources["geography"].Endpoints["counties"]
 	assert.Equal(t, "fixture-api-pp-cli geography counties --zip 60614", counties.Example)
 	assert.Equal(t, "--zip=60614", counties.HappyArgs)
+	assert.Equal(t, `{"query":"synthetic"}`, counties.HappyStdin)
 	assert.Equal(t, "enterprise", counties.LiveDogfoodRequiresTier)
 
 	states := s.Resources["geography"].Endpoints["states"]
@@ -255,6 +293,76 @@ func TestDispatchParamFalseSurvivesRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(jsonData, &jsonParam))
 	assert.False(t, jsonParam.DispatchParam)
 	assert.True(t, jsonParam.DispatchParamSet)
+}
+
+func TestEnumUnsatisfiableSurvivesArchiveRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	original := &APISpec{
+		Name:    "nullable-enum",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth:    AuthConfig{Type: TierAuthTypeNone},
+		Resources: map[string]Resource{
+			"voices": {
+				Description: "Voices",
+				Endpoints: map[string]Endpoint{
+					"create": {
+						Method:      "POST",
+						Path:        "/voices",
+						Description: "Create a voice",
+						Body: []Param{
+							{Name: "disjoint", Type: "string", EnumUnsatisfiable: true},
+							{Name: "mode", Type: "string", Enum: []string{"a"}},
+							{
+								Name: "options",
+								Type: "object",
+								Fields: []Param{
+									{Name: "tone", Type: "string", EnumUnsatisfiable: true},
+									{Name: "note", Type: "string"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, format := range []string{"json", "yaml"} {
+		t.Run(format, func(t *testing.T) {
+			var data []byte
+			var err error
+			if format == "json" {
+				data, err = json.Marshal(original)
+			} else {
+				data, err = yaml.Marshal(original)
+			}
+			require.NoError(t, err)
+			encoded := string(data)
+			assert.Contains(t, encoded, "enum_unsatisfiable")
+			assert.Equal(t, 2, strings.Count(encoded, "enum_unsatisfiable"),
+				"only the disjoint fields should be archived; a false marker must stay omitted")
+
+			parsed, err := ParseBytes(data)
+			require.NoError(t, err)
+			body := map[string]Param{}
+			for _, param := range parsed.Resources["voices"].Endpoints["create"].Body {
+				body[param.Name] = param
+			}
+			assert.True(t, body["disjoint"].EnumUnsatisfiable)
+			assert.Empty(t, body["disjoint"].Enum)
+			assert.False(t, body["mode"].EnumUnsatisfiable)
+			assert.Equal(t, []string{"a"}, body["mode"].Enum)
+
+			fields := map[string]Param{}
+			for _, field := range body["options"].Fields {
+				fields[field.Name] = field
+			}
+			assert.True(t, fields["tone"].EnumUnsatisfiable)
+			assert.False(t, fields["note"].EnumUnsatisfiable)
+		})
+	}
 }
 
 func TestUnannotatedDispatchParamSurvivesRoundTrip(t *testing.T) {
@@ -889,6 +997,267 @@ func TestValidationRejectsUnknownSource(t *testing.T) {
 	}
 
 	require.ErrorContains(t, s.Validate(), `source "local-postgres" is not supported; valid values: local-sqlite`)
+}
+
+func TestValidateAuthConfigRejectsUnusableDeclarations(t *testing.T) {
+	baseSpec := func(auth AuthConfig) APISpec {
+		return APISpec{
+			Name:    "auth-api",
+			BaseURL: "https://api.example.com",
+			Auth:    auth,
+			Resources: map[string]Resource{
+				"items": {Endpoints: map[string]Endpoint{"list": {Method: "GET", Path: "/items"}}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		auth    AuthConfig
+		wantErr string
+	}{
+		{
+			name: "cookie auth with declared cookie",
+			auth: AuthConfig{Type: "cookie", Cookies: []string{"session"}},
+		},
+		{
+			name: "composed auth with declared cookie",
+			auth: AuthConfig{
+				Type:    "composed",
+				Format:  "Session {session}|{csrf}",
+				Cookies: []string{"session", "csrf"},
+			},
+		},
+		{
+			name:    "cookie auth without cookies",
+			auth:    AuthConfig{Type: "cookie"},
+			wantErr: `auth.type is "cookie" but auth.cookies is empty`,
+		},
+		{
+			name: "header-carried cookie auth with request credential",
+			auth: AuthConfig{
+				Type:   "cookie",
+				Header: "Authorization",
+				In:     "header",
+				Format: "Bearer {token}",
+				EnvVarSpecs: []AuthEnvVar{{
+					Name:     "FOO_TOKEN",
+					Kind:     AuthEnvVarKindPerCall,
+					Required: true,
+				}},
+			},
+		},
+		{
+			name: "header-carried cookie auth with legacy env var",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "X-API-Key",
+				In:      "header",
+				Format:  "{token}",
+				EnvVars: []string{"FOO_API_KEY"},
+			},
+		},
+		{
+			name: "header-carried cookie auth rejects format without placeholder",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "Authorization",
+				In:      "header",
+				Format:  "Token ",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.format must contain a placeholder like {token} (got "Token ")`,
+		},
+		{
+			name: "header-carried cookie auth rejects malformed placeholder",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "Authorization",
+				In:      "header",
+				Format:  "Token {token} {tenant-id}",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.format contains invalid placeholder syntax`,
+		},
+		{
+			name: "header-carried cookie auth rejects unmapped placeholder",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "Authorization",
+				In:      "header",
+				Format:  "Token {missing}",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.format placeholder "{missing}" has no env_var mapping`,
+		},
+		{
+			name: "cookie auth without cookies still rejects Cookie header",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "Cookie",
+				In:      "header",
+				Format:  "{token}",
+				EnvVars: []string{"FOO_COOKIE"},
+			},
+			wantErr: `auth.type is "cookie" but auth.cookies is empty`,
+		},
+		{
+			name: "cookie auth without cookies rejects non-header placement",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "Authorization",
+				In:      "cookie",
+				Format:  "Bearer {token}",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.type is "cookie" but auth.cookies is empty`,
+		},
+		{
+			name: "cookie auth without cookies rejects missing format",
+			auth: AuthConfig{
+				Type:    "cookie",
+				Header:  "Authorization",
+				In:      "header",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.type is "cookie" but auth.cookies is empty`,
+		},
+		{
+			name: "cookie auth without cookies rejects flow input",
+			auth: AuthConfig{
+				Type:   "cookie",
+				Header: "Authorization",
+				In:     "header",
+				Format: "Bearer {token}",
+				EnvVarSpecs: []AuthEnvVar{{
+					Name: "FOO_CLIENT_ID",
+					Kind: AuthEnvVarKindAuthFlowInput,
+				}},
+			},
+			wantErr: `auth.type is "cookie" but auth.cookies is empty`,
+		},
+		{
+			name:    "composed auth without cookies",
+			auth:    AuthConfig{Type: "composed"},
+			wantErr: `auth.type is "composed" but auth.cookies is empty`,
+		},
+		{
+			name:    "cookie auth with blank cookie",
+			auth:    AuthConfig{Type: "cookie", Cookies: []string{" "}},
+			wantErr: `auth.type is "cookie" but auth.cookies is empty`,
+		},
+		{
+			name:    "cookie auth with a blank cookie entry",
+			auth:    AuthConfig{Type: "cookie", Cookies: []string{"session", " "}},
+			wantErr: `auth.cookies contains an empty cookie name`,
+		},
+		{
+			name: "standard token placeholder",
+			auth: AuthConfig{
+				Type:    "bearer_token",
+				Format:  "Bearer {token}",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+		},
+		{
+			name: "rich per-call env placeholder",
+			auth: AuthConfig{
+				Type:   "bearer_token",
+				Format: "Bearer {foo_token}",
+				EnvVarSpecs: []AuthEnvVar{{
+					Name:     "COMPANY_FOO_TOKEN",
+					Kind:     AuthEnvVarKindPerCall,
+					Required: true,
+				}},
+			},
+		},
+		{
+			name: "access token placeholder with flow input",
+			auth: AuthConfig{
+				Type:   "bearer_token",
+				Format: "Bearer {access_token}",
+				EnvVarSpecs: []AuthEnvVar{{
+					Name: "FOO_CLIENT_ID",
+					Kind: AuthEnvVarKindAuthFlowInput,
+				}},
+			},
+		},
+		{
+			name: "access token placeholder with per-call credential",
+			auth: AuthConfig{
+				Type:   "bearer_token",
+				Format: "Bearer {access_token}",
+				EnvVarSpecs: []AuthEnvVar{{
+					Name:     "FOO_TOKEN",
+					Kind:     AuthEnvVarKindPerCall,
+					Required: true,
+				}},
+			},
+		},
+		{
+			name: "canonical and raw env var placeholders",
+			auth: AuthConfig{
+				Type:    "api_key",
+				Format:  "Contact {pp_contact_email} ({COMPANY_PP_CONTACT_EMAIL})",
+				EnvVars: []string{"COMPANY_PP_CONTACT_EMAIL"},
+			},
+		},
+		{
+			name: "api key format without credential mapping",
+			auth: AuthConfig{
+				Type:   "api_key",
+				Format: "Bearer {token}",
+			},
+			wantErr: `auth.format placeholder "{token}" has no env_var mapping; declare an auth env-var credential`,
+		},
+		{
+			name: "basic auth aliases",
+			auth: AuthConfig{
+				Type:    "api_key",
+				Format:  "Basic {username}:{password}",
+				EnvVars: []string{"TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN"},
+			},
+		},
+		{
+			name: "unmapped placeholder",
+			auth: AuthConfig{
+				Type:    "api_key",
+				Format:  "Contact {email}",
+				EnvVars: []string{"COMPANY_PP_CONTACT_EMAIL"},
+			},
+			wantErr: `auth.format placeholder "{email}" has no env_var mapping; expected one of: {COMPANY_PP_CONTACT_EMAIL, pp_contact_email, token}`,
+		},
+		{
+			name: "format without placeholder",
+			auth: AuthConfig{
+				Type:    "bearer_token",
+				Format:  "Bearer ",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.format must contain a placeholder like {token} (got "Bearer ")`,
+		},
+		{
+			name: "format with malformed placeholder",
+			auth: AuthConfig{
+				Type:    "bearer_token",
+				Format:  "Bearer {token} {tenant-id}",
+				EnvVars: []string{"FOO_TOKEN"},
+			},
+			wantErr: `auth.format contains invalid placeholder syntax`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			candidate := baseSpec(tt.auth)
+			err := candidate.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 // validateAdditionalAuthHeaders covers six distinct error paths; this table
@@ -1678,12 +2047,21 @@ func TestAuthSubtypeValidate(t *testing.T) {
 			auth: AuthConfig{Type: "bearer_token", Subtype: AuthSubtypeAuth0SPAInMemory},
 		},
 		{
+			name: "google_service_account with bearer_token is valid",
+			auth: AuthConfig{Type: "bearer_token", Subtype: AuthSubtypeGoogleServiceAccount},
+		},
+		{
 			name: "auth0_spa_in_memory with empty Type is valid",
 			auth: AuthConfig{Subtype: AuthSubtypeAuth0SPAInMemory},
 		},
 		{
 			name:    "auth0_spa_in_memory with api_key is rejected",
 			auth:    AuthConfig{Type: "api_key", Subtype: AuthSubtypeAuth0SPAInMemory},
+			wantErr: `requires auth.type "bearer_token"`,
+		},
+		{
+			name:    "google_service_account with api_key is rejected",
+			auth:    AuthConfig{Type: "api_key", Subtype: AuthSubtypeGoogleServiceAccount},
 			wantErr: `requires auth.type "bearer_token"`,
 		},
 		{
@@ -1858,7 +2236,7 @@ func TestOAuth2GrantValidate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateOAuth2Grant(tt.cfg)
+			err := validateOAuth2Grant(tt.cfg, nil)
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -1867,6 +2245,83 @@ func TestOAuth2GrantValidate(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
+}
+
+func TestOAuth2GrantValidateRegisteredTemplateVars(t *testing.T) {
+	registered := []string{"tenant", "domain"}
+	tokenURL := "https://{tenant}.{domain}/auth/token"
+
+	t.Run("registered vars are accepted", func(t *testing.T) {
+		err := validateOAuth2Grant(AuthConfig{
+			OAuth2Grant: OAuth2GrantClientCredentials,
+			TokenURL:    tokenURL,
+		}, registered)
+		require.NoError(t, err)
+	})
+
+	t.Run("device urls with registered vars are accepted", func(t *testing.T) {
+		err := validateOAuth2Grant(AuthConfig{
+			OAuth2Grant:            OAuth2GrantDeviceCode,
+			DeviceAuthorizationURL: "https://{tenant}.{domain}/auth/device",
+			TokenURL:               tokenURL,
+		}, registered)
+		require.NoError(t, err)
+	})
+
+	t.Run("refresh token url with registered vars is accepted", func(t *testing.T) {
+		err := validateOAuth2Refresh(AuthConfig{
+			Type:     AuthTypeOAuth2Refresh,
+			TokenURL: tokenURL,
+		}, registered)
+		require.NoError(t, err)
+	})
+
+	t.Run("unregistered placeholder is still rejected", func(t *testing.T) {
+		err := validateOAuth2Grant(AuthConfig{
+			OAuth2Grant: OAuth2GrantClientCredentials,
+			TokenURL:    "https://{tenant}.{unknown}/auth/token",
+		}, registered)
+		require.ErrorContains(t, err, "unresolved placeholder")
+	})
+
+	t.Run("angle brackets are still rejected", func(t *testing.T) {
+		err := validateOAuth2Grant(AuthConfig{
+			OAuth2Grant: OAuth2GrantClientCredentials,
+			TokenURL:    "https://{tenant}.<domain>/auth/token",
+		}, registered)
+		require.ErrorContains(t, err, "unresolved placeholder")
+	})
+}
+
+func TestValidateAcceptsTemplatedAuthTokenURLFromBaseURL(t *testing.T) {
+	s := APISpec{
+		Name:    "tenant-oauth",
+		Version: "1.0.0",
+		BaseURL: "https://{tenant}.{domain}/api",
+		EndpointTemplateVarDefaults: map[string]string{
+			"tenant": "demo",
+			"domain": "example.com",
+		},
+		Auth: AuthConfig{
+			Type:        "oauth2",
+			Header:      "Authorization",
+			Format:      "Bearer {token}",
+			OAuth2Grant: OAuth2GrantClientCredentials,
+			TokenURL:    "https://{tenant}.{domain}/auth/token",
+			EnvVars:     []string{"TENANT_OAUTH_CLIENT_ID", "TENANT_OAUTH_CLIENT_SECRET"},
+		},
+		Resources: map[string]Resource{
+			"items": {Endpoints: map[string]Endpoint{
+				"list": {Method: "GET", Path: "/items"},
+			}},
+		},
+	}
+	require.NoError(t, s.Validate())
+	assert.Equal(t, []string{"tenant", "domain"}, s.EndpointTemplateVars)
+
+	s.Auth.TokenURL = "https://{tenant}.{other}/auth/token"
+	err := s.Validate()
+	require.ErrorContains(t, err, "unresolved placeholder")
 }
 
 func TestSessionHandshakeValidate(t *testing.T) {
@@ -2554,7 +3009,7 @@ resources:
 		assert.Equal(t, []string{"customerId", "authToken"}, s.Auth.Cookies)
 	})
 
-	t.Run("cookie auth without cookies field is nil", func(t *testing.T) {
+	t.Run("cookie auth without cookies field is rejected", func(t *testing.T) {
 		t.Parallel()
 		input := `name: notionapi
 base_url: https://api.notion.so
@@ -2571,10 +3026,277 @@ resources:
         path: /pages
         description: List pages
 `
+		_, err := ParseBytes([]byte(input))
+		require.ErrorContains(t, err, `auth.type is "cookie" but auth.cookies is empty`)
+	})
+
+	t.Run("resource id_field and syncable round-trip and endpoint wins", func(t *testing.T) {
+		t.Parallel()
+		input := `name: home
+base_url: https://api.example.com
+resources:
+  states:
+    description: Entity states
+    id_field: entity_id
+    syncable: false
+    endpoints:
+      list:
+        method: GET
+        path: /states
+        description: List states
+        id_field: canonical_id
+        syncable: true
+  live:
+    description: Live host
+    syncable: false
+    endpoints:
+      list:
+        method: GET
+        path: /live
+        description: List live
+`
 		s, err := ParseBytes([]byte(input))
 		require.NoError(t, err)
-		assert.Equal(t, "cookie", s.Auth.Type)
-		assert.Nil(t, s.Auth.Cookies)
+		states := s.Resources["states"]
+		require.NotNil(t, states.Syncable)
+		assert.False(t, *states.Syncable)
+		assert.Equal(t, "entity_id", states.IDField)
+		list := states.Endpoints["list"]
+		assert.Equal(t, "canonical_id", list.IDField)
+		assert.True(t, list.Syncable)
+		assert.True(t, list.SyncableSet)
+		assert.Equal(t, "canonical_id", EffectiveIDField(states, list))
+		optIn, optOut := EffectiveSyncMembership(states, list)
+		assert.True(t, optIn)
+		assert.False(t, optOut)
+
+		live := s.Resources["live"]
+		require.NotNil(t, live.Syncable)
+		assert.False(t, *live.Syncable)
+		liveList := live.Endpoints["list"]
+		assert.False(t, liveList.SyncableSet)
+		assert.Equal(t, "entity_id", EffectiveIDField(states, Endpoint{}))
+		optIn, optOut = EffectiveSyncMembership(live, liveList)
+		assert.False(t, optIn)
+		assert.True(t, optOut)
+
+		encoded, err := json.Marshal(s)
+		require.NoError(t, err)
+		var fromJSON APISpec
+		require.NoError(t, json.Unmarshal(encoded, &fromJSON))
+		assert.Equal(t, "entity_id", fromJSON.Resources["states"].IDField)
+		require.NotNil(t, fromJSON.Resources["live"].Syncable)
+		assert.False(t, *fromJSON.Resources["live"].Syncable)
+
+		yamlBytes, err := yaml.Marshal(s)
+		require.NoError(t, err)
+		fromYAML, err := ParseBytes(yamlBytes)
+		require.NoError(t, err)
+		assert.Equal(t, "entity_id", fromYAML.Resources["states"].IDField)
+		require.NotNil(t, fromYAML.Resources["live"].Syncable)
+		assert.False(t, *fromYAML.Resources["live"].Syncable)
+		assert.True(t, fromYAML.Resources["states"].Endpoints["list"].SyncableSet)
+	})
+
+	t.Run("explicit endpoint syncable false survives marshal", func(t *testing.T) {
+		t.Parallel()
+		input := `name: home
+base_url: https://api.example.com
+resources:
+  opted:
+    description: Resource opts in
+    syncable: true
+    endpoints:
+      list:
+        method: GET
+        path: /opted
+        description: List opted
+        syncable: false
+  kept:
+    description: Resource opts out
+    syncable: false
+    endpoints:
+      list:
+        method: GET
+        path: /kept
+        description: List kept
+        syncable: false
+`
+		s, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
+
+		check := func(parsed *APISpec) {
+			t.Helper()
+			opted := parsed.Resources["opted"]
+			optedList := opted.Endpoints["list"]
+			assert.True(t, optedList.SyncableSet)
+			assert.False(t, optedList.Syncable)
+			optIn, optOut := EffectiveSyncMembership(opted, optedList)
+			assert.False(t, optIn, "endpoint syncable false must not inherit resource true")
+			assert.False(t, optOut)
+
+			kept := parsed.Resources["kept"]
+			keptList := kept.Endpoints["list"]
+			assert.True(t, keptList.SyncableSet)
+			assert.False(t, keptList.Syncable)
+			optIn, optOut = EffectiveSyncMembership(kept, keptList)
+			assert.False(t, optIn)
+			assert.False(t, optOut, "endpoint syncable false must not inherit resource false")
+		}
+		check(s)
+
+		encoded, err := json.Marshal(s)
+		require.NoError(t, err)
+		var fromJSON APISpec
+		require.NoError(t, json.Unmarshal(encoded, &fromJSON))
+		check(&fromJSON)
+
+		yamlBytes, err := yaml.Marshal(s)
+		require.NoError(t, err)
+		fromYAML, err := ParseBytes(yamlBytes)
+		require.NoError(t, err)
+		check(fromYAML)
+	})
+
+	t.Run("merged sub-resources are validated", func(t *testing.T) {
+		t.Parallel()
+		input := `name: home
+base_url: https://api.example.com
+device_defaults: &device_defaults
+  sub_resources:
+    sensors:
+      description: Sensors
+      id_feild: sensor_id
+      endpoints:
+        list:
+          method: GET
+          path: /devices/{id}/sensors
+          description: List sensors
+resources:
+  devices:
+    <<: *device_defaults
+    description: Devices
+    endpoints:
+      list:
+        method: GET
+        path: /devices
+        description: List devices
+`
+		_, err := ParseBytes([]byte(input))
+		require.ErrorContains(t, err, `resource "devices.sensors" contains unknown field "id_feild"`)
+	})
+
+	t.Run("unknown resource key is surfaced by name", func(t *testing.T) {
+		t.Parallel()
+		input := `name: home
+base_url: https://api.example.com
+resources:
+  states:
+    description: Entity states
+    cacheable: false
+    endpoints:
+      list:
+        method: GET
+        path: /states
+        description: List states
+`
+		_, err := ParseBytes([]byte(input))
+		require.ErrorContains(t, err, `resource "states" contains unknown field "cacheable"`)
+	})
+
+	t.Run("unknown sub-resource key is surfaced by name", func(t *testing.T) {
+		t.Parallel()
+		input := `name: home
+base_url: https://api.example.com
+resources:
+  devices:
+    description: Devices
+    endpoints:
+      list:
+        method: GET
+        path: /devices
+        description: List devices
+    sub_resources:
+      sensors:
+        description: Sensors
+        id_feild: sensor_id
+        endpoints:
+          list:
+            method: GET
+            path: /devices/{id}/sensors
+            description: List sensors
+`
+		_, err := ParseBytes([]byte(input))
+		require.ErrorContains(t, err, `resource "devices.sensors" contains unknown field "id_feild"`)
+	})
+
+	t.Run("unknown auth key is surfaced by name", func(t *testing.T) {
+		t.Parallel()
+		input := `name: notionapi
+base_url: https://api.notion.so
+auth:
+  type: cookie
+  cookie_domain: ".notion.so"
+  required_cookies:
+    - token_v2
+resources:
+  pages:
+    endpoints:
+      list:
+        method: GET
+        path: /pages
+`
+		_, err := ParseBytes([]byte(input))
+		require.ErrorContains(t, err, `auth contains unknown field "required_cookies"`)
+	})
+
+	t.Run("auth YAML merge is accepted and validated", func(t *testing.T) {
+		t.Parallel()
+		input := `name: merged-auth
+base_url: https://api.example.com
+auth_defaults: &auth_defaults
+  type: bearer_token
+  header: Authorization
+  env_vars:
+    - MERGED_AUTH_TOKEN
+auth:
+  <<: *auth_defaults
+  format: "Bearer {token}"
+resources:
+  pages:
+    endpoints:
+      list:
+        method: GET
+        path: /pages
+`
+		s, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
+		assert.Equal(t, "bearer_token", s.Auth.Type)
+		assert.Equal(t, []string{"MERGED_AUTH_TOKEN"}, s.Auth.EnvVars)
+	})
+
+	t.Run("unknown auth key in YAML merge is surfaced", func(t *testing.T) {
+		t.Parallel()
+		input := `name: merged-auth
+base_url: https://api.example.com
+auth_defaults: &auth_defaults
+  type: bearer_token
+  required_cookies:
+    - token_v2
+auth:
+  <<: *auth_defaults
+  format: "Bearer {token}"
+  env_vars:
+    - MERGED_AUTH_TOKEN
+resources:
+  pages:
+    endpoints:
+      list:
+        method: GET
+        path: /pages
+`
+		_, err := ParseBytes([]byte(input))
+		require.ErrorContains(t, err, `auth contains unknown field "required_cookies"`)
 	})
 
 	t.Run("invalid YAML still returns error", func(t *testing.T) {
@@ -3153,6 +3875,16 @@ func TestCacheShareValidation(t *testing.T) {
 			wantErr: "appears more than once",
 		},
 		{
+			name:    "share default_repo relative path rejected",
+			share:   ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultRepo: "./snapshots.git"},
+			wantErr: "share.default_repo \"./snapshots.git\" is a relative path",
+		},
+		{
+			name:    "share default_repo bare relative path rejected",
+			share:   ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultRepo: "team/snapshots.git"},
+			wantErr: "is a relative path",
+		},
+		{
 			name:    "cache stale_after invalid duration",
 			cache:   CacheConfig{Enabled: true, StaleAfter: "yesterday"},
 			wantErr: "not a valid Go duration",
@@ -3232,6 +3964,22 @@ func TestCacheShareAcceptsValidShapes(t *testing.T) {
 			share: ShareConfig{Enabled: true, SnapshotTables: []string{"items", "teams", "sync_state"}},
 		},
 		{
+			name:  "share default_repo URL",
+			share: ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultRepo: "https://example.invalid/acme/snapshots.git"},
+		},
+		{
+			name:  "share default_repo scp-style",
+			share: ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultRepo: "git@github.com:acme/snapshots.git"},
+		},
+		{
+			name:  "share default_repo absolute Unix path",
+			share: ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultRepo: "/srv/git/snapshots.git"},
+		},
+		{
+			name:  "share default_repo absolute Windows path",
+			share: ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultRepo: `C:\git\snapshots.git`},
+		},
+		{
 			name:  "cache and share both enabled",
 			cache: CacheConfig{Enabled: true, StaleAfter: "6h"},
 			share: ShareConfig{Enabled: true, SnapshotTables: []string{"items"}, DefaultBranch: "main"},
@@ -3304,6 +4052,32 @@ learn: {}
 		assert.Empty(t, s.Learn.EntityLookupSeeds)
 	})
 
+	t.Run("enabled false records explicit legacy opt-out", func(t *testing.T) {
+		input := `
+name: demo
+base_url: http://x
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/demo/config.toml
+resources:
+  items:
+    description: "Items"
+    endpoints:
+      list:
+        method: GET
+        path: /items
+learn:
+  enabled: false
+`
+		s, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
+		require.NoError(t, s.Validate())
+		assert.False(t, s.Learn.Enabled)
+		assert.True(t, s.Learn.EnabledSet)
+	})
+
 	t.Run("absent block: omitting learn yields zero-value LearnConfig", func(t *testing.T) {
 		input := `
 name: demo
@@ -3341,6 +4115,22 @@ resources:
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ticker_patterns[0]")
 		assert.Contains(t, err.Error(), "not a valid Go regexp")
+	})
+
+	t.Run("greedy lowercase ticker pattern rejected against seeded playbook examples", func(t *testing.T) {
+		s := APISpec{
+			Name:      "demo",
+			BaseURL:   "http://x",
+			Resources: map[string]Resource{"items": {Endpoints: map[string]Endpoint{"list": {Method: "GET", Path: "/items"}}}},
+			Learn: LearnConfig{
+				Enabled:        true,
+				TickerPatterns: []string{`^[a-z0-9]{2,12}$`},
+			},
+		}
+		err := s.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ticker_patterns[0]")
+		assert.Contains(t, err.Error(), "alpha example query")
 	})
 
 	t.Run("bad seed kind with whitespace rejected", func(t *testing.T) {
@@ -3427,6 +4217,185 @@ resources:
 		}
 		require.NoError(t, s.Validate())
 		assert.Equal(t, []string{"valid", "also-valid"}, s.Learn.Stopwords)
+	})
+}
+
+func TestLearnConfigDisabledAndSynonyms(t *testing.T) {
+	learnSpecYAML := func(learnBlock string) []byte {
+		return []byte(`
+name: demo
+base_url: http://x
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/demo/config.toml
+resources:
+  items:
+    description: "Items"
+    endpoints:
+      list:
+        method: GET
+        path: /items
+` + learnBlock)
+	}
+
+	t.Run("disabled round-trips through parse and marshal", func(t *testing.T) {
+		s, err := ParseBytes(learnSpecYAML("learn:\n  disabled: true\n"))
+		require.NoError(t, err)
+		assert.True(t, s.Learn.Disabled)
+		assert.False(t, s.Learn.Enabled)
+
+		out, err := yaml.Marshal(s.Learn)
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "disabled: true")
+
+		var back LearnConfig
+		require.NoError(t, yaml.Unmarshal(out, &back))
+		assert.True(t, back.Disabled)
+	})
+
+	t.Run("disabled true with enabled true rejected as contradictory, naming both fields", func(t *testing.T) {
+		_, err := ParseBytes(learnSpecYAML("learn:\n  disabled: true\n  enabled: true\n"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "learn.disabled")
+		assert.Contains(t, err.Error(), "learn.enabled")
+	})
+
+	t.Run("enabled false alone parses cleanly as a legacy opt-out", func(t *testing.T) {
+		s, err := ParseBytes(learnSpecYAML("learn:\n  enabled: false\n"))
+		require.NoError(t, err)
+		assert.False(t, s.Learn.Enabled)
+		assert.True(t, s.Learn.EnabledSet)
+		assert.False(t, s.Learn.Disabled)
+
+		out, err := yaml.Marshal(s.Learn)
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "enabled: false")
+
+		var back LearnConfig
+		require.NoError(t, yaml.Unmarshal(out, &back))
+		assert.False(t, back.Enabled)
+		assert.True(t, back.EnabledSet)
+	})
+
+	t.Run("synonyms round-trip through parse", func(t *testing.T) {
+		s, err := ParseBytes(learnSpecYAML("learn:\n  enabled: true\n  synonyms:\n    last night: yesterday\n"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"last night": "yesterday"}, s.Learn.Synonyms)
+	})
+
+	synonymCases := []struct {
+		name     string
+		synonyms map[string]string
+		wantErr  string
+	}{
+		{
+			name:     "valid lowercase pair accepted",
+			synonyms: map[string]string{"last night": "yesterday"},
+		},
+		{
+			name:     "empty key rejected",
+			synonyms: map[string]string{"": "yesterday"},
+			wantErr:  "learn.synonyms",
+		},
+		{
+			name:     "empty value rejected",
+			synonyms: map[string]string{"last night": ""},
+			wantErr:  "learn.synonyms",
+		},
+		{
+			name:     "uppercase key rejected",
+			synonyms: map[string]string{"Last Night": "yesterday"},
+			wantErr:  "lowercase",
+		},
+		{
+			name:     "uppercase value rejected",
+			synonyms: map[string]string{"last night": "Yesterday"},
+			wantErr:  "lowercase",
+		},
+		{
+			name:     "self-referential pair rejected",
+			synonyms: map[string]string{"yesterday": "yesterday"},
+			wantErr:  "itself",
+		},
+		{
+			name:     "chained pair rejected: a value must not itself be a key",
+			synonyms: map[string]string{"last night": "yesterday", "yesterday": "prior day"},
+			wantErr:  "chain",
+		},
+	}
+	for _, tc := range synonymCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := APISpec{
+				Name:      "demo",
+				BaseURL:   "http://x",
+				Resources: map[string]Resource{"items": {Endpoints: map[string]Endpoint{"list": {Method: "GET", Path: "/items"}}}},
+				Learn: LearnConfig{
+					Enabled:  true,
+					Synonyms: tc.synonyms,
+				},
+			}
+			err := s.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestApplyLearnLoopDefault(t *testing.T) {
+	base := func() *APISpec {
+		return &APISpec{Name: "demo"}
+	}
+
+	t.Run("learn-less spec defaults Enabled on and writes the info line", func(t *testing.T) {
+		s := base()
+		var buf bytes.Buffer
+		s.ApplyLearnLoopDefault(&buf)
+		assert.True(t, s.Learn.Enabled)
+		assert.Contains(t, buf.String(), "defaulting self-learning loop on (opt out with learn.disabled: true)")
+	})
+
+	t.Run("disabled spec short-circuits with no change and no output", func(t *testing.T) {
+		s := base()
+		s.Learn.Disabled = true
+		var buf bytes.Buffer
+		s.ApplyLearnLoopDefault(&buf)
+		assert.False(t, s.Learn.Enabled)
+		assert.True(t, s.Learn.Disabled)
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("explicit enabled false short-circuits with no change and no output", func(t *testing.T) {
+		s := base()
+		s.Learn.EnabledSet = true
+		var buf bytes.Buffer
+		s.ApplyLearnLoopDefault(&buf)
+		assert.False(t, s.Learn.Enabled)
+		assert.True(t, s.Learn.EnabledSet)
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("explicitly enabled spec is a no-op with no output", func(t *testing.T) {
+		s := base()
+		s.Learn.Enabled = true
+		s.Learn.Stopwords = []string{"the"}
+		var buf bytes.Buffer
+		s.ApplyLearnLoopDefault(&buf)
+		assert.True(t, s.Learn.Enabled)
+		assert.Equal(t, []string{"the"}, s.Learn.Stopwords)
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("nil receiver is safe", func(t *testing.T) {
+		var s *APISpec
+		var buf bytes.Buffer
+		s.ApplyLearnLoopDefault(&buf)
+		assert.Empty(t, buf.String())
 	})
 }
 
@@ -3702,6 +4671,40 @@ func TestMCPIntentsValidation(t *testing.T) {
 	}
 }
 
+// TestValidateIntentsRejectsIllegalParamName pins that intent param names are
+// validated against the Anthropic MCP tool property-key grammar
+// (MCPPropertyKeyPattern): intent params are emitted verbatim as MCP schema
+// keys, and an illegal key (e.g. the fathom-style recorded_by[]) bricks the
+// calling agent session at schema load (HelpFlow/aos-build#165).
+func TestValidateIntentsRejectsIllegalParamName(t *testing.T) {
+	t.Parallel()
+	s := APISpec{
+		Name:    "demo",
+		BaseURL: "http://x",
+		Resources: map[string]Resource{
+			"items": {
+				Endpoints: map[string]Endpoint{
+					"get":  {Method: "GET", Path: "/items/{id}"},
+					"list": {Method: "GET", Path: "/items"},
+				},
+			},
+		},
+		MCP: MCPConfig{Intents: []Intent{{
+			Name:        "get_item",
+			Description: "Get an item",
+			Params:      []IntentParam{{Name: "recorded_by[]", Type: "string", Required: true, Description: "id"}},
+			Steps: []IntentStep{
+				{Endpoint: "items.get", Capture: "item"},
+			},
+			Returns: "item",
+		}}},
+	}
+	err := s.Validate()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "recorded_by[]")
+	require.ErrorContains(t, err, MCPPropertyKeyPattern)
+}
+
 func TestMCPOrchestrationValidation(t *testing.T) {
 	base := func(mcp MCPConfig) APISpec {
 		return APISpec{
@@ -3860,7 +4863,9 @@ func TestHTTPTransportValidationAndDefaults(t *testing.T) {
 
 	sniffed := base
 	sniffed.SpecSource = "sniffed"
-	assert.Equal(t, HTTPTransportBrowserChromeH2, sniffed.EffectiveHTTPTransport())
+	assert.Equal(t, HTTPTransportBrowserChrome, sniffed.EffectiveHTTPTransport())
+	assert.True(t, sniffed.UsesBrowserHTTPTransport())
+	assert.False(t, sniffed.UsesBrowserHTTP2Transport())
 	require.NoError(t, sniffed.Validate())
 
 	browserHTTP := base
@@ -3873,7 +4878,14 @@ func TestHTTPTransportValidationAndDefaults(t *testing.T) {
 
 	community := base
 	community.SpecSource = "community"
-	assert.Equal(t, HTTPTransportBrowserChromeH2, community.EffectiveHTTPTransport())
+	assert.Equal(t, HTTPTransportBrowserChrome, community.EffectiveHTTPTransport())
+	assert.True(t, community.UsesBrowserHTTPTransport())
+	assert.False(t, community.UsesBrowserHTTP2Transport())
+
+	communityH2 := community
+	communityH2.HTTPTransport = HTTPTransportBrowserChromeH2
+	assert.Equal(t, HTTPTransportBrowserChromeH2, communityH2.EffectiveHTTPTransport())
+	assert.True(t, communityH2.UsesBrowserHTTP2Transport())
 
 	browserChrome := base
 	browserChrome.HTTPTransport = HTTPTransportBrowserChrome
@@ -4100,6 +5112,7 @@ func TestHTMLResponseExtractionValidation(t *testing.T) {
 	require.NoError(t, base.Validate())
 	assert.True(t, base.HasHTMLExtraction())
 	assert.True(t, base.Resources["posts"].Endpoints["list"].UsesHTMLResponse())
+	assert.True(t, base.Resources["posts"].Endpoints["list"].LacksJSONSyncEnumeration())
 
 	csvSpec := validHTMLSpec()
 	ep := csvSpec.Resources["posts"].Endpoints["list"]
@@ -4108,10 +5121,29 @@ func TestHTMLResponseExtractionValidation(t *testing.T) {
 	csvSpec.Resources["posts"].Endpoints["list"] = ep
 	require.NoError(t, csvSpec.Validate())
 	assert.True(t, csvSpec.Resources["posts"].Endpoints["list"].UsesCSVResponse())
+	assert.False(t, csvSpec.Resources["posts"].Endpoints["list"].LacksJSONSyncEnumeration())
+
+	xmlSpec := validHTMLSpec()
+	ep = xmlSpec.Resources["posts"].Endpoints["list"]
+	ep.ResponseFormat = ResponseFormatXML
+	ep.HTMLExtract = nil
+	xmlSpec.Resources["posts"].Endpoints["list"] = ep
+	require.NoError(t, xmlSpec.Validate())
+	assert.True(t, xmlSpec.Resources["posts"].Endpoints["list"].UsesXMLResponse())
+	assert.True(t, xmlSpec.HasXMLResponse())
+	assert.False(t, xmlSpec.Resources["posts"].Endpoints["list"].LacksJSONSyncEnumeration())
+
+	mixedSpec := validHTMLSpec()
+	ep = mixedSpec.Resources["posts"].Endpoints["list"]
+	ep.ResponseFormat = ResponseFormatXML
+	ep.HTMLExtract = nil
+	mixedSpec.Resources["posts"].Endpoints["list"] = ep
+	mixedSpec.Resources["posts"].Endpoints["get"] = Endpoint{Method: "GET", Path: "/posts/{id}", Description: "Get a post (JSON)"}
+	assert.True(t, mixedSpec.HasXMLResponse())
 
 	badFormat := validHTMLSpec()
 	ep = badFormat.Resources["posts"].Endpoints["list"]
-	ep.ResponseFormat = "xml"
+	ep.ResponseFormat = "yaml"
 	badFormat.Resources["posts"].Endpoints["list"] = ep
 	require.ErrorContains(t, badFormat.Validate(), "response_format must be one of")
 
@@ -4176,6 +5208,17 @@ func TestValidateDataSourceStrategy(t *testing.T) {
 	items.Endpoints["list"] = endpoint
 	bad.Resources["items"] = items
 	require.ErrorContains(t, bad.Validate(), "data_source_strategy")
+}
+
+func TestLacksJSONSyncEnumeration(t *testing.T) {
+	t.Parallel()
+	assert.True(t, LacksJSONSyncEnumeration(ResponseFormatHTML))
+	assert.True(t, LacksJSONSyncEnumeration(ResponseFormatBinary))
+	assert.True(t, LacksJSONSyncEnumeration(ResponseFormatText))
+	assert.False(t, LacksJSONSyncEnumeration(""))
+	assert.False(t, LacksJSONSyncEnumeration(ResponseFormatJSON))
+	assert.False(t, LacksJSONSyncEnumeration(ResponseFormatCSV))
+	assert.False(t, LacksJSONSyncEnumeration(ResponseFormatXML))
 }
 
 func TestHTMLExtract_EmbeddedJSONMode(t *testing.T) {
@@ -4624,6 +5667,34 @@ resources:
 		assert.Empty(t, s.GlobalPathTemplateVars)
 		assert.Contains(t, paramNames(s.Resources["accounts"].Endpoints["list"].Params), "profile")
 	})
+
+	t.Run("keeps insecure root flag collision positional", func(t *testing.T) {
+		t.Parallel()
+		input := `name: testapi
+base_url: https://api.example.com
+endpoint_template_vars: [insecure]
+endpoint_template_env_overrides:
+  insecure: TESTAPI_INSECURE
+auth:
+  type: bearer_token
+  env_vars: [TESTAPI_TOKEN]
+resources:
+  accounts:
+    description: Accounts
+    endpoints:
+      list:
+        method: GET
+        path: /modes/{insecure}/accounts
+      get:
+        method: GET
+        path: /modes/{insecure}/accounts/{account_id}
+`
+		s, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
+
+		assert.Empty(t, s.GlobalPathTemplateVars)
+		assert.Contains(t, paramNames(s.Resources["accounts"].Endpoints["list"].Params), "insecure")
+	})
 }
 
 func TestReservedRootFlagsMatchRootTemplate(t *testing.T) {
@@ -4946,6 +6017,28 @@ resources:
 		assert.Contains(t, err.Error(), "shadow framework cobra command", "error must explain the failure mode")
 	})
 
+	t.Run("CamelCase resource is normalized before framework collision check", func(t *testing.T) {
+		t.Parallel()
+		input := `name: testapi
+base_url: https://api.example.com
+auth:
+  type: bearer_token
+  env_vars: [TESTAPI_TOKEN]
+resources:
+  AgentContext:
+    description: API agent context
+    endpoints:
+      list:
+        method: GET
+        path: /agent-context
+        description: List API agent context
+`
+		_, err := ParseBytes([]byte(input))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `"AgentContext"`)
+		assert.Contains(t, err.Error(), `framework cobra command "agent-context"`)
+	})
+
 	t.Run("rename suggestion uses api slug when spec name is set", func(t *testing.T) {
 		t.Parallel()
 		input := `name: pokeapi
@@ -5046,6 +6139,45 @@ resources:
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `"live"`)
 		assert.Contains(t, err.Error(), "shadow framework cobra command")
+	})
+
+	t.Run("whoami resource passes for a credential-free CLI", func(t *testing.T) {
+		t.Parallel()
+		input := `name: testapi
+base_url: https://api.example.com
+auth:
+  type: none
+resources:
+  whoami:
+    description: Public identity metadata
+    endpoints:
+      get:
+        method: GET
+        path: /whoami
+        description: Get public identity metadata
+`
+		_, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
+	})
+
+	t.Run("whoami resource passes for an authenticated CLI without a known platform adapter", func(t *testing.T) {
+		t.Parallel()
+		input := `name: testapi
+base_url: https://api.example.com
+auth:
+  type: bearer_token
+  env_vars: [TESTAPI_TOKEN]
+resources:
+  whoami:
+    description: API identity metadata
+    endpoints:
+      get:
+        method: GET
+        path: /whoami
+        description: Get API identity metadata
+`
+		_, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
 	})
 
 	t.Run("login resource is rejected for oauth2 auth-code CLIs", func(t *testing.T) {
@@ -5411,6 +6543,35 @@ func TestValidateRejectsBasePathWithProxyEnvelope(t *testing.T) {
 	assert.Contains(t, err.Error(), "base_path")
 }
 
+func TestValidateRejectsRawRequestWithProxyEnvelope(t *testing.T) {
+	t.Parallel()
+
+	s := &APISpec{
+		Name:          "proxyraw",
+		Version:       "0.1.0",
+		BaseURL:       "https://proxy.example.com",
+		ClientPattern: "proxy-envelope",
+		Resources: map[string]Resource{
+			"uploads": {
+				Endpoints: map[string]Endpoint{
+					"create": {
+						Method:             "POST",
+						Path:               "/uploads",
+						Description:        "Upload raw bytes",
+						RequestContentType: "application/octet-stream",
+						BodyRequired:       true,
+					},
+				},
+			},
+		},
+	}
+
+	err := s.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "proxy-envelope")
+	assert.Contains(t, err.Error(), "raw request bodies")
+}
+
 // TestValidateAcceptsResourceBaseURLWithoutProxyEnvelope — the same
 // resource override is accepted when client_pattern is not the proxy
 // flavor. Negative cases (no resource override, proxy-envelope alone)
@@ -5586,6 +6747,27 @@ func TestNormalizeCookieDomain(t *testing.T) {
 			assert.Equal(t, tc.wantDomain, s.Auth.CookieDomain)
 		})
 	}
+}
+
+func TestResolveEndpointTemplateEnvNameRejectsAuthCollision(t *testing.T) {
+	t.Parallel()
+
+	s := &APISpec{
+		Name:                 "shopify",
+		EndpointTemplateVars: []string{"shop", "access_token"},
+		EndpointTemplateEnvOverrides: map[string]string{
+			"shop": "SHOPIFY_ACCESS_TOKEN",
+		},
+		Auth: AuthConfig{EnvVars: []string{"SHOPIFY_ACCESS_TOKEN"}},
+	}
+
+	assert.Equal(t, "SHOPIFY_SHOP", s.EndpointTemplateEnvName("shop"))
+	assert.Equal(t, "SHOPIFY_ACCESS_TOKEN", s.EndpointTemplateEnvName("access_token"))
+
+	s.DropCollidingEndpointTemplateEnvOverrides()
+	_, kept := s.EndpointTemplateEnvOverrides["shop"]
+	assert.False(t, kept)
+	assert.Equal(t, "SHOPIFY_SHOP", s.EndpointTemplateEnvName("shop"))
 }
 
 func TestInferEndpointTemplateVarsFromBaseURLs(t *testing.T) {
@@ -6425,6 +7607,8 @@ func TestAuthHasCookies(t *testing.T) {
 		{name: "cookie-typed with cookie list", auth: AuthConfig{Type: "cookie", Cookies: []string{"session_id"}}, want: true},
 		{name: "composed-typed with cookie list", auth: AuthConfig{Type: "composed", Cookies: []string{"session_id", "csrf"}}, want: true},
 		{name: "composed-typed without cookie list", auth: AuthConfig{Type: "composed"}, want: false},
+		{name: "cookie-typed with blank-only list", auth: AuthConfig{Type: "cookie", Cookies: []string{" "}}, want: false},
+		{name: "cookie-typed with one real name", auth: AuthConfig{Type: "cookie", Cookies: []string{" ", "session_id"}}, want: true},
 		{name: "bearer with no cookies", auth: AuthConfig{Type: "bearer_token"}, want: false},
 		{name: "empty", auth: AuthConfig{}, want: false},
 	}
@@ -6444,6 +7628,7 @@ func TestAuthHasNonCookieAuth(t *testing.T) {
 		{name: "env var specs", auth: AuthConfig{EnvVarSpecs: []AuthEnvVar{{Name: "API_TOKEN"}}}, want: true},
 		{name: "legacy env vars", auth: AuthConfig{EnvVars: []string{"API_TOKEN"}}, want: true},
 		{name: "cookie-only", auth: AuthConfig{Type: "cookie", Cookies: []string{"session_id"}}, want: false},
+		{name: "none with leftover env vars", auth: AuthConfig{Type: "none", EnvVars: []string{"EXAMPLE_API_KEY"}}, want: false},
 		{name: "empty", auth: AuthConfig{}, want: false},
 	}
 	for _, tt := range tests {
@@ -6540,6 +7725,42 @@ resources:
 		assert.Equal(t, "org_id", ep.Params[0].Name)
 		require.Len(t, ep.Body, 1)
 		assert.Equal(t, "name", ep.Body[0].Name)
+	})
+
+	t.Run("POST endpoint keeps explicit query and header params", func(t *testing.T) {
+		t.Parallel()
+		input := header + `  messages:
+    description: Message endpoints
+    endpoints:
+      create:
+        method: POST
+        path: /messages
+        description: Create message
+        params:
+          - name: mode
+            in: query
+            type: string
+          - name: X-Request-ID
+            in: header
+            type: string
+          - name: text
+            type: string
+`
+		s, err := ParseBytes([]byte(input))
+		require.NoError(t, err)
+		ep := s.Resources["messages"].Endpoints["create"]
+		require.Len(t, ep.Params, 2)
+		assert.ElementsMatch(t, []string{"mode", "X-Request-ID"}, []string{ep.Params[0].Name, ep.Params[1].Name})
+		require.Len(t, ep.Body, 1)
+		assert.Equal(t, "text", ep.Body[0].Name)
+		for _, param := range ep.Params {
+			if param.Name == "mode" {
+				assert.Equal(t, "query", param.In)
+			}
+			if param.Name == "X-Request-ID" {
+				assert.Equal(t, "header", param.In)
+			}
+		}
 	})
 
 	t.Run("GET endpoint params are not promoted", func(t *testing.T) {

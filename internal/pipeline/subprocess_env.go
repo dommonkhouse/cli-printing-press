@@ -147,6 +147,7 @@ var (
 	scopedHomeDirMu       sync.RWMutex
 	scopedHomeDir         string
 	scopedHomeCLIEnvNames []string
+	scopedStripEnvNames   []string
 )
 
 // currentSubprocessHome returns the active scoped home or "" if none.
@@ -160,6 +161,56 @@ func currentSubprocessCLIEnvNames() []string {
 	scopedHomeDirMu.RLock()
 	defer scopedHomeDirMu.RUnlock()
 	return append([]string(nil), scopedHomeCLIEnvNames...)
+}
+
+func currentSubprocessStripEnvNames() []string {
+	scopedHomeDirMu.RLock()
+	defer scopedHomeDirMu.RUnlock()
+	return append([]string(nil), scopedStripEnvNames...)
+}
+
+// installSubprocessEnvStrip drops named env vars from printed-CLI
+// subprocesses for the rest of the scoped session. Used by live dogfood
+// so a rotating refresh token in --auth-env cannot override the shared
+// credential file. Restores the previous strip list on cleanup.
+func installSubprocessEnvStrip(names []string) func() {
+	scopedHomeDirMu.Lock()
+	prev := append([]string(nil), scopedStripEnvNames...)
+	scopedStripEnvNames = append([]string(nil), names...)
+	scopedHomeDirMu.Unlock()
+	return func() {
+		scopedHomeDirMu.Lock()
+		scopedStripEnvNames = prev
+		scopedHomeDirMu.Unlock()
+	}
+}
+
+func applyEnvStrip(env []string, names []string) []string {
+	if len(env) == 0 || len(names) == 0 {
+		return env
+	}
+	drop := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		drop[name] = struct{}{}
+	}
+	if len(drop) == 0 {
+		return env
+	}
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, found := strings.Cut(entry, "=")
+		if found {
+			if _, ok := drop[key]; ok {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // installScopedSubprocessHome installs homeDir as the active scoped
@@ -200,7 +251,8 @@ func scopeSubprocessHome(cliNames ...string) (func(), error) {
 // subprocessEnv returns os.Environ() with the active scoped home
 // overlaid, or os.Environ() unchanged when no session is active.
 func subprocessEnv() []string {
-	return applyScopedConfigHome(os.Environ(), currentSubprocessHome(), currentSubprocessCLIEnvNames()...)
+	env := applyScopedConfigHome(os.Environ(), currentSubprocessHome(), currentSubprocessCLIEnvNames()...)
+	return applyEnvStrip(env, currentSubprocessStripEnvNames())
 }
 
 // applyDefaultSubprocessEnv installs subprocessEnv() on cmd if the
@@ -211,4 +263,40 @@ func applyDefaultSubprocessEnv(cmd *exec.Cmd) {
 		return
 	}
 	cmd.Env = subprocessEnv()
+}
+
+// applySubprocessEnv sets the printed CLI's environment. A nil env is the
+// scoped subprocess snapshot. An explicit env is copied so a later append
+// on the caller's slice cannot drop mock-mode overrides, and so an empty
+// slice stays empty instead of inheriting the parent process environment.
+func applySubprocessEnv(cmd *exec.Cmd, env []string) {
+	if cmd == nil {
+		return
+	}
+	if env == nil {
+		applyDefaultSubprocessEnv(cmd)
+		return
+	}
+	// Copy into a non-nil slice. append onto a nil base returns nil when
+	// env is empty, and a nil cmd.Env makes the child inherit the parent
+	// process environment.
+	cloned := make([]string, len(env))
+	copy(cloned, env)
+	cmd.Env = cloned
+}
+
+// putEnv sets key to value, dropping every earlier assignment of that same
+// key. Ambient credentials are copied in by subprocessEnv and must not win
+// just because they appear first. The match is the key before the first '=',
+// so PRINTING_PRESS_VERIFY does not collide with PRINTING_PRESS_VERIFY_LIVE_HTTP.
+func putEnv(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		name, _, ok := strings.Cut(entry, "=")
+		if ok && name == key {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, key+"="+value)
 }

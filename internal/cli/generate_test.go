@@ -101,6 +101,242 @@ func staleGeneratedCommand() {}
 	runGoCommandForCLITest(t, outputDir, "build", "./cmd/regenapp-pp-cli")
 }
 
+func TestGenerateCmdForceListsPreservedHookCommands(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "hookregen")
+	require.NoError(t, os.WriteFile(specPath, []byte(`name: hookregen
+description: Hook regen API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/hookregen-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+
+	runGenerate := func() {
+		t.Helper()
+		cmd := newGenerateCmd()
+		cmd.SetArgs([]string{
+			"--spec", specPath,
+			"--output", outputDir,
+			"--validate=false",
+			"--force",
+		})
+		require.NoError(t, cmd.Execute())
+	}
+
+	runGenerate()
+
+	hookPath := filepath.Join(outputDir, "internal", "cli", "notes.go")
+	require.NoError(t, os.WriteFile(hookPath, []byte(`package cli
+
+import "github.com/spf13/cobra"
+
+func init() {
+	registerNovelCommand(func(root *cobra.Command, flags *rootFlags) {
+		root.AddCommand(&cobra.Command{Use: "notes", Short: "Operator notes"})
+	})
+}
+`), 0o644))
+
+	readmeBefore, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(readmeBefore), "hookregen-pp-cli notes")
+
+	runGenerate()
+
+	hookGot, err := os.ReadFile(hookPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(hookGot), `Use: "notes"`)
+
+	readme, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
+	require.NoError(t, err)
+	skill, err := os.ReadFile(filepath.Join(outputDir, "SKILL.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(readme), "hookregen-pp-cli notes")
+	assert.Contains(t, string(readme), "Operator notes")
+	assert.Contains(t, skillCommandReference(string(skill)), "hookregen-pp-cli notes")
+}
+
+func skillCommandReference(skill string) string {
+	const heading = "## Command Reference\n"
+	_, rest, found := strings.Cut(skill, heading)
+	if !found {
+		return ""
+	}
+	if before, _, ok := strings.Cut(rest, "\n## "); ok {
+		return before
+	}
+	return rest
+}
+
+func TestGenerateCmdForcePreservesDocumentedHandAuthoredFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "handapp")
+	require.NoError(t, os.WriteFile(specPath, []byte(`name: handapp
+description: Hand-authored preserve API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/handapp-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+
+	runGenerate := func() string {
+		t.Helper()
+		cmd := newGenerateCmd()
+		cmd.SetArgs([]string{
+			"--spec", specPath,
+			"--output", outputDir,
+			"--validate=false",
+			"--force",
+		})
+		stderr, err := runWithCapturedStderr(t, cmd.Execute)
+		require.NoError(t, err)
+		return stderr
+	}
+
+	runGenerate()
+
+	files := map[string][]byte{
+		filepath.Join("internal", "handpkg", "client.go"): []byte(`package handpkg
+
+func GraphQLSentinel() string { return "hand-authored package" }
+`),
+		filepath.Join("internal", "store", "handapp_migrations.go"): []byte(`package store
+
+func HandappMigrationsSentinel() string { return "migrations" }
+`),
+		filepath.Join("internal", "client", "handapp_headers.go"): []byte(`package client
+
+func HandappHeadersSentinel() string { return "headers" }
+`),
+		filepath.Join("internal", "cli", "handapp_auth.go"): []byte(`package cli
+
+func HandappAuthSentinel() string { return "auth" }
+`),
+	}
+	for rel, content := range files {
+		path := filepath.Join(outputDir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, content, 0o644))
+	}
+
+	stderr := runGenerate()
+	assert.NotContains(t, stderr, forceHandAuthoredDeleteWarning,
+		"same-spec --force must not treat preserved hand-authored files as deletes")
+
+	for rel, want := range files {
+		got, err := os.ReadFile(filepath.Join(outputDir, rel))
+		require.NoError(t, err, "%s must survive same-spec generate --force", rel)
+		assert.Equal(t, string(want), string(got), "%s must survive same-spec generate --force verbatim", rel)
+	}
+}
+
+func TestGenerateCmdForceConfirmsMarkerlessDelete(t *testing.T) {
+	dir := t.TempDir()
+	outputDir := filepath.Join(dir, "confirmapp")
+	specA := filepath.Join(dir, "spec_a.yaml")
+	specB := filepath.Join(dir, "spec_b.yaml")
+
+	specBody := func(name string) []byte {
+		return []byte(`name: ` + name + `
+description: Confirm-delete fixture API ` + name + `
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/` + name + `-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`)
+	}
+	require.NoError(t, os.WriteFile(specA, specBody("confirmapp"), 0o644))
+	require.NoError(t, os.WriteFile(specB, specBody("confirmapprenamed"), 0o644))
+
+	runGenerate := func(specFile string, extra ...string) (string, error) {
+		cmd := newGenerateCmd()
+		args := []string{
+			"--spec", specFile,
+			"--output", outputDir,
+			"--validate=false",
+			"--force",
+		}
+		cmd.SetArgs(append(args, extra...))
+		return runWithCapturedStderr(t, cmd.Execute)
+	}
+
+	_, err := runGenerate(specA)
+	require.NoError(t, err)
+
+	clientPath := filepath.Join(outputDir, "internal", "client", "client.go")
+	handReplaced := []byte(`package client
+
+func HandReplacedClient() string { return "do not drop silently" }
+`)
+	require.NoError(t, os.WriteFile(clientPath, handReplaced, 0o644))
+
+	stderr, err := runGenerate(specB)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pass --yes to confirm")
+	assert.Contains(t, stderr, forceHandAuthoredDeleteWarning)
+	assert.Contains(t, stderr, "internal/client/client.go")
+
+	got, readErr := os.ReadFile(clientPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(handReplaced), string(got),
+		"refusing confirmation must restore the pre-force tree")
+
+	stderr, err = runGenerate(specB, "--yes")
+	require.NoError(t, err)
+	assert.Contains(t, stderr, forceHandAuthoredDeleteWarning)
+	assert.Contains(t, stderr, "internal/client/client.go")
+
+	got, readErr = os.ReadFile(clientPath)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(got), "Generated by CLI Printing Press")
+	assert.NotContains(t, string(got), "HandReplacedClient")
+
+	stderr, err = runGenerate(specB)
+	require.NoError(t, err, stderr)
+	assert.NotContains(t, stderr, forceHandAuthoredDeleteWarning,
+		"a tree of only generator-owned files must not prompt")
+}
+
 func TestGenerateCmdForcePreservesLegacyRootVersionLayout(t *testing.T) {
 	t.Parallel()
 
@@ -263,7 +499,7 @@ resources:
 
 	const modulePath = "github.com/mvanhorn/printing-press-library/library/sales-and-crm/tenderned"
 	require.NoError(t, os.MkdirAll(outputDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "go.mod"), []byte("module "+modulePath+"\n\ngo 1.26.4\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "go.mod"), []byte("module "+modulePath+"\n\ngo 1.26.12\n"), 0o644))
 
 	cmd := newGenerateCmd()
 	cmd.SetArgs([]string{
@@ -288,7 +524,7 @@ resources:
 	runGoCommandForCLITest(t, outputDir, "build", "./cmd/tenderned-pp-cli")
 }
 
-func TestFinalizeForceMergeFailsWhenPostMergeBuildBreaks(t *testing.T) {
+func TestFinalizeForceMergeRunsFullValidationAfterSnapshotMerge(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -304,7 +540,7 @@ package cli
 func Execute() {
 }
 
-var _ = missingSymbol
+func snapshotSentinel() string { return "kept" }
 `), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(freshDir, "internal", "cli", "root.go"), []byte(`// Generated by CLI Printing Press. DO NOT EDIT.
 package cli
@@ -312,11 +548,153 @@ package cli
 func Execute() {}
 `), 0o644))
 
-	err := finalizeForceMerge(snapshotDir, freshDir, nil, true)
+	validationRan := false
+	err := finalizeForceMerge(snapshotDir, freshDir, nil, true, func() error {
+		validationRan = true
+		merged, readErr := os.ReadFile(filepath.Join(freshDir, "internal", "cli", "root.go"))
+		if readErr != nil {
+			return readErr
+		}
+		if !strings.Contains(string(merged), "snapshotSentinel") {
+			return fmt.Errorf("validation ran before force snapshot merge")
+		}
+		return fmt.Errorf(`gate "go test ./..." failed: generated test failure`)
+	}, false)
 	require.Error(t, err)
+	assert.True(t, validationRan)
 	assert.Contains(t, err.Error(), "validating post-merge generated project")
-	assert.Contains(t, err.Error(), "go build ./...")
+	assert.Contains(t, err.Error(), "go test ./...")
 	assert.DirExists(t, snapshotDir, "failed post-merge validation must leave the recovery snapshot in place")
+}
+
+func forceRegenMatrixSpec(name string) []byte {
+	return []byte(`name: ` + name + `
+description: Force regen matrix API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/` + name + `-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`)
+}
+
+func runForceRegenMatrixGenerate(t *testing.T, specPath, outputDir string, force bool, validate bool) {
+	t.Helper()
+	cmd := newGenerateCmd()
+	args := []string{"--spec", specPath, "--output", outputDir}
+	if validate {
+		args = append(args, "--validate=true")
+	} else {
+		args = append(args, "--validate=false")
+	}
+	if force {
+		args = append(args, "--force")
+	}
+	cmd.SetArgs(args)
+	require.NoError(t, cmd.Execute())
+}
+
+// A non-force failed tree has no .preserve-* snapshot; --force must not
+// rehydrate the break. Post-merge helpers.go must match a fresh build.
+func TestGenerateCmdForceDoesNotResurrectFailedNonForceTree(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "failtree")
+	freshDir := filepath.Join(dir, "fresh-baseline")
+	require.NoError(t, os.WriteFile(specPath, forceRegenMatrixSpec("failtree"), 0o644))
+
+	runForceRegenMatrixGenerate(t, specPath, outputDir, false, false)
+
+	helpersPath := filepath.Join(outputDir, "internal", "cli", "helpers.go")
+	helpers, err := os.ReadFile(helpersPath)
+	require.NoError(t, err)
+	broken := append(helpers, []byte("\nvar _ = definitelyUndefinedPreserveBreak\n")...)
+	require.NoError(t, os.WriteFile(helpersPath, broken, 0o644))
+
+	runForceRegenMatrixGenerate(t, specPath, outputDir, true, true)
+
+	got, err := os.ReadFile(helpersPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(got), "definitelyUndefinedPreserveBreak",
+		"--force into a failed non-force tree must not resurrect the break")
+
+	runForceRegenMatrixGenerate(t, specPath, freshDir, false, false)
+	want, err := os.ReadFile(filepath.Join(freshDir, "internal", "cli", "helpers.go"))
+	require.NoError(t, err)
+	assert.Equal(t, string(want), string(got),
+		"post-merge helpers.go must match a fresh generation of the same spec")
+
+	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
+	runGoCommandForCLITest(t, outputDir, "build", "./...")
+}
+
+// Same-spec --force must keep a compiling hand-edit on a templated file.
+func TestGenerateCmdForceStillPreservesCompilingHandEdits(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "handedit")
+	require.NoError(t, os.WriteFile(specPath, forceRegenMatrixSpec("handedit"), 0o644))
+
+	runForceRegenMatrixGenerate(t, specPath, outputDir, false, false)
+
+	clientPath := filepath.Join(outputDir, "internal", "client", "client.go")
+	client, err := os.ReadFile(clientPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(clientPath, append(client, []byte("\nfunc HandAuthoredHelper() string { return \"kept\" }\n")...), 0o644))
+
+	runForceRegenMatrixGenerate(t, specPath, outputDir, true, true)
+
+	got, err := os.ReadFile(clientPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "HandAuthoredHelper",
+		"compiling same-spec hand-edits must survive generate --force")
+
+	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
+	runGoCommandForCLITest(t, outputDir, "build", "./cmd/handedit-pp-cli")
+}
+
+func TestGenerateCmdForcePreservesHandEditedGeneratedFuncBody(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "bodyedit")
+	require.NoError(t, os.WriteFile(specPath, forceRegenMatrixSpec("bodyedit"), 0o644))
+
+	runForceRegenMatrixGenerate(t, specPath, outputDir, false, false)
+
+	clientPath := filepath.Join(outputDir, "internal", "client", "client.go")
+	client, err := os.ReadFile(clientPath)
+	require.NoError(t, err)
+	const original = "return c != nil && c.DryRun"
+	require.Contains(t, string(client), original)
+	edited := bytes.Replace(client, []byte(original), []byte("if c == nil {\n\t\treturn false\n\t}\n\treturn c.DryRun"), 1)
+	require.NoError(t, os.WriteFile(clientPath, edited, 0o644))
+
+	runForceRegenMatrixGenerate(t, specPath, outputDir, true, true)
+
+	got, err := os.ReadFile(clientPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "if c == nil",
+		"same-version generate --force must keep a hand-edited generated function body")
+	assert.NotContains(t, string(got), original)
+
+	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
+	runGoCommandForCLITest(t, outputDir, "build", "./cmd/bodyedit-pp-cli")
 }
 
 func TestForceRegenCommandModulePathMatchesVersionMajor(t *testing.T) {
@@ -476,10 +854,220 @@ func TestLoadResearchSourcesReturnsExplicitEmptyManifestNovelFeatures(t *testing
 		Auth: spec.AuthConfig{Type: "none"},
 	}, t.TempDir())
 
-	got := loadResearchSources(gen, researchDir)
+	got := loadResearchSources(gen, researchDir, mustLoadResearch(t, researchDir))
 	require.NotNil(t, got, "empty built list is an explicit fresh result, not unavailable metadata")
 	assert.Empty(t, got)
-	assert.Empty(t, gen.NovelFeatures)
+	require.Len(t, gen.NovelFeatures, 1)
+	assert.Equal(t, "planned scan", gen.NovelFeatures[0].Command)
+}
+
+func TestLoadResearchSourcesRecordsURLLessAlternatives(t *testing.T) {
+	t.Parallel()
+
+	researchDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), []byte(`{
+  "api_name": "altless",
+  "alternatives": [{"name": "other-tool"}]
+}`), 0o644))
+
+	gen := generator.New(&spec.APISpec{
+		Name: "altless",
+		Auth: spec.AuthConfig{Type: "none"},
+	}, t.TempDir())
+	loadResearchSources(gen, researchDir, mustLoadResearch(t, researchDir))
+	assert.True(t, gen.ListedAlternatives)
+	assert.Empty(t, gen.Sources)
+}
+
+func TestLoadResearchSourcesScaffoldsCurrentNovelFeaturesNotBuilt(t *testing.T) {
+	t.Parallel()
+
+	researchDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), []byte(`{
+  "api_name": "reprintapp",
+  "novel_features": [
+    {
+      "name": "New scanner",
+      "command": "markets scan",
+      "description": "Current planned set"
+    }
+  ],
+  "novel_features_built": [
+    {
+      "name": "Dropped dashboard",
+      "command": "health",
+      "description": "Prior run survivor"
+    }
+  ]
+}`), 0o644))
+
+	gen := generator.New(&spec.APISpec{
+		Name: "reprintapp",
+		Auth: spec.AuthConfig{Type: "none"},
+	}, t.TempDir())
+
+	got := loadResearchSources(gen, researchDir, mustLoadResearch(t, researchDir))
+	require.Len(t, gen.NovelFeatures, 1)
+	assert.Equal(t, "markets scan", gen.NovelFeatures[0].Command)
+	assert.Equal(t, "New scanner", gen.NovelFeatures[0].Name)
+	require.Len(t, got, 1)
+	assert.Equal(t, "health", got[0].Command,
+		"generate-time manifest still records the verified list when present")
+}
+
+func TestLoadResearchSourcesFirstPrintWithoutBuiltList(t *testing.T) {
+	t.Parallel()
+
+	researchDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), []byte(`{
+  "api_name": "firstprint",
+  "novel_features": [
+    {
+      "name": "Item insight",
+      "command": "items insight",
+      "description": "Planned feature"
+    }
+  ]
+}`), 0o644))
+
+	gen := generator.New(&spec.APISpec{
+		Name: "firstprint",
+		Auth: spec.AuthConfig{Type: "none"},
+	}, t.TempDir())
+
+	got := loadResearchSources(gen, researchDir, mustLoadResearch(t, researchDir))
+	require.Len(t, gen.NovelFeatures, 1)
+	assert.Equal(t, "items insight", gen.NovelFeatures[0].Command)
+	assert.Nil(t, got)
+}
+
+func mustLoadResearch(t *testing.T, researchDir string) *pipeline.ResearchResult {
+	t.Helper()
+	research, err := pipeline.LoadResearch(researchDir)
+	require.NoError(t, err)
+	return research
+}
+
+func TestResearchMatchesSpec(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		researchAPI string
+		specNames   []string
+		want        bool
+	}{
+		{name: "empty api_name is unknown", researchAPI: "  ", specNames: []string{"stripe"}, want: true},
+		{name: "same slug", researchAPI: "stripe", specNames: []string{"stripe"}, want: true},
+		{name: "display name with noise word", researchAPI: "Stripe API", specNames: []string{"stripe"}, want: true},
+		{name: "display name punctuation", researchAPI: "Cal.com", specNames: []string{"cal-com"}, want: true},
+		{name: "unhyphenated slug", researchAPI: "calcom", specNames: []string{"cal-com"}, want: true},
+		{name: "any spec name matches", researchAPI: "Product Hunt", specNames: []string{"ph", "Product Hunt"}, want: true},
+		{name: "binary name", researchAPI: "stripe-pp-cli", specNames: []string{"stripe"}, want: true},
+		{name: "research slug shorter than title slug", researchAPI: "canvas", specNames: []string{"canvas-lms"}, want: true},
+		{name: "different api", researchAPI: "github", specNames: []string{"stripe", "Stripe"}, want: false},
+		{name: "same vendor different product", researchAPI: "google-drive", specNames: []string{"google-calendar"}, want: false},
+		{name: "blank spec names are skipped", researchAPI: "stripe", specNames: []string{"", " "}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, researchMatchesSpec(tt.researchAPI, tt.specNames))
+		})
+	}
+}
+
+func TestGenerateCmdIgnoresResearchForDifferentAPI(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		researchAPI string
+		extraArgs   []string
+		applied     bool
+	}{
+		{name: "matching display name applies research", researchAPI: "Home App", applied: true},
+		{name: "--name rename keeps research for the parsed spec", researchAPI: "homeapp", extraArgs: []string{"--name", "payments"}, applied: true},
+		{name: "different api ignores research", researchAPI: "otherapp", applied: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			specPath := filepath.Join(dir, "spec.yaml")
+			researchDir := filepath.Join(dir, "research")
+			outputDir := filepath.Join(dir, "homeapp")
+			require.NoError(t, os.MkdirAll(researchDir, 0o755))
+			require.NoError(t, os.WriteFile(specPath, []byte(`name: homeapp
+description: Home app API
+version: 0.1.0
+base_url: https://api.homeapp.com
+auth:
+  type: api_key
+  header: X-API-Key
+  env_vars:
+    - HOMEAPP_API_KEY
+config:
+  format: toml
+  path: ~/.config/homeapp-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+			built := []pipeline.NovelFeature{{Name: "Item insight", Command: "items insight", Description: "Summarize item state"}}
+			research, err := json.Marshal(pipeline.ResearchResult{
+				APIName:            tt.researchAPI,
+				Homepage:           "https://www.researched.example",
+				NovelFeatures:      built,
+				NovelFeaturesBuilt: &built,
+				Auth:               &pipeline.ResearchAuth{CanonicalEnvVar: "RESEARCHED_TOKEN"},
+				Narrative:          &pipeline.ReadmeNarrative{Headline: "Researched headline sentinel"},
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), research, 0o644))
+
+			cmd := newGenerateCmd()
+			cmd.SetArgs(append([]string{
+				"--spec", specPath,
+				"--output", outputDir,
+				"--validate=false",
+				"--force",
+				"--research-dir", researchDir,
+			}, tt.extraArgs...))
+			require.NoError(t, cmd.Execute())
+
+			data, err := os.ReadFile(filepath.Join(outputDir, pipeline.CLIManifestFilename))
+			require.NoError(t, err)
+			var manifest pipeline.CLIManifest
+			require.NoError(t, json.Unmarshal(data, &manifest))
+			readme, err := os.ReadFile(filepath.Join(outputDir, "README.md"))
+			require.NoError(t, err)
+			config, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
+			require.NoError(t, err)
+			_, stubErr := os.Stat(filepath.Join(outputDir, "internal", "cli", "items_insight.go"))
+
+			if tt.applied {
+				assert.Equal(t, "https://www.researched.example", manifest.Homepage)
+				require.Len(t, manifest.NovelFeatures, 1)
+				assert.NoError(t, stubErr)
+				assert.Contains(t, string(readme), "Researched headline sentinel")
+				assert.Contains(t, string(config), "RESEARCHED_TOKEN")
+				return
+			}
+			assert.Empty(t, manifest.Homepage)
+			assert.Empty(t, manifest.NovelFeatures)
+			assert.ErrorIs(t, stubErr, os.ErrNotExist)
+			assert.NotContains(t, string(readme), "Researched headline sentinel")
+			assert.NotContains(t, string(config), "RESEARCHED_TOKEN")
+			assert.Contains(t, string(config), "HOMEAPP_API_KEY")
+		})
+	}
 }
 
 func TestGenerateCmdHelpDescribesForceAsGeneratedOverwrite(t *testing.T) {
@@ -493,6 +1081,7 @@ func TestGenerateCmdHelpDescribesForceAsGeneratedOverwrite(t *testing.T) {
 
 	require.NoError(t, cmd.Execute())
 	assert.Contains(t, out.String(), "Recreate the base output directory while preserving hand-edits to generated files via AST-based merge")
+	assert.Contains(t, out.String(), "--yes")
 	assert.Contains(t, out.String(), "--strict-refs")
 }
 
@@ -678,7 +1267,8 @@ func newTransactionsHandAddedCmd(flags *rootFlags) *cobra.Command {
 // endpoint fusion). Novel hand-written files still survive because they are
 // spec-orthogonal.
 func TestGenerateCmdForceCrossSpecFallsBackToNovelOnly(t *testing.T) {
-	t.Parallel()
+	// Captures os.Stderr for the drop list; not parallel with other tests
+	// that write the process stderr.
 
 	dir := t.TempDir()
 	outputDir := filepath.Join(dir, "crossspecapp")
@@ -708,40 +1298,48 @@ resources:
 	require.NoError(t, os.WriteFile(specA, specBody("crossspecapp"), 0o644))
 	require.NoError(t, os.WriteFile(specB, specBody("crossspecapprenamed"), 0o644))
 
-	runGenerateWith := func(specFile string) {
+	runGenerate := func(specFile string, extra ...string) (string, error) {
 		cmd := newGenerateCmd()
-		cmd.SetArgs([]string{
+		args := []string{
 			"--spec", specFile,
 			"--output", outputDir,
 			"--validate=false",
 			"--force",
-		})
-		require.NoError(t, cmd.Execute())
+		}
+		cmd.SetArgs(append(args, extra...))
+		return runWithCapturedStderr(t, cmd.Execute)
 	}
 
-	runGenerateWith(specA)
+	_, err := runGenerate(specA)
+	require.NoError(t, err)
 
 	// Hand-edit a templated config.go (literal drift).
 	configPath := filepath.Join(outputDir, "internal", "config", "config.go")
 	configBefore, err := os.ReadFile(configPath)
 	require.NoError(t, err)
+	replacedBearer := bytes.Contains(configBefore, []byte(`"Bearer "`))
 	configEdited := bytes.Replace(configBefore, []byte(`"Bearer "`), []byte(`"Token "`), 1)
 	require.NoError(t, os.WriteFile(configPath, configEdited, 0o644))
 
 	// Add a novel hand-written file (no marker, will be NOVEL).
-	novelPath := filepath.Join(outputDir, "internal", "cli", "novel_helper.go")
-	require.NoError(t, os.WriteFile(novelPath, []byte(`package cli
+	novelBody := []byte(`package cli
 
 func novelHelperFn() string { return "kept" }
-`), 0o644))
+`)
+	novelPath := filepath.Join(outputDir, "internal", "cli", "novel_helper.go")
+	require.NoError(t, os.WriteFile(novelPath, novelBody, 0o644))
 
-	runGenerateWith(specB)
+	// Generated files carry the standard marker, so a spec rename is not a
+	// markerless hand-authored delete and does not ask for --yes.
+	// TestGenerateCmdForceConfirmsMarkerlessDelete covers that prompt.
+	stderr, err := runGenerate(specB)
+	require.NoError(t, err)
 
 	// Cross-spec: literal drift NOT preserved (NovelOnly skips
 	// TEMPLATED-VALUE-DRIFT).
 	gotConfig, err := os.ReadFile(configPath)
 	require.NoError(t, err)
-	if bytes.Contains(configBefore, []byte(`"Bearer "`)) {
+	if replacedBearer {
 		assert.NotContains(t, string(gotConfig), `"Token "`,
 			"cross-spec --force must NOT preserve TEMPLATED-VALUE-DRIFT (silent fusion guard)")
 	}
@@ -751,6 +1349,13 @@ func novelHelperFn() string { return "kept" }
 	require.NoError(t, err)
 	assert.Contains(t, string(gotNovel), "novelHelperFn",
 		"novel hand-written file is spec-orthogonal and must survive cross-spec regen")
+
+	assert.Contains(t, stderr, "cross-spec: novel-only preservation")
+	assert.Contains(t, stderr, "warning: cross-spec --force dropped hand-edits in generated files:")
+	assert.Contains(t, stderr, "internal/config/config.go (TEMPLATED-VALUE-DRIFT)",
+		"cross-spec --force must name each dropped templated hand-edit")
+	assert.NotContains(t, stderr, "novel_helper.go",
+		"preserved novel files must not appear in the templated drop list")
 }
 
 func TestGenerateCmdForceRefusesSymlinkedInternalCliPreservation(t *testing.T) {
@@ -1052,11 +1657,305 @@ resources:
 
 	parent, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "promoted_items.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(parent), "cmd.AddCommand(newNovelItemsInsightCmd(flags))")
+	assert.Contains(t, string(parent), "addNovelCommandIfAbsent(cmd, newNovelItemsInsightCmd(flags))")
 	stub, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "items_insight.go"))
 	require.NoError(t, err)
 	assert.Contains(t, string(stub), `Use:         "insight"`)
 	assert.Contains(t, string(stub), `TODO: implement novel feature %q", "items insight"`)
+}
+
+func TestGenerateCmdWritesResearchHomepageToManifest(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		homepage string
+		want     string
+	}{
+		{name: "confirmed homepage is recorded", homepage: "https://www.homeapp.com", want: "https://www.homeapp.com"},
+		{name: "loopback homepage is dropped", homepage: "https://localhost:3000"},
+		{name: "no research homepage ignores spec website_url"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			specPath := filepath.Join(dir, "spec.yaml")
+			researchDir := filepath.Join(dir, "research")
+			outputDir := filepath.Join(dir, "homeapp")
+			require.NoError(t, os.MkdirAll(researchDir, 0o755))
+			require.NoError(t, os.WriteFile(specPath, []byte(`name: homeapp
+description: Home app API
+version: 0.1.0
+base_url: https://api.homeapp.com
+website_url: https://docs.homeapp.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/homeapp-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+			research, err := json.Marshal(pipeline.ResearchResult{APIName: "homeapp", Homepage: tt.homepage})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), research, 0o644))
+
+			cmd := newGenerateCmd()
+			cmd.SetArgs([]string{
+				"--spec", specPath,
+				"--output", outputDir,
+				"--validate=false",
+				"--force",
+				"--research-dir", researchDir,
+			})
+			require.NoError(t, cmd.Execute())
+
+			data, err := os.ReadFile(filepath.Join(outputDir, pipeline.CLIManifestFilename))
+			require.NoError(t, err)
+			var manifest pipeline.CLIManifest
+			require.NoError(t, json.Unmarshal(data, &manifest))
+			assert.Equal(t, tt.want, manifest.Homepage)
+		})
+	}
+}
+
+func TestGenerateCmdWritesResearchDataSourcesToManifest(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		dataSources []pipeline.DataSource
+		want        []pipeline.DataSource
+	}{
+		{
+			name:        "confirmed sources are recorded",
+			dataSources: []pipeline.DataSource{{Name: "TMDb", Homepage: "https://www.themoviedb.org"}, {Name: "OMDb"}},
+			want:        []pipeline.DataSource{{Name: "TMDb", Homepage: "https://www.themoviedb.org"}, {Name: "OMDb"}},
+		},
+		{
+			name:        "invalid entries are dropped",
+			dataSources: []pipeline.DataSource{{Name: " "}, {Name: "Local", Homepage: "https://localhost:3000"}},
+			want:        []pipeline.DataSource{{Name: "Local"}},
+		},
+		{name: "no research sources leaves the field out"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			specPath := filepath.Join(dir, "spec.yaml")
+			researchDir := filepath.Join(dir, "research")
+			outputDir := filepath.Join(dir, "moviefeed")
+			require.NoError(t, os.MkdirAll(researchDir, 0o755))
+			require.NoError(t, os.WriteFile(specPath, []byte(`name: moviefeed
+description: Movie feed API
+version: 0.1.0
+base_url: https://api.moviefeed.com
+website_url: https://docs.moviefeed.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/moviefeed-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+			research, err := json.Marshal(pipeline.ResearchResult{APIName: "moviefeed", DataSources: tt.dataSources})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), research, 0o644))
+
+			cmd := newGenerateCmd()
+			cmd.SetArgs([]string{
+				"--spec", specPath,
+				"--output", outputDir,
+				"--validate=false",
+				"--force",
+				"--research-dir", researchDir,
+			})
+			require.NoError(t, cmd.Execute())
+
+			data, err := os.ReadFile(filepath.Join(outputDir, pipeline.CLIManifestFilename))
+			require.NoError(t, err)
+			var manifest pipeline.CLIManifest
+			require.NoError(t, json.Unmarshal(data, &manifest))
+			assert.Equal(t, tt.want, manifest.DataSources)
+			if tt.want == nil {
+				assert.NotContains(t, string(data), "data_sources")
+			}
+		})
+	}
+}
+
+func TestGenerateCmdForcePreservesImplementedNovelScaffoldAndStandaloneFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	researchDir := filepath.Join(dir, "research")
+	outputDir := filepath.Join(dir, "retellshape")
+	require.NoError(t, os.MkdirAll(researchDir, 0o755))
+
+	specData := []byte(`name: retellshape
+description: Retell-shaped regen API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/retellshape-pp-cli/config.toml
+resources:
+  calls:
+    description: Manage calls
+    endpoints:
+      list:
+        method: GET
+        path: /calls
+        description: List calls
+`)
+	require.NoError(t, os.WriteFile(specPath, specData, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), []byte(`{
+  "api_name": "retellshape",
+  "novelty_score": 8,
+  "alternatives": [],
+  "gaps": [],
+  "patterns": [],
+  "recommendation": "proceed",
+  "researched_at": "2026-04-25T00:00:00Z",
+  "novel_features": [
+    {
+      "name": "Call cost",
+      "command": "calls cost",
+      "description": "Summarize call costs",
+      "rationale": "Requires local correlation"
+    }
+  ]
+}`), 0o644))
+
+	runGenerate := func() {
+		cmd := newGenerateCmd()
+		cmd.SetArgs([]string{
+			"--spec", specPath,
+			"--output", outputDir,
+			"--research-dir", researchDir,
+			"--category", "ai",
+			"--validate=false",
+			"--force",
+			"--lenient",
+		})
+		require.NoError(t, cmd.Execute())
+	}
+
+	runGenerate()
+
+	scaffoldPath := filepath.Join(outputDir, "internal", "cli", "calls_cost.go")
+	scaffold, err := os.ReadFile(scaffoldPath)
+	require.NoError(t, err)
+	implementedScaffold := bytes.Replace(scaffold,
+		[]byte(`return fmt.Errorf("TODO: implement novel feature %q", "calls cost")`),
+		[]byte(`fmt.Fprintln(cmd.OutOrStdout(), "implemented call cost")
+			return nil`),
+		1,
+	)
+	require.NotEqual(t, string(scaffold), string(implementedScaffold), "fixture must replace the generated TODO body")
+	require.NoError(t, os.WriteFile(scaffoldPath, implementedScaffold, 0o644))
+
+	standaloneFiles := map[string][]byte{
+		filepath.Join("internal", "cli", "retell_calls.go"): []byte(`package cli
+
+func retellCallsSentinel() string { return "preserved cli helper" }
+`),
+		filepath.Join("internal", "store", "retell_tables.go"): []byte(`package store
+
+func retellTablesSentinel() string { return "preserved store helper" }
+`),
+		filepath.Join("internal", "store", "retell_tables_test.go"): []byte(`package store
+
+import "testing"
+
+func TestRetellTablesSentinel(t *testing.T) {
+	if retellTablesSentinel() == "" {
+		t.Fatal("missing sentinel")
+	}
+}
+`),
+		filepath.Join("internal", "store", "retell_tables.sql"): []byte(`CREATE TABLE retell_calls (
+	id TEXT PRIMARY KEY
+);
+`),
+	}
+	for rel, content := range standaloneFiles {
+		path := filepath.Join(outputDir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, content, 0o644))
+	}
+
+	runGenerate()
+
+	gotScaffold, err := os.ReadFile(scaffoldPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(implementedScaffold), string(gotScaffold),
+		"implemented novel scaffold body must survive same-spec generate --force verbatim")
+	assert.NotContains(t, string(gotScaffold), "TODO: implement novel feature")
+
+	for rel, want := range standaloneFiles {
+		got, err := os.ReadFile(filepath.Join(outputDir, rel))
+		require.NoError(t, err, "%s must survive force regen", rel)
+		assert.Equal(t, string(want), string(got), "%s must survive same-spec generate --force verbatim", rel)
+	}
+
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, "internal", "cli", "calls_cost_runtime_test.go"), []byte(`package cli
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func TestImplementedCallsCostSurvivesForceRegen(t *testing.T) {
+	cmd := RootCmd()
+	cmd.SetArgs([]string{"calls", "cost"})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("calls cost after force regen: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "implemented call cost") {
+		t.Fatalf("implemented novel command did not run after force regen:\n%s", out.String())
+	}
+}
+`), 0o644))
+	testCmd := exec.Command("go", "test", "-mod=mod", "./internal/cli", "-run", "TestImplementedCallsCostSurvivesForceRegen", "-count=1")
+	testCmd.Dir = outputDir
+	testCmd.Env = os.Environ()
+	output, err := testCmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+}
+
+func TestValidateBeforeForceMergeDefersWhenSnapshotExists(t *testing.T) {
+	t.Parallel()
+
+	assert.False(t, validateBeforeForceMerge(false, ""))
+	assert.True(t, validateBeforeForceMerge(true, ""),
+		"first-generation output validates in the normal generation path")
+	assert.False(t, validateBeforeForceMerge(true, filepath.Join("cli.preserve-1")),
+		"force regen must merge the snapshot before validation can stop the run")
 }
 
 func TestGenerateCmdCarriesVerifiedNovelFeaturesIntoManifest(t *testing.T) {
@@ -1133,8 +2032,191 @@ resources:
 
 	which, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "which.go"))
 	require.NoError(t, err)
+	assert.Contains(t, string(which), `Command: "items planned"`)
+	assert.NotContains(t, string(which), "items insight")
+
+	stub, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "items_planned.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(stub), `Use:         "planned"`)
+	_, err = os.Stat(filepath.Join(outputDir, "internal", "cli", "items_insight.go"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestGenerateCmdForceRefreshesResearchSurfaces(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	researchDir := filepath.Join(dir, "research")
+	outputDir := filepath.Join(dir, "refreshapp")
+	require.NoError(t, os.MkdirAll(researchDir, 0o755))
+	require.NoError(t, os.WriteFile(specPath, []byte(`name: refreshapp
+description: Research refresh API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/refreshapp-pp-cli/config.toml
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+
+	writeResearch := func(command, description string) {
+		require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), []byte(`{
+  "api_name": "refreshapp",
+  "novelty_score": 8,
+  "alternatives": [],
+  "gaps": [],
+  "patterns": [],
+  "recommendation": "proceed",
+  "researched_at": "2026-04-25T00:00:00Z",
+  "novel_features": [
+    {
+      "name": "Item insight",
+      "command": "`+command+`",
+      "description": "`+description+`",
+      "rationale": "Requires local correlation"
+    }
+  ],
+  "novel_features_built": [
+    {
+      "name": "Stale insight",
+      "command": "items stale",
+      "description": "prior built set",
+      "rationale": "Requires local correlation"
+    }
+  ]
+}`), 0o644))
+	}
+
+	runGenerate := func() {
+		cmd := newGenerateCmd()
+		cmd.SetArgs([]string{
+			"--spec", specPath,
+			"--output", outputDir,
+			"--research-dir", researchDir,
+			"--validate=false",
+			"--force",
+		})
+		require.NoError(t, cmd.Execute())
+	}
+
+	writeResearch("items stale", "old stale insight")
+	runGenerate()
+
+	configPath := filepath.Join(outputDir, "internal", "config", "config.go")
+	configBefore, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	configEdited := bytes.Replace(configBefore, []byte(`"Bearer "`), []byte(`"Token "`), 1)
+	if bytes.Equal(configBefore, configEdited) {
+		configEdited = append(configBefore, []byte("\nconst handEditedRefresh = \"kept\"\n")...)
+	}
+	require.NoError(t, os.WriteFile(configPath, configEdited, 0o644))
+
+	writeResearch("items insight", "new refreshed insight")
+	runGenerate()
+
+	which, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "which.go"))
+	require.NoError(t, err)
 	assert.Contains(t, string(which), `Command: "items insight"`)
-	assert.NotContains(t, string(which), "items planned")
+	assert.NotContains(t, string(which), "items stale")
+
+	root, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "root.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(root), "items insight")
+	assert.NotContains(t, string(root), "items stale")
+
+	tools, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "tools.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(tools), "items insight")
+	assert.NotContains(t, string(tools), "items stale")
+
+	gotConfig, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	if bytes.Contains(configEdited, []byte(`"Token "`)) {
+		assert.Contains(t, string(gotConfig), `"Token "`,
+			"same-spec hand-edit to config.go must still be preserved")
+	} else {
+		assert.Contains(t, string(gotConfig), `handEditedRefresh`,
+			"same-spec hand-edit to config.go must still be preserved")
+	}
+}
+
+func TestGenerateCmdForceRefreshesLearnInitWhenSpecChecksumMissing(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.yaml")
+	outputDir := filepath.Join(dir, "learnrefreshapp")
+	writeSpec := func(pattern string) {
+		require.NoError(t, os.WriteFile(specPath, []byte(`name: learnrefreshapp
+description: Learn refresh API
+version: 0.1.0
+base_url: https://api.example.com
+auth:
+  type: none
+config:
+  format: toml
+  path: ~/.config/learnrefreshapp-pp-cli/config.toml
+learn:
+  enabled: true
+  ticker_patterns:
+    - "`+pattern+`"
+resources:
+  items:
+    description: Manage items
+    endpoints:
+      list:
+        method: GET
+        path: /items
+        description: List items
+`), 0o644))
+	}
+
+	runGenerate := func() {
+		cmd := newGenerateCmd()
+		cmd.SetArgs([]string{
+			"--spec", specPath,
+			"--output", outputDir,
+			"--validate=false",
+			"--force",
+		})
+		require.NoError(t, cmd.Execute())
+	}
+
+	writeSpec("^[A-Z][A-Z0-9]{1,11}$")
+	runGenerate()
+
+	initPath := filepath.Join(outputDir, "internal", "cli", "learn_init.go")
+	first, err := os.ReadFile(initPath)
+	require.NoError(t, err)
+	require.Contains(t, string(first), `^[A-Z][A-Z0-9]{1,11}$`)
+
+	manifestPath := filepath.Join(outputDir, pipeline.CLIManifestFilename)
+	var manifest map[string]any
+	data, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &manifest))
+	delete(manifest, "spec_checksum")
+	rewritten, err := json.Marshal(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, rewritten, 0o644))
+
+	writeSpec("^[A-Z0-9]{3,12}$")
+	runGenerate()
+
+	got, err := os.ReadFile(initPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `^[A-Z0-9]{3,12}$`)
+	assert.NotContains(t, string(got), `^[A-Z][A-Z0-9]{1,11}$`)
 }
 
 func TestGenerateCmdAppliesBrowserClearanceReachability(t *testing.T) {
@@ -1176,6 +2258,15 @@ resources:
     "confidence": 0.9,
     "reasons": ["managed bot challenge observed"]
   },
+  "auth": {
+    "candidates": [
+      {
+        "type": "cookie",
+        "confidence": 0.8,
+        "cookie_names": ["ph_session"]
+      }
+    ]
+  },
   "generation_hints": ["browser_clearance_required", "graphql_persisted_query"]
 }`), 0o644))
 
@@ -1192,7 +2283,8 @@ resources:
 
 	gomod, err := os.ReadFile(filepath.Join(outputDir, "go.mod"))
 	require.NoError(t, err)
-	assert.Contains(t, string(gomod), "github.com/enetx/surf")
+	assert.Contains(t, string(gomod), "github.com/refraction-networking/utls")
+	assert.NotContains(t, string(gomod), "github.com/enetx/")
 
 	authGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "auth.go"))
 	require.NoError(t, err)
@@ -1207,12 +2299,16 @@ resources:
 	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
 	require.NoError(t, err)
 	assert.NotContains(t, string(clientGo), `req.Header.Set("User-Agent"`)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
-	// HAR distribution declares H/2 majority -> ForceHTTP2 is emitted and
-	// ForceHTTP3 is not. With an empty distribution the bare browser-chrome
-	// enum would emit neither; the fixture above pins the HAR-driven path.
-	assert.Contains(t, string(clientGo), "ForceHTTP2()")
-	assert.NotContains(t, string(clientGo), "ForceHTTP3()")
+	assert.Contains(t, string(clientGo), "return chromeClient(timeout, jar, resolved)")
+	assert.NotContains(t, string(clientGo), "github.com/enetx/")
+	// HAR distribution declares H/2 majority -> the ClientHello offers only
+	// h2 and no HTTP/3 transport is emitted. With an empty distribution the
+	// bare browser-chrome enum would also offer http/1.1; the fixture above
+	// pins the HAR-driven path.
+	chromeGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "chrome.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(chromeGo), `chromeALPN = []string{"h2"}`)
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome_h3.go"))
 	assert.NotContains(t, string(clientGo), "runBrowserUseFetch")
 	assert.NotContains(t, string(clientGo), "runAgentBrowserFetch")
 	assert.NotContains(t, string(clientGo), "browser runtime required")
@@ -1289,10 +2385,13 @@ resources:
 
 	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
-	// HAR distribution declares H/2 majority -> ForceHTTP2 emits.
-	assert.Contains(t, string(clientGo), "ForceHTTP2()")
-	assert.NotContains(t, string(clientGo), "ForceHTTP3()")
+	assert.Contains(t, string(clientGo), "return chromeClient(timeout, jar, resolved)")
+	assert.NotContains(t, string(clientGo), "github.com/enetx/")
+	// HAR distribution declares H/2 majority -> the ClientHello offers only h2.
+	chromeGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "chrome.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(chromeGo), `chromeALPN = []string{"h2"}`)
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "client", "chrome_h3.go"))
 	assert.NotContains(t, string(clientGo), "runBrowserUseFetch")
 	assert.NotContains(t, string(clientGo), "runAgentBrowserFetch")
 
@@ -1553,6 +2652,627 @@ func TestMergeSpecsDeduplicatesTrailingSlashEndpointResourceCollision(t *testing
 	assert.Equal(t, "/v1beta/accounts", merged.Resources["accounts"].Endpoints["list"].Path)
 }
 
+func TestMergeSpecsPreservesPrimaryAuthModelWhileFillingMissingOAuthMetadata(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "curated",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:   "bearer_token",
+			Header: "Authorization",
+			Format: "Bearer {token}",
+			EnvVars: []string{
+				"CURATED_TOKEN",
+			},
+			EnvVarSpecs: []spec.AuthEnvVar{
+				{Name: "CURATED_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+			},
+		},
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "vendor",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:             "bearer_token",
+			Header:           "Authorization",
+			Format:           "Bearer {access_token}",
+			AuthorizationURL: "https://accounts.example.com/authorize",
+			TokenURL:         "https://accounts.example.com/token",
+			EnvVars:          []string{"VENDOR_ACCESS_TOKEN"},
+			EnvVarSpecs: []spec.AuthEnvVar{
+				{Name: "VENDOR_ACCESS_TOKEN", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+			},
+		},
+		Resources: map[string]spec.Resource{
+			"vendor": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/vendor"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, "bearer_token", merged.Auth.Type)
+	assert.Equal(t, "Authorization", merged.Auth.Header)
+	assert.Equal(t, "Bearer {token}", merged.Auth.Format)
+	assert.Equal(t, []string{"CURATED_TOKEN"}, merged.Auth.EnvVars)
+	assert.Equal(t, []string{"CURATED_TOKEN"}, authEnvVarNames(merged.Auth.EnvVarSpecs))
+	assert.Equal(t, "https://accounts.example.com/authorize", merged.Auth.AuthorizationURL)
+	assert.Equal(t, "https://accounts.example.com/token", merged.Auth.TokenURL)
+}
+
+func TestMergeSpecsDoesNotCopyOAuthMetadataAcrossAuthModels(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "keyed",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:   "api_key",
+			Header: "X-API-Key",
+			In:     "header",
+			EnvVarSpecs: []spec.AuthEnvVar{
+				{Name: "API_KEY", Kind: spec.AuthEnvVarKindPerCall, Required: true, Sensitive: true},
+			},
+		},
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "oauth",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:             "bearer_token",
+			Header:           "Authorization",
+			AuthorizationURL: "https://accounts.example.com/authorize",
+			TokenURL:         "https://accounts.example.com/token",
+		},
+		Resources: map[string]spec.Resource{
+			"oauth": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/oauth"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, "api_key", merged.Auth.Type)
+	assert.Empty(t, merged.Auth.AuthorizationURL)
+	assert.Empty(t, merged.Auth.TokenURL)
+	assert.Equal(t, []string{"API_KEY"}, authEnvVarNames(merged.Auth.EnvVarSpecs))
+}
+
+func TestMergeSpecsRejectsConflictingOAuthAuthoritiesAndGrants(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "primary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:             "oauth2",
+			Header:           "Authorization",
+			AuthorizationURL: "https://idp-primary.example.com/authorize",
+			OAuth2Grant:      spec.OAuth2GrantAuthorizationCode,
+		},
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "secondary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:             "oauth2",
+			Header:           "Authorization",
+			AuthorizationURL: "https://idp-secondary.example.com/authorize",
+			TokenURL:         "https://idp-secondary.example.com/token",
+			OAuth2Grant:      spec.OAuth2GrantClientCredentials,
+		},
+		Resources: map[string]spec.Resource{
+			"other": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/other"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, "https://idp-primary.example.com/authorize", merged.Auth.AuthorizationURL)
+	assert.Empty(t, merged.Auth.TokenURL)
+	assert.Equal(t, spec.OAuth2GrantAuthorizationCode, merged.Auth.OAuth2Grant)
+}
+
+func TestMergeSpecsRejectsConflictingBearerOAuthGrants(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "primary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:             "bearer_token",
+			Header:           "Authorization",
+			AuthorizationURL: "https://idp-primary.example.com/authorize",
+		},
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "secondary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Auth: spec.AuthConfig{
+			Type:             "bearer_token",
+			Header:           "Authorization",
+			AuthorizationURL: "https://idp-secondary.example.com/authorize",
+			TokenURL:         "https://idp-secondary.example.com/token",
+			OAuth2Grant:      spec.OAuth2GrantClientCredentials,
+		},
+		Resources: map[string]spec.Resource{
+			"other": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/other"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, "https://idp-primary.example.com/authorize", merged.Auth.AuthorizationURL)
+	assert.Empty(t, merged.Auth.TokenURL)
+}
+
+func TestMergeSpecsPreservesRequiredHeadersAndLearnFromLaterSpecs(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:            "primary",
+		Version:         "0.1.0",
+		BaseURL:         "https://api.example.com",
+		RequiredHeaders: []spec.RequiredHeader{{Name: "X-Primary", Value: "one"}},
+		Learn: spec.LearnConfig{
+			TickerPatterns: []string{"PRIMARY-[0-9]+"},
+		},
+		Resources: map[string]spec.Resource{
+			"primary": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/primary"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:            "secondary",
+		Version:         "0.1.0",
+		BaseURL:         "https://api.example.com",
+		RequiredHeaders: []spec.RequiredHeader{{Name: "X-Secondary", Value: "two"}},
+		Learn: spec.LearnConfig{
+			Enabled:        true,
+			TickerPatterns: []string{"SECONDARY-[0-9]+", "PRIMARY-[0-9]+"},
+			Stopwords:      []string{"the"},
+			Synonyms:       map[string]string{"yesterday": "prior day"},
+			EntityLookupSeeds: map[string][]spec.LookupSeed{
+				"team": {{Canonical: "Acme", Aliases: []string{"acme corp"}}},
+			},
+		},
+		Resources: map[string]spec.Resource{
+			"secondary": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/secondary"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, []spec.RequiredHeader{
+		{Name: "X-Primary", Value: "one"},
+		{Name: "X-Secondary", Value: "two"},
+	}, merged.RequiredHeaders)
+	assert.Equal(t, spec.LearnConfig{
+		Enabled:        true,
+		TickerPatterns: []string{"PRIMARY-[0-9]+", "SECONDARY-[0-9]+"},
+		Stopwords:      []string{"the"},
+		Synonyms:       map[string]string{"yesterday": "prior day"},
+		EntityLookupSeeds: map[string][]spec.LookupSeed{
+			"team": {{Canonical: "Acme", Aliases: []string{"acme corp"}}},
+		},
+	}, merged.Learn)
+}
+
+func tenantTemplateSpec(name, override string) *spec.APISpec {
+	s := &spec.APISpec{
+		Name:                 name,
+		Version:              "0.1.0",
+		BaseURL:              "https://api.example.com",
+		EndpointTemplateVars: []string{"tenant"},
+		Resources: map[string]spec.Resource{
+			name: {Endpoints: map[string]spec.Endpoint{
+				"list": {Method: "GET", Path: "/tenant/{tenant}/" + name},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	if override != "" {
+		s.EndpointTemplateEnvOverrides = map[string]string{"tenant": override}
+		s.GlobalPathTemplateVars = []string{"tenant"}
+	}
+	return s
+}
+
+func TestMergeSpecsUnionsEndpointTemplateVarsAndEnvOverrides(t *testing.T) {
+	t.Parallel()
+
+	primary := tenantTemplateSpec("jobs", "ST_TENANT_ID")
+	primary.EndpointPathParamDefaults = map[string]string{"userId": "me"}
+	primary.EndpointTemplateVarDefaults = map[string]string{"version": "v1"}
+	secondary := tenantTemplateSpec("crm", "ST_TENANT_ID")
+	secondary.EndpointTemplateVars = []string{"tenant", "version"}
+	secondary.EndpointTemplateEnvOverrides["version"] = "ST_API_VERSION"
+	secondary.EndpointPathParamDefaults = map[string]string{"userId": "self", "orgId": "default"}
+	secondary.EndpointTemplateVarDefaults = map[string]string{"version": "v2", "region": "us"}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, []string{"tenant", "version"}, merged.EndpointTemplateVars)
+	assert.Equal(t, map[string]string{"tenant": "ST_TENANT_ID", "version": "ST_API_VERSION"}, merged.EndpointTemplateEnvOverrides)
+	assert.Equal(t, map[string]string{"userId": "me", "orgId": "default"}, merged.EndpointPathParamDefaults, "first spec's path-param default wins; new keys still merge")
+	assert.Equal(t, map[string]string{"version": "v1", "region": "us"}, merged.EndpointTemplateVarDefaults, "first spec's template-var default wins; new keys still merge")
+	assert.Empty(t, merged.GlobalPathTemplateVars)
+	assert.Equal(t, "ST_TENANT_ID", merged.EndpointTemplateEnvName("tenant"))
+}
+
+func TestMergeSpecsWarnsAndKeepsFirstConflictingTemplateEnvOverride(t *testing.T) {
+	// Captures os.Stderr for the collision warning; not parallel with other
+	// tests that write the process stderr.
+
+	primary := tenantTemplateSpec("jobs", "ST_TENANT_ID")
+	secondary := tenantTemplateSpec("crm", "OTHER_TENANT_ID")
+
+	var merged *spec.APISpec
+	stderr, err := runWithCapturedStderr(t, func() error {
+		merged = mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, map[string]string{"tenant": "ST_TENANT_ID"}, merged.EndpointTemplateEnvOverrides)
+	assert.Contains(t, stderr, "tenant")
+	assert.Contains(t, stderr, "jobs")
+	assert.Contains(t, stderr, "crm")
+	assert.Contains(t, stderr, "ST_TENANT_ID")
+	assert.Contains(t, stderr, "OTHER_TENANT_ID")
+}
+
+func TestMergeSpecsKeepsTemplateBindingWhenLaterSpecOmitsIt(t *testing.T) {
+	t.Parallel()
+
+	primary := tenantTemplateSpec("jobs", "ST_TENANT_ID")
+	secondary := tenantTemplateSpec("crm", "")
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, []string{"tenant"}, merged.EndpointTemplateVars)
+	assert.Equal(t, map[string]string{"tenant": "ST_TENANT_ID"}, merged.EndpointTemplateEnvOverrides)
+	assert.Empty(t, merged.GlobalPathTemplateVars)
+}
+
+func TestMergeSpecsRederivesGlobalPathTemplateVarsFromMergedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	tenantScoped := tenantTemplateSpec("jobs", "ST_TENANT_ID")
+	untemplated := &spec.APISpec{
+		Name:    "settings",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"settings": {Endpoints: map[string]spec.Endpoint{
+				"a": {Method: "GET", Path: "/settings/a"},
+				"b": {Method: "GET", Path: "/settings/b"},
+				"c": {Method: "GET", Path: "/settings/c"},
+				"d": {Method: "GET", Path: "/settings/d"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{tenantScoped, untemplated}, "combo")
+	require.Empty(t, merged.GlobalPathTemplateVars)
+	merged.PromoteGlobalPathTemplateVars()
+	assert.Empty(t, merged.GlobalPathTemplateVars, "{tenant} covers 1 of 5 merged endpoints and must not become a root flag")
+
+	covered := mergeSpecs([]*spec.APISpec{tenantScoped, tenantTemplateSpec("crm", "ST_TENANT_ID")}, "combo")
+	covered.PromoteGlobalPathTemplateVars()
+	assert.Equal(t, []string{"tenant"}, covered.GlobalPathTemplateVars)
+}
+
+func TestMergeSpecsScopesConflictingRequiredHeadersToTheirSourceEndpoints(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:            "primary",
+		Version:         "0.1.0",
+		BaseURL:         "https://api.example.com",
+		RequiredHeaders: []spec.RequiredHeader{{Name: "X-API-Version", Value: "v1"}},
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:            "secondary",
+		Version:         "0.1.0",
+		BaseURL:         "https://api.example.com",
+		RequiredHeaders: []spec.RequiredHeader{{Name: "x-api-version", Value: "v2"}},
+		Resources: map[string]spec.Resource{
+			"other": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/other"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.Equal(t, []spec.RequiredHeader{{Name: "X-API-Version", Value: "v1"}}, merged.RequiredHeaders)
+	assert.Equal(t, []spec.RequiredHeader{{Name: "x-api-version", Value: "v2"}}, merged.Resources["other"].Endpoints["list"].HeaderOverrides)
+}
+
+func TestMergeSpecsDeduplicatesSiblingEndpointsAsTheyAreIndexed(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "primary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/items"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "secondary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{
+				"first":  {Method: "GET", Path: "/chat"},
+				"second": {Method: "GET", Path: "/chat"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+		MCP: spec.MCPConfig{
+			Intents: []spec.Intent{{
+				Name:  "read_chat",
+				Steps: []spec.IntentStep{{Endpoint: "chat.second"}},
+			}},
+		},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	require.Contains(t, merged.Resources, "chat")
+	assert.Contains(t, merged.Resources["chat"].Endpoints, "first")
+	assert.NotContains(t, merged.Resources["chat"].Endpoints, "second")
+	require.Len(t, merged.MCP.Intents, 1)
+	require.Len(t, merged.MCP.Intents[0].Steps, 1)
+	assert.Equal(t, "chat.first", merged.MCP.Intents[0].Steps[0].Endpoint)
+}
+
+func TestMergeSpecsDeduplicatesAcrossResourceNamesButKeepsDistinctEndpoints(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "curated",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"messages": {Endpoints: map[string]spec.Endpoint{
+				"create": {Method: "POST", Path: "/messages", Params: []spec.Param{{Name: "channel", In: "query", Type: "string", Required: true}}},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "vendor",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{
+				"post_message": {Method: "POST", Path: "/messages", Params: []spec.Param{{Name: "channel", In: "query", Type: "string", Required: true}}},
+				"history":      {Method: "GET", Path: "/messages/history"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	require.Contains(t, merged.Resources, "chat")
+	assert.NotContains(t, merged.Resources["chat"].Endpoints, "post_message")
+	assert.Contains(t, merged.Resources["chat"].Endpoints, "history")
+}
+
+func TestMergeSpecsRewritesMCPIntentWhenDuplicateResourceIsDropped(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "curated",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"messages": {Endpoints: map[string]spec.Endpoint{
+				"create": {Method: "POST", Path: "/messages"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "vendor",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{
+				"post_message": {Method: "POST", Path: "/messages"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+		MCP: spec.MCPConfig{
+			Intents: []spec.Intent{{
+				Name:        "send_message",
+				Description: "Send a message",
+				Steps:       []spec.IntentStep{{Endpoint: "chat.post_message"}},
+			}},
+		},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	assert.NotContains(t, merged.Resources, "chat")
+	require.Len(t, merged.MCP.Intents, 1)
+	require.Len(t, merged.MCP.Intents[0].Steps, 1)
+	assert.Equal(t, "messages.create", merged.MCP.Intents[0].Steps[0].Endpoint)
+	assert.NoError(t, merged.Validate())
+}
+
+func TestMergeSpecsRewritesLaterDuplicateToRenamedCanonicalResource(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "primary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/chat"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "vendor",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{
+				"list":    {Method: "GET", Path: "/chat"},
+				"history": {Method: "GET", Path: "/chat/history"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	later := &spec.APISpec{
+		Name:    "later",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"other": {Endpoints: map[string]spec.Endpoint{"history": {Method: "GET", Path: "/chat/history"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+		MCP: spec.MCPConfig{
+			Intents: []spec.Intent{{
+				Name:        "read_history",
+				Description: "Read history",
+				Steps:       []spec.IntentStep{{Endpoint: "other.history"}},
+			}},
+		},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary, later}, "combo")
+
+	require.Contains(t, merged.Resources, "vendor-chat")
+	assert.Contains(t, merged.Resources["vendor-chat"].Endpoints, "history")
+	require.Len(t, merged.MCP.Intents, 1)
+	require.Len(t, merged.MCP.Intents[0].Steps, 1)
+	assert.Equal(t, "vendor-chat.history", merged.MCP.Intents[0].Steps[0].Endpoint)
+	assert.NoError(t, merged.Validate())
+}
+
+func TestMergeSpecsRewritesSiblingDuplicateToRenamedCanonicalResource(t *testing.T) {
+	t.Parallel()
+
+	primary := &spec.APISpec{
+		Name:    "primary",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/chat"}}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	secondary := &spec.APISpec{
+		Name:    "vendor",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"chat": {Endpoints: map[string]spec.Endpoint{
+				"first":  {Method: "GET", Path: "/chat/history"},
+				"second": {Method: "GET", Path: "/chat/history"},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+		MCP: spec.MCPConfig{
+			Intents: []spec.Intent{{
+				Name:        "read_history",
+				Description: "Read history",
+				Steps:       []spec.IntentStep{{Endpoint: "chat.second"}},
+			}},
+		},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{primary, secondary}, "combo")
+
+	require.Contains(t, merged.Resources, "vendor-chat")
+	assert.Contains(t, merged.Resources["vendor-chat"].Endpoints, "first")
+	assert.NotContains(t, merged.Resources["vendor-chat"].Endpoints, "second")
+	require.Len(t, merged.MCP.Intents, 1)
+	require.Len(t, merged.MCP.Intents[0].Steps, 1)
+	assert.Equal(t, "vendor-chat.first", merged.MCP.Intents[0].Steps[0].Endpoint)
+	assert.NoError(t, merged.Validate())
+}
+
+func TestMergeSpecsKeepsSameRouteWhenParameterShapesDiffer(t *testing.T) {
+	t.Parallel()
+
+	specA := &spec.APISpec{
+		Name:    "a",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{
+				"list": {Method: "GET", Path: "/items", Params: []spec.Param{{Name: "limit", In: "query", Type: "integer"}}},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	specB := &spec.APISpec{
+		Name:    "b",
+		Version: "0.1.0",
+		BaseURL: "https://api.example.com",
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{
+				"list": {Method: "GET", Path: "/items", Params: []spec.Param{{Name: "cursor", In: "query", Type: "string"}}},
+			}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{specA, specB}, "combo")
+
+	assert.Contains(t, merged.Resources, "items")
+	assert.Contains(t, merged.Resources, "b-items")
+}
+
+func authEnvVarNames(envVars []spec.AuthEnvVar) []string {
+	names := make([]string, 0, len(envVars))
+	for _, envVar := range envVars {
+		names = append(names, envVar.Name)
+	}
+	return names
+}
+
 func TestMergeSpecsNamePrefixOptInKeepsNamespacedResourceForm(t *testing.T) {
 	t.Parallel()
 
@@ -1600,6 +3320,49 @@ func TestMergeSpecsNamePrefixOptInKeepsNamespacedResourceForm(t *testing.T) {
 	assert.Contains(t, merged.Resources, "analytics-admin-accounts")
 	assert.Equal(t, "/v1beta/accounts", merged.Resources["admin-accounts"].Endpoints["list"].Path)
 	assert.Equal(t, "/v1beta/accounts", merged.Resources["analytics-admin-accounts"].Endpoints["list"].Path)
+}
+
+func TestMergeSpecsKeepsExplicitMutationFalseWhenOverlappingUnset(t *testing.T) {
+	t.Parallel()
+
+	unset := spec.Endpoint{
+		Method: "POST",
+		Path:   "/items/search",
+		Params: []spec.Param{{Name: "term", In: "body", Type: "string"}},
+	}
+	explicitFalse := spec.Endpoint{
+		Method:   "POST",
+		Path:     "/items/search",
+		Params:   []spec.Param{{Name: "term", In: "body", Type: "string"}},
+		Mutation: new(false),
+	}
+	assert.NotEqual(t, endpointSignature(spec.Resource{}, unset), endpointSignature(spec.Resource{}, explicitFalse))
+
+	specA := &spec.APISpec{
+		Name:    "admin",
+		Version: "0.1.0",
+		BaseURL: "https://example.com",
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"search": unset}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+	specB := &spec.APISpec{
+		Name:    "catalog",
+		Version: "0.1.0",
+		BaseURL: "https://example.com",
+		Resources: map[string]spec.Resource{
+			"items": {Endpoints: map[string]spec.Endpoint{"search": explicitFalse}},
+		},
+		Types: map[string]spec.TypeDef{},
+	}
+
+	merged := mergeSpecs([]*spec.APISpec{specA, specB}, "merged")
+	require.Contains(t, merged.Resources, "admin")
+	require.Contains(t, merged.Resources, "catalog")
+	got := merged.Resources["catalog"].Endpoints["search"]
+	require.NotNil(t, got.Mutation)
+	assert.False(t, *got.Mutation)
 }
 
 func TestMergeSpecsNamePrefixDisambiguatesSameSpecNameCollision(t *testing.T) {
@@ -2027,6 +3790,109 @@ func TestMergeSpecsPreservesSingleSpecAuthScopeOrder(t *testing.T) {
 	assert.Equal(t, []string{"scope.z", "scope.a"}, merged.Auth.Scopes)
 }
 
+func TestMergeSpecsUnionsScopesForGrantsWithoutAuthorizationURL(t *testing.T) {
+	t.Parallel()
+
+	newSpec := func(name string, auth spec.AuthConfig) *spec.APISpec {
+		return &spec.APISpec{
+			Name:    name,
+			Version: "0.1.0",
+			BaseURL: "https://api.example.com",
+			Auth:    auth,
+			Resources: map[string]spec.Resource{
+				name: {Endpoints: map[string]spec.Endpoint{"list": {Method: "GET", Path: "/" + name}}},
+			},
+			Types: map[string]spec.TypeDef{},
+		}
+	}
+
+	tests := []struct {
+		name       string
+		primary    spec.AuthConfig
+		secondary  spec.AuthConfig
+		wantScopes []string
+	}{
+		{
+			name: "client credentials specs sharing a token URL union scopes",
+			primary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantClientCredentials,
+				TokenURL:    "https://accounts.example.com/token",
+				Scopes:      []string{"a:r"},
+			},
+			secondary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantClientCredentials,
+				TokenURL:    "https://accounts.example.com/token",
+				Scopes:      []string{"b:r"},
+			},
+			wantScopes: []string{"a:r", "b:r"},
+		},
+		{
+			name: "client credentials specs with different token URLs keep primary scopes",
+			primary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantClientCredentials,
+				TokenURL:    "https://accounts.example.com/token",
+				Scopes:      []string{"a:r"},
+			},
+			secondary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantClientCredentials,
+				TokenURL:    "https://other.example.net/token",
+				Scopes:      []string{"b:r"},
+			},
+			wantScopes: []string{"a:r"},
+		},
+		{
+			name: "client credentials specs with mismatched refresh mechanisms keep primary scopes",
+			primary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantClientCredentials,
+				TokenURL:    "https://accounts.example.com/token",
+				Scopes:      []string{"a:r"},
+			},
+			secondary: spec.AuthConfig{
+				Type:                  "oauth2",
+				OAuth2Grant:           spec.OAuth2GrantClientCredentials,
+				TokenURL:              "https://accounts.example.com/token",
+				RefreshTokenMechanism: "rotating",
+				Scopes:                []string{"b:r"},
+			},
+			wantScopes: []string{"a:r"},
+		},
+		{
+			name: "authorization code specs without an authorization URL keep primary scopes",
+			primary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantAuthorizationCode,
+				TokenURL:    "https://accounts.example.com/token",
+				Scopes:      []string{"a:r"},
+			},
+			secondary: spec.AuthConfig{
+				Type:        "oauth2",
+				OAuth2Grant: spec.OAuth2GrantAuthorizationCode,
+				TokenURL:    "https://accounts.example.com/token",
+				Scopes:      []string{"b:r"},
+			},
+			wantScopes: []string{"a:r"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			merged := mergeSpecs([]*spec.APISpec{
+				newSpec("primary", tt.primary),
+				newSpec("secondary", tt.secondary),
+			}, "combo")
+
+			assert.Equal(t, tt.wantScopes, merged.Auth.Scopes)
+		})
+	}
+}
+
 func assertAdditionalAuthHeader(t *testing.T, headers []spec.AdditionalAuthHeader, wantHeader, wantEnvVar string) {
 	t.Helper()
 	for _, header := range headers {
@@ -2140,6 +4006,85 @@ paths:
 	singleAuthFile, err := os.ReadFile(filepath.Join(singleOutputDir, "internal", "cli", "auth.go"))
 	require.NoError(t, err)
 	assert.NotContains(t, string(singleAuthFile), "yt-analytics.readonly")
+}
+
+func TestGenerateMultiSpecUnionsClientCredentialsScopes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	primarySpecPath := filepath.Join(dir, "billing.yaml")
+	reportingSpecPath := filepath.Join(dir, "reporting.yaml")
+	outputDir := filepath.Join(dir, "ledger")
+	require.NoError(t, os.WriteFile(primarySpecPath, []byte(`openapi: 3.0.3
+info:
+  title: Ledger Billing
+  version: 1.0.0
+servers:
+  - url: https://billing.example.com/v1
+components:
+  securitySchemes:
+    OAuth2:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://auth.example.com/oauth/token
+          scopes:
+            billing:read: Read billing records
+security:
+  - OAuth2: []
+paths:
+  /invoices:
+    get:
+      operationId: listInvoices
+      responses:
+        "200":
+          description: OK
+`), 0o644))
+	require.NoError(t, os.WriteFile(reportingSpecPath, []byte(`openapi: 3.0.3
+info:
+  title: Ledger Reporting
+  version: 1.0.0
+servers:
+  - url: https://reporting.example.com/v1
+components:
+  securitySchemes:
+    OAuth2:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://auth.example.com/oauth/token
+          scopes:
+            reporting:read: Read reports
+security:
+  - OAuth2: []
+paths:
+  /reports:
+    get:
+      operationId: listReports
+      responses:
+        "200":
+          description: OK
+`), 0o644))
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", primarySpecPath,
+		"--spec", reportingSpecPath,
+		"--name", "ledger",
+		"--output", outputDir,
+		"--validate=false",
+		"--force",
+	})
+	require.NoError(t, cmd.Execute())
+
+	authFile, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "auth.go"))
+	require.NoError(t, err)
+	authSource := string(authFile)
+	require.Contains(t, authSource, "func resolveClientCredentialsScope(")
+	assert.Contains(t, authSource, `return "billing:read reporting:read"`)
+
+	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
+	runGoCommandForCLITest(t, outputDir, "build", "./...")
 }
 
 func TestGenerateMultiSpecEmitsNestedResourceBaseURLPrefix(t *testing.T) {
@@ -3055,7 +5000,8 @@ func TestGenerateCmdMCPFlagsOverrideOpenAPISurface(t *testing.T) {
 	codeOrchSource, err := os.ReadFile(filepath.Join(outputDir, "internal", "mcp", "code_orch.go"))
 	require.NoError(t, err)
 	assert.Contains(t, string(codeOrchSource), `mcplib.NewTool("mcp-flag_search"`)
-	assert.Contains(t, string(codeOrchSource), `mcplib.NewTool("mcp-flag_execute"`)
+	assert.Contains(t, string(codeOrchSource), `mcplib.NewTool("mcp-flag_read"`)
+	assert.NotContains(t, string(codeOrchSource), `mcplib.NewTool("mcp-flag_execute"`)
 }
 
 func openAPISpecWithEndpointCount(count int) string {
@@ -3170,7 +5116,8 @@ resources:
 
 	gomod, err := os.ReadFile(filepath.Join(outputDir, "go.mod"))
 	require.NoError(t, err)
-	assert.Contains(t, string(gomod), "github.com/enetx/surf")
+	assert.Contains(t, string(gomod), "github.com/refraction-networking/utls")
+	assert.NotContains(t, string(gomod), "github.com/enetx/")
 }
 
 func TestGenerateCmdAllowsSniffedSpecWithoutTrafficAnalysis(t *testing.T) {
@@ -3252,7 +5199,8 @@ resources:
 
 	gomod, err := os.ReadFile(filepath.Join(outputDir, "go.mod"))
 	require.NoError(t, err)
-	assert.NotContains(t, string(gomod), "github.com/enetx/surf")
+	assert.NotContains(t, string(gomod), "github.com/enetx/")
+	assert.NotContains(t, string(gomod), "github.com/refraction-networking/utls")
 }
 
 func TestGenerateCmdRejectsPageContextTrafficAnalysisEvenWithTransportOverride(t *testing.T) {
@@ -3350,7 +5298,8 @@ resources:
 	assert.FileExists(t, filepath.Join(outputDir, "README.md"))
 	clientGo, err := os.ReadFile(filepath.Join(outputDir, "internal", "client", "client.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(clientGo), `"github.com/enetx/surf"`)
+	assert.Contains(t, string(clientGo), "return chromeClient(timeout, jar, resolved)")
+	assert.NotContains(t, string(clientGo), "github.com/enetx/")
 }
 
 func TestGenerateCmdRejectsConflictingReachabilityOverrideTransport(t *testing.T) {
@@ -3735,8 +5684,8 @@ func TestRunGenerateProjectAppliesResearchCanonicalAuthEnvVar(t *testing.T) {
 	cfgSrc, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
 	require.NoError(t, err)
 	content := string(cfgSrc)
-	canonicalIdx := strings.Index(content, `os.Getenv("APIFY_TOKEN")`)
-	fallbackIdx := strings.Index(content, `os.Getenv("APIFY_HTTP_BEARER")`)
+	canonicalIdx := strings.Index(content, `cliutil.EnvOverride("APIFY_TOKEN")`)
+	fallbackIdx := strings.Index(content, `cliutil.EnvOverride("APIFY_HTTP_BEARER")`)
 	require.NotEqual(t, -1, canonicalIdx, "config must read the research-discovered canonical env var")
 	require.NotEqual(t, -1, fallbackIdx, "config must retain the parser-derived fallback env var")
 	assert.Less(t, canonicalIdx, fallbackIdx, "canonical env var should be checked before fallback")
@@ -3886,7 +5835,7 @@ func TestApplyResearchAuthMetadataRejectsUnsafeCanonicalEnvVars(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(researchDir, "research.json"), researchData, 0o644))
 
 			apiSpec := &spec.APISpec{Name: "test", Auth: tt.auth}
-			applyResearchAuthMetadata(apiSpec, researchDir)
+			applyResearchAuthMetadata(apiSpec, mustLoadResearch(t, researchDir))
 
 			assert.Equal(t, tt.wantEnvVars, apiSpec.Auth.EnvVars)
 			if tt.wantSpecName == "" {
@@ -3950,4 +5899,86 @@ paths:
 	assert.Contains(t, err.Error(), specPath, "error must name the offending spec file")
 	assert.Contains(t, err.Error(), "no `servers:`", "error must explain that the spec declares no servers")
 	assert.NoDirExists(t, outputDir, "refusal must fire before any output is written")
+}
+
+// TestGenerateMultiSpecKeepsTenantTemplateBinding proves the merged spec
+// carries each source's tenant binding all the way into emitted code: a root
+// --tenant flag plus the declared env-var override, instead of a positional
+// path argument on every command.
+func TestGenerateMultiSpecKeepsTenantTemplateBinding(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outputDir := filepath.Join(dir, "tenantcombo")
+	specAPath := filepath.Join(dir, "jobs.yaml")
+	specBPath := filepath.Join(dir, "crm.yaml")
+
+	tenantSpec := func(title, resource string) string {
+		return `openapi: 3.0.0
+info:
+  title: ` + title + `
+  version: 1.0.0
+  x-tenant-env-var: ST_TENANT_ID
+servers:
+  - url: https://api.example.com
+paths:
+  /tenant/{tenant}/` + resource + `:
+    get:
+      operationId: list` + resource + `
+      summary: List ` + resource + `
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+  /tenant/{tenant}/` + resource + `/{id}:
+    get:
+      operationId: get` + resource + `
+      summary: Get one ` + resource + `
+      parameters:
+        - name: tenant
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+`
+	}
+	require.NoError(t, os.WriteFile(specAPath, []byte(tenantSpec("Jobs API", "jobs")), 0o644))
+	require.NoError(t, os.WriteFile(specBPath, []byte(tenantSpec("CRM API", "customers")), 0o644))
+
+	cmd := newGenerateCmd()
+	cmd.SetArgs([]string{
+		"--spec", specAPath,
+		"--spec", specBPath,
+		"--name", "tenantcombo",
+		"--name-prefix",
+		"--output", outputDir,
+		"--validate=false",
+		"--force",
+	})
+	require.NoError(t, cmd.Execute())
+
+	root, err := os.ReadFile(filepath.Join(outputDir, "internal", "cli", "root.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(root), `"tenant", "", "Set {tenant} path template value (env: ST_TENANT_ID)"`)
+	assert.Contains(t, string(root), `cfg.TemplateVars["tenant"] = f.templateVarTenant`)
+
+	config, err := os.ReadFile(filepath.Join(outputDir, "internal", "config", "config.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(config), "ST_TENANT_ID")
+
+	runGoCommandForCLITest(t, outputDir, "mod", "tidy")
+	runGoCommandForCLITest(t, outputDir, "build", "./...")
 }

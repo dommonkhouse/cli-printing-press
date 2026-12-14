@@ -3,6 +3,7 @@ package generator
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -22,14 +23,16 @@ func TestCookieAuthClientSeedsJar(t *testing.T) {
 	apiSpec := minimalSpec("cookieseed")
 	apiSpec.BaseURL = "https://api.cookieseed.example"
 	apiSpec.Auth = spec.AuthConfig{
-		Type:    "cookie",
-		Header:  "Cookie",
-		Cookies: []string{"session_id", "csrf_token"},
-		EnvVars: []string{"COOKIESEED_SESSION"},
+		Type:         "cookie",
+		Header:       "Cookie",
+		CookieDomain: ".cookieseed.example",
+		Cookies:      []string{"session_id", "csrf_token"},
+		EnvVars:      []string{"COOKIESEED_SESSION"},
 	}
 
 	outputDir := filepath.Join(t.TempDir(), "cookieseed-pp-cli")
 	require.NoError(t, New(apiSpec, outputDir).Generate())
+	requireGeneratedCompiles(t, outputDir)
 
 	clientSrc := readGeneratedFile(t, outputDir, "internal", "client", "client.go")
 	configSrc := readGeneratedFile(t, outputDir, "internal", "config", "config.go")
@@ -37,9 +40,13 @@ func TestCookieAuthClientSeedsJar(t *testing.T) {
 	// New() must load the persistent jar AND seed it from the cookie credential.
 	assert.Contains(t, clientSrc, "cookieJar := LoadCookieJar()",
 		"cookie-auth New() must build the persistent jar")
-	assert.Contains(t, clientSrc, "SeedCookieJar(cookieJar, cfg.BaseURL, cfg.CookieCredential())",
-		"cookie-auth New() must seed the jar from the stored cookie credential")
-	assert.Contains(t, clientSrc, "httpClient := newHTTPClient(timeout, cookieJar)",
+	assert.NotContains(t, clientSrc, "SeedCookieJar(cookieJar, cfg.BaseURL, cfg.CookieCredential())",
+		"cookie-auth New() must not seed a session against an overridable BaseURL")
+	assert.Contains(t, clientSrc, "seedDomain = canonicalCredentialDomain",
+		"cookie-auth New() must fall back to the spec cookie domain for env and set-token")
+	assert.Contains(t, clientSrc, "SeedCookieJarForDomain(cookieJar, seedBaseURL, cfg.CookieCredential(), seedDomain)",
+		"cookie-auth New() must seed the jar from the stored cookie credential at the https canonical host")
+	assert.Contains(t, clientSrc, "httpClient, tlsErr := newHTTPClient(timeout, cookieJar, tlsSettingsFromConfig(cfg))",
 		"cookie-auth client must use the seeded jar, not a nil jar")
 	assert.NotContains(t, clientSrc, "newHTTPClient(timeout, nil)",
 		"cookie-auth client must never construct an HTTP client with a nil jar")
@@ -52,12 +59,28 @@ func TestCookieAuthClientSeedsJar(t *testing.T) {
 		"CookieCredential must return the env-var session unwrapped")
 	assert.Contains(t, configSrc, "return c.AccessToken",
 		"CookieCredential must fall back to the browser AccessToken unwrapped")
+	cookieCredentialStart := strings.Index(configSrc, "func (c *Config) CookieCredential() string {")
+	if cookieCredentialStart < 0 {
+		t.Fatal("CookieCredential must be emitted")
+	}
+	cookieCredentialSrc := configSrc[cookieCredentialStart:]
+	cookieCredentialEnd := strings.Index(cookieCredentialSrc, "\n}\n")
+	if cookieCredentialEnd < 0 {
+		t.Fatal("CookieCredential must have a complete body")
+	}
+	cookieCredentialSrc = cookieCredentialSrc[:cookieCredentialEnd+3]
+	assert.NotContains(t, cookieCredentialSrc, "ensureAuthScheme(\"Bearer\", c.CookieseedSession)",
+		"cookie auth must not prefix a raw session before placing it in the declared cookie")
 
 	// The seed/parse helpers must be emitted (gated on HasCookies).
 	jarSrc := readGeneratedFile(t, outputDir, "internal", "client", "cookiejar.go")
 	assert.Contains(t, jarSrc, "func SeedCookieJar(jar http.CookieJar, baseURL, cookieStr string)")
 	assert.Contains(t, jarSrc, "func parseCookieJar(s string) []*http.Cookie")
 	assert.Contains(t, jarSrc, "func looksLikeCookieJar(s string) bool")
+	assert.Contains(t, jarSrc, "cookie.Secure = true",
+		"seeded session cookies must be https-only")
+	assert.Contains(t, jarSrc, "not sending your session cookie to it",
+		"rejected seed URLs must warn instead of attaching the credential")
 
 	// Runtime proof: a seeded jar attaches the stored cookies to a request for
 	// the base URL, and parseCookieJar handles the "k=v; k=v" wire format.
@@ -84,6 +107,40 @@ func TestSeedCookieJarAttachesStoredCookies(t *testing.T) {
 	}
 	if got["session_id"] != "abc" || got["csrf_token"] != "def" {
 		t.Fatalf("seeded jar did not attach stored cookies for the base URL: %v", got)
+	}
+}
+
+func TestSeedCookieJarForDomainAttachesSubdomainCookies(t *testing.T) {
+	jar, _ := cookiejar.New(nil)
+	SeedCookieJarForDomain(jar, "https://auth.example.com", "session_id=abc", ".auth.example.com")
+	u, _ := url.Parse("https://api.auth.example.com/items")
+	if cs := jar.Cookies(u); len(cs) != 1 || cs[0].Name != "session_id" || cs[0].Value != "abc" {
+		t.Fatalf("domain-scoped seed did not attach to API subdomain: %v", cs)
+	}
+	u, _ = url.Parse("https://api.other.example/items")
+	if cs := jar.Cookies(u); len(cs) != 0 {
+		t.Fatalf("domain-scoped seed leaked outside its binding: %v", cs)
+	}
+}
+
+func TestSeedCookieJarRejectsHTTPAndWrongHost(t *testing.T) {
+	jar, _ := cookiejar.New(nil)
+	SeedCookieJar(jar, "http://api.cookieseed.example", "session_id=abc")
+	httpsURL, _ := url.Parse("https://api.cookieseed.example/items")
+	httpURL, _ := url.Parse("http://api.cookieseed.example/items")
+	if cs := jar.Cookies(httpsURL); len(cs) != 0 {
+		t.Fatalf("http seed must not attach cookies: %v", cs)
+	}
+	if cs := jar.Cookies(httpURL); len(cs) != 0 {
+		t.Fatalf("http seed must not attach cookies for http://: %v", cs)
+	}
+	SeedCookieJar(jar, "https://evil.example.net", "session_id=abc")
+	evil, _ := url.Parse("https://evil.example.net/items")
+	if cs := jar.Cookies(evil); len(cs) != 0 {
+		t.Fatalf("wrong-host seed must not attach cookies: %v", cs)
+	}
+	if cs := jar.Cookies(httpsURL); len(cs) != 0 {
+		t.Fatalf("wrong-host seed must not attach cookies to the canonical host: %v", cs)
 	}
 }
 
@@ -178,13 +235,34 @@ func TestWriteCookieJarReplacesWWWShadow(t *testing.T) {
 		t.Fatalf("shadowing www cookie was not replaced: %#v", after)
 	}
 }
+
+func TestClearCookieJarRemovesPersistedCredentials(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	if err := WriteCookieJarFromMap(".cookieseed.example", map[string]string{"session_id": "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearCookieJar(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(cookieJarPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []persistedCookie
+	if err := json.Unmarshal(data, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("ClearCookieJar left persisted credentials: %#v", rows)
+	}
+}
 `
 	require.NoError(t, os.WriteFile(
 		filepath.Join(outputDir, "internal", "client", "seed_runtime_test.go"),
 		[]byte(runtimeTest), 0o600))
 
 	runGoCommand(t, outputDir, "mod", "tidy")
-	runGoCommand(t, outputDir, "test", "./internal/client/", "-run", "TestSeedCookieJar|TestLooksLikeCookieJar")
+	runGoCommand(t, outputDir, "test", "./internal/client/", "-run", "TestSeedCookieJar|TestLooksLikeCookieJar|TestClearCookieJar")
 }
 
 // TestBearerAuthClientOmitsCookieJarSeed pins the negative: bearer/api_key auth
@@ -206,7 +284,7 @@ func TestBearerAuthClientOmitsCookieJarSeed(t *testing.T) {
 		"bearer auth must not load a cookie jar")
 	assert.NotContains(t, clientSrc, "CookieCredential",
 		"bearer auth must not reference CookieCredential")
-	assert.Contains(t, clientSrc, "newHTTPClient(timeout, nil)",
+	assert.Contains(t, clientSrc, "newHTTPClient(timeout, nil, tlsSettingsFromConfig(cfg))",
 		"bearer auth must construct the client with a nil jar")
 
 	if _, err := os.Stat(filepath.Join(outputDir, "internal", "client", "cookiejar.go")); !os.IsNotExist(err) {

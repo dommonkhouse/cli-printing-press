@@ -32,9 +32,22 @@ auth:                             # object (AuthConfig)
   in: header                      # string optional: header | query | cookie
 auth_warnings:                    # []string optional sniffed-auth rejection notes
 
-config:                           # object (ConfigSpec)
-  format: toml                    # string config format: toml | yaml (other values fall back to json tags)
-  path: "~/.config/my-api/config.toml" # string config file path
+config:                           # object (ConfigSpec). Omit the block to get format toml and path ~/.config/<name>-pp-cli/config.toml
+  format: toml                    # string config format: toml | yaml | json. Empty defaults to toml. A non-empty value is kept
+  path: "~/.config/my-api/config.toml" # string config file path. Empty defaults to ~/.config/<name>-pp-cli/config.<format>, using the final CLI name after --name
+
+learn:                            # object (LearnConfig) per-CLI vocabulary for the default-on learn loop
+  disabled: false                 # bool generation-time opt-out; the authoritative off switch (enabled: false is a no-op once the loop is default-on; disabled: true with an explicit enabled: true is rejected at parse time)
+	ticker_patterns:                # []string Go regexes recognizing ID-shaped tokens in free-text queries; each must compile; must not match ordinary query-family words in seeded playbook examples (greedy ^[a-z0-9]{2,12}$ is rejected); anchor with ^...$
+    - "^ew-[a-z0-9]+$"
+  stopwords:                      # []string domain filler words merged with the built-in English set; whitespace-only entries dropped at parse time
+    - widget
+  synonyms:                       # map[string]string same-referent variant -> canonical phrasing folds; lowercase, single-hop (chains rejected)
+    "most recent": "latest"
+  entity_lookup_seeds:            # map[string][]LookupSeed keyed by entity kind; canonical must match upstream API responses exactly
+    widget_series:
+      - canonical: Example Widget Series Alpha # string (required, non-empty)
+        aliases: [alpha, series a]  # []string alternate strings agents type for the same entity
 
 resources:                        # map[string]Resource (REQUIRED: at least one key)
   users:                          # resource key becomes top-level command: <name>-cli users
@@ -44,6 +57,7 @@ resources:                        # map[string]Resource (REQUIRED: at least one 
       list:                       # endpoint key becomes subcommand: users list
         method: GET               # string (REQUIRED) must be one of GET | POST | PUT | DELETE
         path: "/users"           # string (REQUIRED) API path; supports {param} placeholders
+        mutation: true             # bool optional; true marks a GET action as state-changing; false marks a POST/search/list endpoint as a read so the command prints the response body
         base_url: "https://search.example.com/v1" # string optional override for this endpoint only
         description: "List users" # string endpoint help text
         example: "  my-api-pp-cli users list --limit 25" # string optional Cobra Example override; include Cobra help indentation
@@ -55,11 +69,14 @@ resources:                        # map[string]Resource (REQUIRED: at least one 
             type: int             # string type: string | int | bool | float
             required: false       # bool whether Cobra marks the flag required
             positional: false     # bool true => consumes positional CLI arg and fills {name} in path
-            default: 100          # any default value (type should match param type)
+            default: 100          # native client flag default; sent when the flag is omitted. OpenAPI optional schema defaults are recorded as server_default and shown in help, but CLI and MCP omit them unless the caller sets the value.
             description: "Max results" # string flag description
             fields: []            # []Param nested fields for object-like params
             enum: []              # []string optional enum hints/constraints
             format: ""           # string optional format hint (date-time, email, uri, etc.)
+          - name: cursor          # string query parameter --all sends the next cursor back on
+            type: string
+            description: "Opaque page cursor"
         body:                     # []Param request body fields, or object schema with properties
           - name: email
             # flag_name and aliases are optional here too; omit unless evidence supports them
@@ -96,7 +113,7 @@ resources:                        # map[string]Resource (REQUIRED: at least one 
           item: User              # string type name referenced from `types`
         pagination:               # object (Pagination) optional
           type: cursor            # string pagination style: cursor | offset | page_token
-          cursor_field: cursor    # string response field containing next cursor
+          cursor_field: cursor    # string response field containing the next cursor; omitted cursor_param is filled from a matching query parameter
           has_more_field: data.has_more # string response field indicating more results
         response_format: json     # string optional: json | csv | html | binary; defaults to json
         html_extract:             # object optional, only with response_format: html
@@ -113,6 +130,29 @@ types:                            # map[string]TypeDef named response/body model
         type: string              # string field type (typically string/int/bool/float)
 ```
 
+**Cursor pagination needs a request parameter.** `cursor_field` and
+`next_cursor_path` name the response field that carries the next page token.
+`cursor_param` is the query parameter `--all` sends that token back on. When
+`type` is `cursor` or `page_token`, or `type` is omitted but a response cursor
+path is set, and `cursor_param` is omitted, generation fills `cursor_param`
+from the endpoint's declared query parameters: the cursor field's leaf when it
+matches a query parameter (`offset`, `cursor`, `endCursor`), or, for a
+single-segment cursor-like field such as `next_cursor`, the endpoint's only
+cursor-shaped query parameter (for example `pagination_cursor`). A dotted path
+such as `pageInfo.endCursor` is not mapped onto a differently named query
+parameter such as `after`. If no request parameter can be determined,
+generation fails and names the endpoint. An explicit `cursor_param` is left
+unchanged. `offset` and `page` pagination are not inferred this way.
+
+**`learn:` is the sanctioned home for per-CLI domain vocabulary.** The learn
+loop is emitted by default for every print; the generated `internal/learn`
+package stays domain-neutral, so seeds, ticker patterns, synonyms, and
+stopwords enter only through this block (or its `x-learn` OpenAPI
+equivalent). Empty seeds parse fine but cap recall at exact-match. For
+field-by-field sourcing guidance, a worked example, and the local validation
+workflow, see
+[`docs/SPEC-LEARN-AUTHORING.md`](../../../docs/SPEC-LEARN-AUTHORING.md).
+
 For OAuth2 refresh-token rotation without an interactive browser flow, use
 `auth.type: oauth2_refresh` with `auth.token_url`. When `env_vars` is omitted,
 the generator defaults to `<API>_CLIENT_ID`, `<API>_CLIENT_SECRET`, and
@@ -128,16 +168,30 @@ Next.js `__NEXT_DATA__` or schema.org JSON-LD; prefer `html_extract` modes
 `cliutil.ParseCSV`, and `binary` for opaque byte payloads.
 
 **`example` and `happy_args` are endpoint-command fixtures.** Set `example`
-when the synthesized Cobra example would use placeholder values or omit
-domain-specific context. Use the exact command string that should appear in
-`--help`; lead with two spaces for Cobra help indentation and include the
-generated binary name and command path. When an endpoint is also promoted as a
-top-level command, the same `example` value is used verbatim for both forms, so
-write it as the promoted invocation if that is the command users should run. Set
-`happy_args` when live dogfood needs realistic arguments that cannot be inferred
-from names or schema hints. The value is copied into the generated `pp:happy-args`
-annotation and follows the runtime grammar, for example
-`"--zip=60614"` or `"id=example-id;--query=example"`.
+when the synthesized Cobra example would omit domain-specific context. Use the
+exact command string that should appear in `--help`; lead with two spaces for
+Cobra help indentation and include the generated binary name and command path.
+When an endpoint is also promoted as a top-level command, the same `example`
+value is used verbatim for both forms, so write it as the promoted invocation
+if that is the command users should run. The generator synthesizes runnable
+`Example:` strings and `pp:happy-args` from parameter `example`, `enum`,
+`default`, and `format` when every required input is derivable, and omits
+placeholder `example-value` Example lines rather than shipping copy-paste 400s.
+Set `happy_args` only when live dogfood needs realistic arguments that cannot
+be inferred from those schema hints (opaque IDs, coordinates with no example,
+and similar). The value is copied into the generated `pp:happy-args`
+annotation and follows the runtime grammar. Tokens are separated by unescaped
+semicolons, so a literal semicolon uses `\;` (or `\\;` inside a YAML
+double-quoted string). Positional tokens may use `<label>=value` or
+`label=value`. Positional and flag tokens replace matching synthesized
+or Example-derived values, and bare `--flag` tokens become boolean
+`--flag=true`. Negative numeric flag values use the safe
+`--flag=-12.3` form. Examples include `"--zip=60614"` and
+`"id=example-id;--query=example"`. When no portable fixture can exist
+(continuation cursors, account-specific paths, resource URLs), declare the flag
+as `--flag=example-value`: live dogfood records that endpoint as
+`blocked-fixture` on any flag name instead of failing it, while a real value
+that fails still counts as a failure.
 
 **`html_extract.link_prefixes` are path-segment anchored.** In `mode: links`, a
 prefix such as `/items` keeps links whose path is exactly `/items` or starts
@@ -200,7 +254,7 @@ resources:
           item: User # Rows map to `types.User`
         pagination:
           type: cursor # Enables cursor pagination helpers
-          cursor_field: "cursor" # Field that contains next cursor token
+          cursor_field: "cursor" # Response path. Omitted cursor_param is filled from the matching cursor query parameter above.
           has_more_field: "results.has_more" # Field used to detect continuation
 
       get: # Creates `stytch-cli users get <user_id>`
@@ -381,6 +435,14 @@ Top-level scalars become typed flags. Object properties with their own
 `properties` become nested, parent-prefixed flags. Object and array properties
 without expandable scalar children remain JSON-string flags so the command can
 pass nested payloads without hand-written Go.
+
+When the request-body schema is a **single object property whose value is an
+object** (the resource root, e.g. `{"issue":{"notes":"..."}}`), generated
+create/update/patch/post commands wrap the constructed field map under that
+schema key. Keep the wrapper in the schema when the API requires it. A flat
+schema (`{"user_id": 1}` or `{id, name, ...}`) stays a flat body — do not
+invent a wrap key or flatten a named resource root away. `--stdin` still sends
+the caller's JSON as-is.
 
 ## 4. Validation Rules
 

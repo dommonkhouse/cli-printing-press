@@ -2,8 +2,6 @@ package pipeline
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,6 +52,10 @@ const PatchesDirName = ".printing-press-patches"
 // PatchesGitKeepName is the placeholder that keeps an empty PatchesDirName
 // tracked by git (which does not track empty directories).
 const PatchesGitKeepName = ".gitkeep"
+
+// PatchesMetadataFilename stores directory-level patch metadata and is not an
+// individual applied patch record.
+const PatchesMetadataFilename = "_meta.json"
 
 // CurrentPatchesIndexSchemaVersion is the schema version stamped into per-patch
 // files authored against the directory layout. Matches the shape documented in
@@ -108,18 +110,23 @@ type CLIManifest struct {
 	// Printer is the original printer's GitHub handle, preserved across regens.
 	Printer string `json:"printer,omitempty"` // legacy: derived from Creator.Handle
 	// PrinterName is the optional display name rendered beside the printer handle.
-	PrinterName        string            `json:"printer_name,omitempty"` // legacy: derived from Creator.Name
-	SpecURL            string            `json:"spec_url,omitempty"`
-	SpecPath           string            `json:"spec_path,omitempty"`
-	SpecFormat         string            `json:"spec_format,omitempty"`
-	SpecKind           string            `json:"spec_kind,omitempty"`
-	SpecSource         string            `json:"spec_source,omitempty"`
-	SpecChecksum       string            `json:"spec_checksum,omitempty"`
-	RunID              string            `json:"run_id,omitempty"`
-	Category           string            `json:"category,omitempty"`
-	Regions            []string          `json:"regions,omitempty"`
-	APILanguage        string            `json:"api_language,omitempty"`
-	Description        string            `json:"description,omitempty"`
+	PrinterName  string   `json:"printer_name,omitempty"` // legacy: derived from Creator.Name
+	SpecURL      string   `json:"spec_url,omitempty"`
+	SpecPath     string   `json:"spec_path,omitempty"`
+	SpecFormat   string   `json:"spec_format,omitempty"`
+	SpecKind     string   `json:"spec_kind,omitempty"`
+	SpecSource   string   `json:"spec_source,omitempty"`
+	SpecChecksum string   `json:"spec_checksum,omitempty"`
+	RunID        string   `json:"run_id,omitempty"`
+	Category     string   `json:"category,omitempty"`
+	Regions      []string `json:"regions,omitempty"`
+	APILanguage  string   `json:"api_language,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	// Homepage is the product's public website, recorded only when research
+	// confirmed it. It is never derived from spec URLs, which usually point
+	// at API hosts or docs rather than the brand's site.
+	Homepage           string            `json:"homepage,omitempty"`
+	DataSources        []DataSource      `json:"data_sources,omitempty"`
 	MCPBinary          string            `json:"mcp_binary,omitempty"`
 	MCPToolCount       int               `json:"mcp_tool_count,omitempty"`
 	MCPPublicToolCount int               `json:"mcp_public_tool_count,omitempty"`
@@ -159,10 +166,34 @@ type CLIManifest struct {
 	AuthOptional               bool                        `json:"auth_optional,omitempty"`
 	ReviewedSecretSuppressions []ReviewedSecretSuppression `json:"reviewed_secret_suppressions,omitempty"`
 	NovelFeatures              []NovelFeatureManifest      `json:"novel_features,omitempty"`
+	// NovelFeaturesBuilt is the dogfood-verified subset persisted by
+	// scorecard. It is research-originated and is not spec-derived, so
+	// regen paths that lack a research dir must leave it in place.
+	NovelFeaturesBuilt []NovelFeatureManifest `json:"novel_features_built,omitempty"`
+	Scorecard          *CLIManifestScorecard  `json:"scorecard,omitempty"`
+	Verify             *CLIManifestVerify     `json:"verify,omitempty"`
+	// ValidateGateFailure is the quality-gate name when generate --validate
+	// failed after emitting the tree. Empty after a passing or skipped
+	// validate. Shipcheck names it so a later hold is not "manifest
+	// evidence unavailable".
+	ValidateGateFailure string `json:"validate_gate_failure,omitempty"`
+	// VerifySyncResource names the only resource verify's data-pipeline
+	// probe may sync. It must also be one of the CLI's declared sync
+	// resources. Empty lets the probe choose from that declared list.
+	VerifySyncResource string `json:"verify_sync_resource,omitempty"`
+	// VerifySyncExclude drops declared resources from the probe choice.
+	// The probe refuses to sync when the hint and the list leave no safe name.
+	VerifySyncExclude []string `json:"verify_sync_exclude,omitempty"`
+	// generatedEnvReads is a write-scoped scan of os.Getenv names already
+	// emitted into the printed CLI. It is not serialized; WriteMCPBManifest
+	// and reconcile attach it so a kept colliding override can bind the
+	// name the existing client still reads.
+	generatedEnvReads map[string]struct{} `json:"-"`
 }
 
 type CLIManifestScorecard struct {
-	Steinberger CLIManifestSteinbergerScore `json:"steinberger"`
+	Steinberger          CLIManifestSteinbergerScore `json:"steinberger"`
+	UnverifiedDimensions []string                    `json:"unverified_dimensions,omitempty"`
 }
 
 type CLIManifestSteinbergerScore struct {
@@ -172,12 +203,15 @@ type CLIManifestSteinbergerScore struct {
 }
 
 type CLIManifestVerify struct {
-	Mode     string  `json:"mode,omitempty"`
-	PassRate float64 `json:"pass_rate"`
-	Passed   int     `json:"passed"`
-	Total    int     `json:"total"`
-	Failed   int     `json:"failed,omitempty"`
-	Verdict  string  `json:"verdict,omitempty"`
+	Mode                   string  `json:"mode,omitempty"`
+	PassRate               float64 `json:"pass_rate"`
+	Passed                 int     `json:"passed"`
+	Total                  int     `json:"total"`
+	Failed                 int     `json:"failed,omitempty"`
+	DataPipeline           bool    `json:"data_pipeline,omitempty"`
+	BrowserSessionRequired bool    `json:"browser_session_required,omitempty"`
+	BrowserSessionProof    string  `json:"browser_session_proof,omitempty"`
+	Verdict                string  `json:"verdict,omitempty"`
 }
 
 type ReviewedSecretSuppression struct {
@@ -192,15 +226,15 @@ type ReviewedSecretSuppression struct {
 // release-ledger workflow. Version fields are intentionally blank at print
 // time: the library owns final release accounting to avoid PR-time conflicts.
 type CLIReleaseManifest struct {
-	SchemaVersion        int      `json:"schema_version"`
-	Slug                 string   `json:"slug"`
-	CLIName              string   `json:"cli_name,omitempty"`
-	Version              string   `json:"version"`
-	ReleasedAt           string   `json:"released_at"`
-	SourceCommit         string   `json:"source_commit"`
-	PrintingPressVersion string   `json:"printing_press_version,omitempty"`
-	RunID                string   `json:"run_id,omitempty"`
-	Changes              []string `json:"changes,omitempty"`
+	SchemaVersion        int             `json:"schema_version"`
+	Slug                 string          `json:"slug"`
+	CLIName              string          `json:"cli_name,omitempty"`
+	Version              string          `json:"version"`
+	ReleasedAt           string          `json:"released_at"`
+	SourceCommit         string          `json:"source_commit"`
+	PrintingPressVersion string          `json:"printing_press_version,omitempty"`
+	RunID                string          `json:"run_id,omitempty"`
+	Changes              json.RawMessage `json:"changes,omitempty"`
 }
 
 // IsLocalDatastore reports whether the manifest describes a local-datastore
@@ -229,25 +263,38 @@ func (m CLIManifest) IsSyntheticSpec() bool {
 type NovelFeatureManifest struct {
 	Name        string `json:"name"`
 	Command     string `json:"command"`
-	Description string `json:"description"`
+	Description string `json:"description,omitempty"`
 }
 
 // ReadCLIBinaryName reads .printing-press.json from dir and returns the
-// cli_name field. Returns empty string when the file is missing or
-// unparseable so callers can fall back to convention. Used by the MCPB
-// bundle builder, which can't store the CLI binary name in manifest.json
-// (Claude Desktop's MCPB v0.3 validator rejects unknown top-level keys).
+// cli_name field when it is a safe single path component. Returns empty string
+// when the file is missing, unparseable, or names a path so callers can fall
+// back to convention. Used by the MCPB bundle builder, which can't store the
+// CLI binary name in manifest.json (Claude Desktop's MCPB v0.3 validator
+// rejects unknown top-level keys).
 func ReadCLIBinaryName(dir string) string {
 	m, err := ReadCLIManifest(dir)
 	if err != nil {
 		return ""
 	}
-	return m.CLIName
+	name := strings.TrimSpace(m.CLIName)
+	if !isSafeCLIBinaryName(name) {
+		return ""
+	}
+	return name
+}
+
+func isSafeCLIBinaryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !filepath.IsAbs(name) && !strings.ContainsAny(name, `/\\`)
 }
 
 // ReadCLIManifest decodes dir/.printing-press.json.
 func ReadCLIManifest(dir string) (CLIManifest, error) {
-	data, err := os.ReadFile(filepath.Join(dir, CLIManifestFilename))
+	return readCLIManifestFile(filepath.Join(dir, CLIManifestFilename))
+}
+
+func readCLIManifestFile(path string) (CLIManifest, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return CLIManifest{}, err
 	}
@@ -268,9 +315,11 @@ func ReadCLIManifest(dir string) (CLIManifest, error) {
 //
 // Generate-time fields (spec_url, spec_path, spec_checksum,
 // generated_at, printing_press_version, schema_version, novel_features,
-// category, cli_name, api_name, api_version, description)
-// are preserved as-is. Only the spec-driven MCP/auth/display fields
-// are refreshed.
+// novel_features_built, category, cli_name, api_name, api_version,
+// description, homepage) are preserved as-is. Research-originated keys that the
+// typed struct does not model are kept via the raw merge so a refresh
+// without --research-dir cannot zero the publish transcendence gate.
+// Only the spec-driven MCP/auth/display fields are refreshed.
 //
 // Returns nil silently when .printing-press.json is missing — callers
 // generating from scratch don't need a provenance-refresh step.
@@ -285,6 +334,10 @@ func RefreshCLIManifestFromSpec(dir string, parsed *spec.APISpec) error {
 		}
 		return fmt.Errorf("reading CLI manifest for refresh: %w", err)
 	}
+	var existingRaw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &existingRaw); err != nil {
+		return fmt.Errorf("parsing CLI manifest for refresh: %w", err)
+	}
 	var m CLIManifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return fmt.Errorf("parsing CLI manifest for refresh: %w", err)
@@ -294,18 +347,50 @@ func RefreshCLIManifestFromSpec(dir string, parsed *spec.APISpec) error {
 	if preserveExistingDescription(existingDescription) {
 		m.Description = existingDescription
 	}
-	return WriteCLIManifest(dir, m)
+	return writeCLIManifestPreservingRaw(dir, m, existingRaw)
 }
 
 // WriteCLIManifest marshals m as indented JSON and writes it to
 // dir/.printing-press.json. It preserves existing release-ledger files because
 // the public library workflow owns updating them after merge.
 func WriteCLIManifest(dir string, m CLIManifest) error {
+	m = normalizeCLIManifestForWrite(dir, m)
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling CLI manifest: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, CLIManifestFilename), data, 0o644); err != nil {
+		return fmt.Errorf("writing CLI manifest: %w", err)
+	}
+	if err := WriteReleaseLedgerSkeleton(dir, m); err != nil {
+		return err
+	}
+	return nil
+}
+
+func normalizeCLIManifestForWrite(dir string, m CLIManifest) CLIManifest {
+	return dropCollidingEndpointTemplateOverrides(m, scanGeneratedEnvSet(dir))
+}
+
+func writeCLIManifestPreservingRaw(dir string, m CLIManifest, existingRaw map[string]json.RawMessage) error {
+	return writeCLIManifestPreservingRawFields(dir, m, existingRaw, nil)
+}
+
+func writeCLIManifestPreservingRawFields(dir string, m CLIManifest, existingRaw map[string]json.RawMessage, clearFields map[string]struct{}) error {
+	if len(existingRaw) == 0 {
+		return WriteCLIManifest(dir, m)
+	}
+
+	m = normalizeCLIManifestForWrite(dir, m)
+	merged, err := mergeRawCLIManifestFields(existingRaw, m, clearFields)
+	if err != nil {
+		return err
+	}
+	data, err := marshalCLIManifestObject(merged)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, CLIManifestFilename), data, 0o644); err != nil {
 		return fmt.Errorf("writing CLI manifest: %w", err)
 	}
 	if err := WriteReleaseLedgerSkeleton(dir, m); err != nil {
@@ -385,30 +470,63 @@ func AppendContributor(dir string, p spec.Person, front bool) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reading CLI manifest: %w", err)
 	}
+	out, added, changed, err := planAppendContributor(data, p, front)
+	if err != nil || !changed {
+		return added, err
+	}
+	if err := writeFileAtomic(path, out, 0o644); err != nil {
+		return false, fmt.Errorf("writing CLI manifest: %w", err)
+	}
+	return added, nil
+}
+
+// planAppendContributor returns the manifest bytes to persist. changed is
+// false when those bytes must stay as they are, so a caller can reject a
+// later README or NOTICE update before anything is written.
+func planAppendContributor(data []byte, p spec.Person, front bool) (out []byte, added, changed bool, err error) {
+	p = p.Clean()
+	if p.IsZero() {
+		return data, false, false, nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return false, fmt.Errorf("parsing CLI manifest: %w", err)
+		return nil, false, false, fmt.Errorf("parsing CLI manifest: %w", err)
 	}
 
 	var creator spec.Person
 	if rc, ok := raw["creator"]; ok {
 		if err := json.Unmarshal(rc, &creator); err != nil {
-			return false, fmt.Errorf("parsing creator: %w", err)
+			return nil, false, false, fmt.Errorf("parsing creator: %w", err)
 		}
 	}
 	if spec.SamePerson(p, creator) {
-		return false, nil
+		return data, false, false, nil
+	}
+	if creator.IsZero() {
+		printer := personFromPrinterFields(raw)
+		if !printer.IsZero() && spec.SamePerson(p, printer) {
+			enc, err := json.Marshal(p)
+			if err != nil {
+				return nil, false, false, fmt.Errorf("encoding creator: %w", err)
+			}
+			raw["creator"] = enc
+			out, err := marshalCLIManifestObject(raw)
+			if err != nil {
+				return nil, false, false, err
+			}
+			return out, false, true, nil
+		}
 	}
 
 	var contributors []spec.Person
 	if rc, ok := raw["contributors"]; ok {
 		if err := json.Unmarshal(rc, &contributors); err != nil {
-			return false, fmt.Errorf("parsing contributors: %w", err)
+			return nil, false, false, fmt.Errorf("parsing contributors: %w", err)
 		}
 	}
 	for _, c := range contributors {
 		if spec.SamePerson(p, c) {
-			return false, nil
+			return data, false, false, nil
 		}
 	}
 
@@ -419,18 +537,26 @@ func AppendContributor(dir string, p spec.Person, front bool) (bool, error) {
 	}
 	enc, err := json.Marshal(contributors)
 	if err != nil {
-		return false, fmt.Errorf("encoding contributors: %w", err)
+		return nil, false, false, fmt.Errorf("encoding contributors: %w", err)
 	}
 	raw["contributors"] = enc
 
-	out, err := marshalCLIManifestObject(raw)
+	out, err = marshalCLIManifestObject(raw)
 	if err != nil {
-		return false, err
+		return nil, false, false, err
 	}
-	if err := writeFileAtomic(path, out, 0o644); err != nil {
-		return false, fmt.Errorf("writing CLI manifest: %w", err)
+	return out, true, true, nil
+}
+
+func personFromPrinterFields(raw map[string]json.RawMessage) spec.Person {
+	var handle, name string
+	if b, ok := raw["printer"]; ok {
+		_ = json.Unmarshal(b, &handle)
 	}
-	return true, nil
+	if b, ok := raw["printer_name"]; ok {
+		_ = json.Unmarshal(b, &name)
+	}
+	return spec.Person{Handle: strings.TrimSpace(handle), Name: strings.TrimSpace(name)}.Clean()
 }
 
 // writeFileAtomic writes data to a sibling temp file and renames it over path,
@@ -563,6 +689,7 @@ func PersistScorecardToManifest(manifestPath string, sc *Scorecard, researchDir 
 				Grade:      sc.OverallGrade,
 				Total:      sc.Steinberger.Total,
 			},
+			UnverifiedDimensions: append([]string(nil), sc.UnverifiedDimensions...),
 		},
 	}
 	if researchDir != "" {
@@ -583,14 +710,47 @@ func PersistVerifyToManifest(manifestPath string, report *VerifyReport) (bool, e
 	}
 	return mergeCLIManifestFields(manifestPath, map[string]any{
 		"verify": CLIManifestVerify{
-			Mode:     report.Mode,
-			PassRate: report.PassRate,
-			Passed:   report.Passed,
-			Total:    report.Total,
-			Failed:   report.Failed,
-			Verdict:  report.Verdict,
+			Mode:                   report.Mode,
+			PassRate:               report.PassRate,
+			Passed:                 report.Passed,
+			Total:                  report.Total,
+			Failed:                 report.Failed,
+			DataPipeline:           report.DataPipeline,
+			BrowserSessionRequired: report.BrowserSessionRequired,
+			BrowserSessionProof:    report.BrowserSessionProof,
+			Verdict:                report.Verdict,
 		},
 	})
+}
+
+// LoadVerifyReportFromManifest restores verification evidence persisted in a
+// CLI manifest. A missing file or a manifest with no verify section returns
+// a nil report.
+func LoadVerifyReportFromManifest(manifestPath string) (*VerifyReport, error) {
+	if strings.TrimSpace(manifestPath) == "" {
+		return nil, nil
+	}
+	manifest, err := readCLIManifestFile(manifestPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if manifest.Verify == nil {
+		return nil, nil
+	}
+	return &VerifyReport{
+		Mode:                   manifest.Verify.Mode,
+		PassRate:               manifest.Verify.PassRate,
+		Passed:                 manifest.Verify.Passed,
+		Total:                  manifest.Verify.Total,
+		Failed:                 manifest.Verify.Failed,
+		DataPipeline:           manifest.Verify.DataPipeline,
+		BrowserSessionRequired: manifest.Verify.BrowserSessionRequired,
+		BrowserSessionProof:    manifest.Verify.BrowserSessionProof,
+		Verdict:                manifest.Verify.Verdict,
+	}, nil
 }
 
 func mergeCLIManifestFields(manifestPath string, updates map[string]any) (bool, error) {
@@ -638,6 +798,20 @@ func marshalCLIManifestFields(m CLIManifest) (map[string]json.RawMessage, error)
 		return nil, fmt.Errorf("parsing CLI manifest fields: %w", err)
 	}
 	return raw, nil
+}
+
+func mergeRawCLIManifestFields(existingRaw map[string]json.RawMessage, m CLIManifest, clearFields map[string]struct{}) (map[string]json.RawMessage, error) {
+	generatedFields, err := marshalCLIManifestFields(m)
+	if err != nil {
+		return nil, err
+	}
+	merged := maps.Clone(existingRaw)
+	for key := range clearFields {
+		delete(merged, key)
+	}
+	delete(merged, "catalog_entry")
+	maps.Copy(merged, generatedFields)
+	return merged, nil
 }
 
 func marshalCLIManifestObject(raw map[string]json.RawMessage) ([]byte, error) {
@@ -690,6 +864,8 @@ func orderedCLIManifestKeys(raw map[string]json.RawMessage) []string {
 		"regions",
 		"api_language",
 		"description",
+		"homepage",
+		"data_sources",
 		"mcp_binary",
 		"mcp_tool_count",
 		"mcp_public_tool_count",
@@ -712,6 +888,7 @@ func orderedCLIManifestKeys(raw map[string]json.RawMessage) []string {
 		"novel_features_built",
 		"verify",
 		"scorecard",
+		"validate_gate_failure",
 	}
 
 	keys := make([]string, 0, len(raw))
@@ -763,10 +940,23 @@ func findArchivedSpec(dir string) (string, []byte, error) {
 	return "", nil, nil
 }
 
-// specChecksum computes a SHA-256 checksum of the file at path.
+// archivedSpecNameForFormat provides a best-effort fallback for callers that
+// do not have the generate flow's already-selected archive name.
+func archivedSpecNameForFormat(sourceBasename string) string {
+	switch strings.ToLower(filepath.Ext(sourceBasename)) {
+	case ".json":
+		return "spec.json"
+	case ".yaml", ".yml":
+		return "spec.yaml"
+	default:
+		return ""
+	}
+}
+
+// specChecksum computes the canonical SHA-256 checksum of the file at path.
 // Returns "sha256:<hex>" on success, or an empty string if the file
 // does not exist.
-func specChecksum(path string) (string, error) {
+func specChecksum(path string, specFormats ...string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -774,8 +964,11 @@ func specChecksum(path string) (string, error) {
 		}
 		return "", fmt.Errorf("reading spec for checksum: %w", err)
 	}
-	h := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(h[:]), nil
+	specFormat := detectSpecFormat(data)
+	if len(specFormats) > 0 {
+		specFormat = specFormats[0]
+	}
+	return ComputeSpecChecksum(data, specFormat), nil
 }
 
 // computeMCPReady determines the MCP readiness label for scorecard /
@@ -807,8 +1000,12 @@ func populateMCPMetadata(m *CLIManifest, parsed *spec.APISpec) {
 	m.MCPBinary = naming.MCP(mcpName)
 	m.MCPToolCount = total
 	m.MCPPublicToolCount = public
-	m.MCPReady = computeMCPReady(parsed.Auth.Type)
-	m.AuthType = parsed.Auth.Type
+	authType := parsed.Auth.Type
+	if strings.TrimSpace(authType) == "" {
+		authType = spec.TierAuthTypeNone
+	}
+	m.MCPReady = computeMCPReady(authType)
+	m.AuthType = authType
 	m.AuthPreference = strings.TrimSpace(parsed.Auth.Scheme)
 	envVarSpecs := manifestAuthEnvVarSpecs(parsed)
 	m.AuthEnvVars = manifestAuthEnvVarNames(parsed, envVarSpecs)
@@ -817,6 +1014,7 @@ func populateMCPMetadata(m *CLIManifest, parsed *spec.APISpec) {
 	}
 	m.AuthAdditionalHeaders = parsed.Auth.AdditionalHeaders
 	m.EndpointTemplateVars = parsed.EndpointTemplateVars
+	parsed.DropCollidingEndpointTemplateEnvOverrides()
 	m.EndpointTemplateEnvOverrides = parsed.EndpointTemplateEnvOverrides
 	m.EndpointTemplateVarDefaults = parsed.EndpointTemplateVarDefaults
 	if parsed.Auth.KeyURL != "" {
@@ -931,22 +1129,26 @@ func manifestAuthEnvVarSpecs(parsed *spec.APISpec) []spec.AuthEnvVar {
 // PipelineState), the standalone generate command only knows the spec
 // sources and output directory.
 type GenerateManifestParams struct {
-	APIName        string
-	SpecSrcs       []string // --spec args (URLs or file paths)
-	SpecURL        string   // --spec-url: explicit provenance URL (when --spec is a local downloaded file)
-	DocsURL        string   // --docs URL, if used
-	OutputDir      string
-	Description    string                 // best generated user-facing manifest description
-	DisplayName    string                 // best generated user-facing manifest display name
-	Creator        spec.Person            // resolved creator (manifest preserve > legacy fields > git config)
-	Contributors   []spec.Person          // resolved contributors, preserved from the existing manifest
-	Owner          string                 // legacy, derived from Creator.Handle (dual-write)
-	Printer        string                 // legacy, derived from Creator.Handle (dual-write)
-	PrinterName    string                 // legacy, derived from Creator.Name (dual-write)
-	RunID          string                 // from --research-dir/state.json when available, legacy basename fallback otherwise
-	Spec           *spec.APISpec          // parsed spec for MCP metadata (nil if unavailable)
-	AuthPreference string                 // resolved OpenAPI securityScheme preference selected for this generate
-	NovelFeatures  []NovelFeatureManifest // transcendence features from research (nil if unavailable)
+	APIName             string
+	SpecSrcs            []string // --spec args (URLs or file paths)
+	SpecArchiveName     string   // archive filename selected by generate, when one will be shipped
+	SpecURL             string   // --spec-url: explicit provenance URL (when --spec is a local downloaded file)
+	DocsURL             string   // --docs URL, if used
+	OutputDir           string
+	Description         string                 // best generated user-facing manifest description
+	DisplayName         string                 // best generated user-facing manifest display name
+	Creator             spec.Person            // resolved creator (manifest preserve > legacy fields > git config)
+	Contributors        []spec.Person          // resolved contributors, preserved from the existing manifest
+	Owner               string                 // legacy, derived from Creator.Handle (dual-write)
+	Printer             string                 // legacy, derived from Creator.Handle (dual-write)
+	PrinterName         string                 // legacy, derived from Creator.Name (dual-write)
+	RunID               string                 // from --research-dir/state.json when available, legacy basename fallback otherwise
+	Spec                *spec.APISpec          // parsed spec for MCP metadata (nil if unavailable)
+	AuthPreference      string                 // resolved OpenAPI securityScheme preference selected for this generate
+	NovelFeatures       []NovelFeatureManifest // transcendence features from research (nil if unavailable)
+	Homepage            string                 // validated research homepage; "" when research had none
+	DataSources         []DataSource
+	ValidateGateFailure string // quality-gate name when this generate's validate failed; empty clears a prior failure
 }
 
 // runIDPattern matches legacy and skill-allocated pipeline run_id basenames.
@@ -973,8 +1175,9 @@ func DeriveRunIDFromResearchDir(researchDir string) string {
 }
 
 type generateResearchState struct {
-	APIName string `json:"api_name"`
-	RunID   string `json:"run_id"`
+	APIName  string `json:"api_name"`
+	RunID    string `json:"run_id"`
+	Category string `json:"category,omitempty"`
 }
 
 func loadGenerateResearchState(researchDir string) (generateResearchState, bool) {
@@ -992,7 +1195,70 @@ func loadGenerateResearchState(researchDir string) (generateResearchState, bool)
 	}
 	state.APIName = strings.TrimSpace(state.APIName)
 	state.RunID = strings.TrimSpace(state.RunID)
+	state.Category = strings.TrimSpace(state.Category)
 	return state, state.APIName != "" || state.RunID != ""
+}
+
+// PersistGenerateCategory keeps generate --category reachable at promote:
+// archived OpenAPI specs omit the public-library slug, so the working-tree
+// manifest cannot be rebuilt from the spec alone.
+func PersistGenerateCategory(researchDir, outputDir, category string) error {
+	category = strings.TrimSpace(category)
+	if category == "" {
+		return nil
+	}
+	var errs []error
+	if err := persistCategoryInResearchState(researchDir, category); err != nil {
+		errs = append(errs, err)
+	}
+	if strings.TrimSpace(outputDir) == "" {
+		return errors.Join(errs...)
+	}
+	state, err := FindStateByWorkingDir(outputDir)
+	if err != nil || state == nil {
+		return errors.Join(errs...)
+	}
+	if strings.TrimSpace(state.Category) == category {
+		return errors.Join(errs...)
+	}
+	state.Category = category
+	if err := state.Save(); err != nil {
+		errs = append(errs, fmt.Errorf("saving pipeline category: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func persistCategoryInResearchState(researchDir, category string) error {
+	if strings.TrimSpace(researchDir) == "" {
+		return nil
+	}
+	path := filepath.Join(researchDir, "state.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("reading research state: %w", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("parsing research state: %w", err)
+	}
+	raw["category"] = category
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding research state: %w", err)
+	}
+	out = append(out, '\n')
+	info, err := os.Stat(path)
+	mode := os.FileMode(0o644)
+	if err == nil {
+		mode = info.Mode()
+	}
+	if err := writeFileAtomic(path, out, mode); err != nil {
+		return fmt.Errorf("writing research state: %w", err)
+	}
+	return nil
 }
 
 // ResolveRunIDFromResearchDir reads the run_id recorded by Run Initialization
@@ -1057,6 +1323,7 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 		m.Creator = &creator
 	}
 	m.Contributors = p.Contributors
+	var lineageSpecBytes []byte
 
 	// Populate spec_url / spec_path from the first spec source.
 	if p.DocsURL != "" {
@@ -1071,8 +1338,8 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 			// Compute checksum and format from the actual input spec file.
 			if data, err := os.ReadFile(src); err == nil {
 				m.SpecFormat = detectSpecFormat(data)
-				h := sha256.Sum256(data)
-				m.SpecChecksum = "sha256:" + hex.EncodeToString(h[:])
+				m.SpecChecksum = ComputeSpecChecksum(data, m.SpecFormat)
+				lineageSpecBytes = data
 			}
 		}
 	}
@@ -1085,15 +1352,30 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 
 	// Fallback: detect format and checksum from any spec file cached in the output dir.
 	if m.SpecFormat == "" || m.SpecChecksum == "" {
-		if specFile, data, err := findArchivedSpec(p.OutputDir); err == nil && specFile != "" {
+		if _, data, err := findArchivedSpec(p.OutputDir); err == nil && data != nil {
 			if m.SpecFormat == "" {
 				m.SpecFormat = detectSpecFormat(data)
 			}
 			if m.SpecChecksum == "" {
-				if cs, err := specChecksum(specFile); err == nil {
-					m.SpecChecksum = cs
-				}
+				m.SpecChecksum = ComputeSpecChecksum(data, m.SpecFormat)
 			}
+			if lineageSpecBytes == nil {
+				lineageSpecBytes = data
+			}
+		}
+	}
+
+	// Repoint spec_path at the shipped archived spec. The generate flow passes
+	// the exact name selected by archiveSpecBytes; the extension fallback keeps
+	// direct callers useful without pretending it covers merged or unusual
+	// inputs. No-spec runs (docs/sniff/plan) keep their existing spec_path.
+	if m.SpecPath != "" && !strings.HasPrefix(m.SpecPath, "http://") && !strings.HasPrefix(m.SpecPath, "https://") {
+		archiveName := strings.TrimSpace(p.SpecArchiveName)
+		if archiveName == "" {
+			archiveName = archivedSpecNameForFormat(m.SpecPath)
+		}
+		if archiveName != "" {
+			m.SpecPath = archiveName
 		}
 	}
 
@@ -1125,13 +1407,23 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 	if description := strings.TrimSpace(p.Description); description != "" {
 		m.Description = description
 	}
-	preserveExisting := hasExisting && sameGenerateManifestLineage(existing, m)
+	preserveExisting := hasExisting && sameGenerateManifestLineage(existing, m, lineageSpecBytes)
 	// A durable manifest description may be hand-edited after generation.
 	// Operators can delete or replace the field when they want changed spec
 	// prose to become canonical on a later generate run.
 	if preserveExisting && preserveExistingDescription(existing.Description) {
 		m.Description = existing.Description
 	}
+	// A hand-checked or backfilled homepage outranks a later research guess.
+	m.Homepage = p.Homepage
+	if preserveExisting && strings.TrimSpace(existing.Homepage) != "" {
+		m.Homepage = existing.Homepage
+	}
+	m.DataSources = p.DataSources
+	if preserveExisting && len(existing.DataSources) > 0 {
+		m.DataSources = existing.DataSources
+	}
+	m.ValidateGateFailure = strings.TrimSpace(p.ValidateGateFailure)
 	if len(p.NovelFeatures) > 0 {
 		m.NovelFeatures = p.NovelFeatures
 	} else if p.NovelFeatures != nil {
@@ -1182,6 +1474,9 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 	if preserveExisting && strings.TrimSpace(m.AuthPreference) == "" {
 		clearFields["auth_preference"] = struct{}{}
 	}
+	if preserveExisting && strings.TrimSpace(m.ValidateGateFailure) == "" {
+		clearFields["validate_gate_failure"] = struct{}{}
+	}
 	if preserveExisting {
 		if m.SpecURL != "" && m.SpecPath == "" {
 			clearFields["spec_path"] = struct{}{}
@@ -1194,6 +1489,26 @@ func WriteManifestForGenerate(p GenerateManifestParams) error {
 	if err := writeCLIManifestForGenerate(p.OutputDir, m, existingRaw, clearFields); err != nil {
 		return err
 	}
+	toolsManifestPath := filepath.Join(p.OutputDir, ToolsManifestFilename)
+	if _, err := os.Stat(toolsManifestPath); os.IsNotExist(err) {
+		if p.Spec == nil {
+			// Direct low-level callers may only be writing provenance; the
+			// generate command normally creates this file before this step.
+			return writeGenerateManifestArtifacts(p, m)
+		}
+		if err := WriteToolsManifestWithDescription(p.OutputDir, p.Spec, m.Description); err != nil {
+			return fmt.Errorf("writing tools manifest: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("checking tools manifest: %w", err)
+	}
+	if err := syncToolsManifestNovelFeatures(p.OutputDir, m.NovelFeatures); err != nil {
+		return fmt.Errorf("syncing novel features to tools manifest: %w", err)
+	}
+	return writeGenerateManifestArtifacts(p, m)
+}
+
+func writeGenerateManifestArtifacts(p GenerateManifestParams, m CLIManifest) error {
 	// Emit the customizations directory alongside .printing-press.json. The
 	// library's Verify CI requires every fresh-print publish to ship a patches
 	// index; preserve-on-regen keeps agent-applied patch entries from being
@@ -1232,16 +1547,10 @@ func writeCLIManifestForGenerate(dir string, m CLIManifest, existingRaw map[stri
 	if len(existingRaw) == 0 {
 		return WriteCLIManifest(dir, m)
 	}
-	generatedFields, err := marshalCLIManifestFields(m)
+	merged, err := mergeRawCLIManifestFields(existingRaw, m, clearFields)
 	if err != nil {
 		return err
 	}
-	merged := maps.Clone(existingRaw)
-	for key := range clearFields {
-		delete(merged, key)
-	}
-	delete(merged, "catalog_entry")
-	maps.Copy(merged, generatedFields)
 	data, err := marshalCLIManifestObject(merged)
 	if err != nil {
 		return err
@@ -1252,12 +1561,13 @@ func writeCLIManifestForGenerate(dir string, m CLIManifest, existingRaw map[stri
 	return nil
 }
 
-func sameGenerateManifestLineage(existing, generated CLIManifest) bool {
+func sameGenerateManifestLineage(existing, generated CLIManifest, generatedSpecBytes []byte) bool {
 	if existing.APIName == "" || generated.APIName == "" || existing.APIName != generated.APIName {
 		return false
 	}
 	if existing.SpecChecksum != "" && generated.SpecChecksum != "" {
-		return existing.SpecChecksum == generated.SpecChecksum
+		return existing.SpecChecksum == generated.SpecChecksum ||
+			(len(generatedSpecBytes) > 0 && SpecChecksumMatches(existing.SpecChecksum, generatedSpecBytes, generated.SpecFormat))
 	}
 	if (existing.SpecURL != "" || existing.SpecPath != "") && (generated.SpecURL != "" || generated.SpecPath != "") {
 		if existing.SpecURL != "" || generated.SpecURL != "" {
@@ -1292,6 +1602,9 @@ func sanitizeManifestSpecPath(specPath string) string {
 func detectSpecFormat(data []byte) string {
 	if openapi.IsOpenAPI(data) {
 		return "openapi3"
+	}
+	if spec.LooksLikeInternalYAML(data) {
+		return "internal"
 	}
 	if openapi.IsGraphQLSDL(data) {
 		return "graphql"

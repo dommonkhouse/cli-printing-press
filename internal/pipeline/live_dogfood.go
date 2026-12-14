@@ -7,33 +7,45 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/mvanhorn/cli-printing-press/v4/internal/artifacts"
+	openapiparser "github.com/mvanhorn/cli-printing-press/v4/internal/openapi"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/piiplaceholders"
+	apispec "github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 )
 
 type LiveDogfoodStatus string
 
 const (
-	LiveDogfoodStatusPass LiveDogfoodStatus = "pass"
-	LiveDogfoodStatusFail LiveDogfoodStatus = "fail"
-	LiveDogfoodStatusSkip LiveDogfoodStatus = "skip"
+	LiveDogfoodStatusPass       LiveDogfoodStatus = "pass"
+	LiveDogfoodStatusFail       LiveDogfoodStatus = "fail"
+	LiveDogfoodStatusSkip       LiveDogfoodStatus = "skip"
+	LiveDogfoodStatusUnverified LiveDogfoodStatus = "unverified"
 )
 
 type LiveDogfoodTestKind string
 
 const (
-	LiveDogfoodTestHelp      LiveDogfoodTestKind = "help"
-	LiveDogfoodTestHappy     LiveDogfoodTestKind = "happy_path"
-	LiveDogfoodTestJSON      LiveDogfoodTestKind = "json_fidelity"
-	LiveDogfoodTestError     LiveDogfoodTestKind = "error_path"
-	LiveDogfoodTestErrorReal LiveDogfoodTestKind = "error_path_real"
+	LiveDogfoodTestHelp       LiveDogfoodTestKind = "help"
+	LiveDogfoodTestHappy      LiveDogfoodTestKind = "happy_path"
+	LiveDogfoodTestJSON       LiveDogfoodTestKind = "json_fidelity"
+	LiveDogfoodTestDryRunJSON LiveDogfoodTestKind = "dry_run_json"
+	LiveDogfoodTestError      LiveDogfoodTestKind = "error_path"
+	LiveDogfoodTestErrorReal  LiveDogfoodTestKind = "error_path_real"
+	// LiveDogfoodTestWriteReadback re-fetches a resource after a live
+	// create/update and checks that a submitted field persisted.
+	LiveDogfoodTestWriteReadback LiveDogfoodTestKind = "write_readback"
 )
 
 // reasonDestructiveAtAuth is the Skip reason emitted for endpoints that
@@ -42,8 +54,12 @@ const (
 const reasonDestructiveAtAuth = "destructive-at-auth"
 const reasonMutatingDryRunOnly = "mutating command dry-run only"
 const reasonMutatingErrorPath = "mutating command; error_path would call live API without --dry-run"
+const reasonMutatingRequiresAllowDestructive = "mutating command requires --allow-destructive"
 const reasonMutatingRunnableFixture = "blocked-fixture: mutating command requires runnable example"
+const reasonSyncDryRunRequired = "sync command requires --dry-run"
+const reasonUnclassifiedNoMethod = "unclassified: no pp:method"
 const reasonNoLiveSignal = "no live happy/json pass; credential-unavailable skips cannot certify acceptance"
+const reasonUnverifiedNeedsAccess = "unverified-needs-access"
 
 // reasonCookieAuthNoHarnessSession is the Skip reason emitted when a
 // cookie/composed/session_handshake CLI yields no live signal because the
@@ -54,6 +70,15 @@ const reasonNoLiveSignal = "no live happy/json pass; credential-unavailable skip
 // marker is accepted by `lock promote`.
 const reasonCookieAuthNoHarnessSession = "cookie-auth-no-harness-session"
 
+// reasonRefreshTokenRotationCascade is the Fail reason when live dogfood
+// sees invalid_grant after an earlier live pass. Rotating identity
+// providers revoke the previous refresh token on use; a static
+// --auth-env value then poisons every later subprocess. Prefer the
+// shared credential file; this abort is the safety net when rotation
+// still leaked.
+const reasonRefreshTokenRotationCascade = "invalid_grant cascade: a refresh token was rotated by an earlier command and later commands reused the revoked value. oauth2_refresh live dogfood persists rotation in a shared sandbox credential file and strips the rotating env var; the operator's stored refresh token may now be revoked. Re-authenticate before retrying."
+const reasonCredentialSyncBackFailed = "credential sync-back failed: rotated refresh token was not persisted to the operator credential store"
+
 // liveDogfoodVerdictCookieAuthNoSession is the report Verdict for a clean
 // cookie-auth skip outcome. Distinct from PASS/FAIL so the CLI exits 0 (the
 // 401s are not a defect) and writeLiveDogfoodAcceptance emits a skip marker
@@ -61,10 +86,23 @@ const reasonCookieAuthNoHarnessSession = "cookie-auth-no-harness-session"
 const liveDogfoodVerdictCookieAuthNoSession = "skip-cookie-auth-no-session"
 const reasonUnavailableRunnerCredentials = "unavailable for runner credentials"
 const reasonFileFixtureRequired = "file fixture required"
+
+// happyArgsFixtureHint is appended to positional-resolution skips so hollow
+// coverage can tell the author which annotation supplies the missing value.
+const happyArgsFixtureHint = "set pp:happy-args"
+
+const reasonLiveHappyExplicitOutputMode = "live happy path uses an explicit non-JSON output mode"
 const reasonRequiredParamFixture = "blocked-fixture: required API parameter"
 const reasonFeatureAbsentFixture = "blocked-fixture: feature absent for runner credentials"
 const reasonNoErrorPathProbeAnnotation = "no-error-path-probe annotation"
 const reasonInteractiveCommand = "interactive command requires human input"
+const reasonUnsynthesizableBody = "unsynthesizable-body"
+const reasonNoStdinFixture = "no-stdin-fixture"
+const reasonStrayCLIFiles = "new files left under the CLI directory"
+
+// liveDogfoodStrayCLIFileListMax bounds the failure reason so a subprocess
+// that drops a large tree still leaves a readable report.
+const liveDogfoodStrayCLIFileListMax = 20
 
 // dogfoodEnvVar is the env signal every live-dogfood subprocess
 // inherits. Generated commands with a long-running happy path detect
@@ -80,27 +118,58 @@ type LiveDogfoodOptions struct {
 	BinaryName          string
 	Level               string
 	Timeout             time.Duration
+	ResearchDir         string
 	WriteAcceptancePath string
 	AuthEnv             string
 	AuthTier            string
 	// AllowDestructive re-enables testing of endpoints classified as
-	// destructive-at-auth. Default skips them to prevent runner-credential
-	// rotation.
+	// destructive-at-auth, and live execution of mutating Example probes
+	// that do not advertise --dry-run. Default skips both so the matrix
+	// cannot rotate runner credentials or create leftover resources.
 	AllowDestructive bool
+	// ReuseLiveHappyPath names an earlier phase5 acceptance marker. Commands
+	// annotated pp:live-happy-path that it records for this exact source are
+	// not executed again. Mutually exclusive with AllowDestructive.
+	ReuseLiveHappyPath string
 }
 
 type LiveDogfoodReport struct {
-	Dir        string                  `json:"dir"`
-	Binary     string                  `json:"binary"`
-	Level      string                  `json:"level"`
-	Verdict    string                  `json:"verdict"`
-	MatrixSize int                     `json:"matrix_size"`
-	Passed     int                     `json:"passed"`
-	Failed     int                     `json:"failed"`
-	Skipped    int                     `json:"skipped"`
-	Commands   []string                `json:"commands"`
-	Tests      []LiveDogfoodTestResult `json:"tests"`
-	RanAt      time.Time               `json:"ran_at"`
+	Dir            string   `json:"dir"`
+	Binary         string   `json:"binary"`
+	Level          string   `json:"level"`
+	Verdict        string   `json:"verdict"`
+	MatrixSize     int      `json:"matrix_size"`
+	Passed         int      `json:"passed"`
+	Failed         int      `json:"failed"`
+	Skipped        int      `json:"skipped"`
+	Unverified     int      `json:"unverified"`
+	PassRate       float64  `json:"pass_rate"`
+	CoverageHollow bool     `json:"coverage_hollow,omitempty"`
+	HollowFeatures []string `json:"hollow_features,omitempty"`
+	// NovelFeaturesChecked is the number of novel features evaluated.
+	// Nil means coverage did not run. Zero means research.json loaded and
+	// listed no novel features.
+	NovelFeaturesChecked *int `json:"novel_features_checked,omitempty"`
+	// NovelFeatureCoverageSkipped is set when --research-dir was given but
+	// research.json could not be loaded, so coverage was not evaluated.
+	NovelFeatureCoverageSkipped bool `json:"novel_feature_coverage_skipped,omitempty"`
+	// ResearchLoadError is the operator-facing reason coverage was skipped.
+	ResearchLoadError string `json:"research_load_error,omitempty"`
+	// HollowReasons explains each hollow feature, keyed by the feature
+	// command string. A skipped happy path contributes its skip reason. A
+	// happy path that passed only as a dry-run names the argv and whether
+	// --dry-run came from the Example or from pp:happy-args. Empty when
+	// the feature was not built.
+	HollowReasons map[string]string `json:"hollow_reasons,omitempty"`
+	// ProofCoveredFeatures are novel features with no live happy-path pass
+	// that an operator-written proof file backs instead.
+	ProofCoveredFeatures []ProofCoveredFeature `json:"proof_covered_features,omitempty"`
+	// LiveHappyPathRuns lists pp:live-happy-path commands that really ran and
+	// passed, including runs reused from an earlier marker for this source.
+	LiveHappyPathRuns []LiveHappyPathRun      `json:"live_happy_path_runs,omitempty"`
+	Commands          []string                `json:"commands"`
+	Tests             []LiveDogfoodTestResult `json:"tests"`
+	RanAt             time.Time               `json:"ran_at"`
 }
 
 type LiveDogfoodTestResult struct {
@@ -112,6 +181,11 @@ type LiveDogfoodTestResult struct {
 	Reason        string              `json:"reason,omitempty"`
 	FixtureSource string              `json:"fixture_source,omitempty"`
 	OutputSample  string              `json:"output_sample,omitempty"`
+	// Set by the runner after help-aware parsing. Coverage then ignores a
+	// --dry-run token that is another flag's value or sits after "--".
+	dryRunChecked      bool   `json:"-"`
+	requestsDryRun     bool   `json:"-"`
+	dryRunHollowReason string `json:"-"`
 }
 
 type liveDogfoodCommand struct {
@@ -120,17 +194,33 @@ type liveDogfoodCommand struct {
 	Annotations map[string]string
 }
 
+const liveDogfoodParentGroupAnnotation = "pp:parent-group"
+
 type liveDogfoodRun struct {
-	stdout          string
-	stderr          string
-	stdoutTruncated bool
-	exitCode        int
-	err             error
+	stdout                  string
+	stderr                  string
+	stdoutTruncated         bool
+	stdoutJSONValid         bool
+	stdoutJSONCheck         bool
+	stdoutStructuredOutcome bool
+	exitCode                int
+	err                     error
+	// setupFailure is a scratch-directory or fixture-copy error. The
+	// subprocess never started, so the reason is the setup error rather
+	// than a command exit code.
+	setupFailure bool
 }
 
 func RunLiveDogfood(opts LiveDogfoodOptions) (*LiveDogfoodReport, error) {
 	if strings.TrimSpace(opts.CLIDir) == "" {
 		return nil, fmt.Errorf("CLIDir is required")
+	}
+	if opts.AllowDestructive && strings.TrimSpace(opts.ReuseLiveHappyPath) != "" {
+		return nil, errors.New("--reuse-live-happy-path cannot be combined with --allow-destructive")
+	}
+	source, err := CaptureSourceFingerprint(opts.CLIDir)
+	if err != nil {
+		return nil, fmt.Errorf("capturing phase5 source fingerprint: %w", err)
 	}
 	if isDeviceCLIDir(opts.CLIDir) {
 		// Device (BLE) CLIs cannot be auto-driven by the generic live runner:
@@ -140,11 +230,13 @@ func RunLiveDogfood(opts LiveDogfoodOptions) (*LiveDogfoodReport, error) {
 		// is the real Phase 5 gate for device CLIs) instead of crashing on the
 		// missing agent-context command or failing a meaningless matrix.
 		return &LiveDogfoodReport{
-			Dir:     opts.CLIDir,
-			Level:   opts.Level,
-			Verdict: "unverified-device",
-			Skipped: 1,
-			RanAt:   time.Now().UTC(),
+			Dir:        opts.CLIDir,
+			Level:      opts.Level,
+			Verdict:    "unverified-device",
+			Skipped:    1,
+			Unverified: 1,
+			PassRate:   0,
+			RanAt:      time.Now().UTC(),
 			Tests: []LiveDogfoodTestResult{{
 				Command: "(device CLI)",
 				Status:  LiveDogfoodStatusSkip,
@@ -152,7 +244,7 @@ func RunLiveDogfood(opts LiveDogfoodOptions) (*LiveDogfoodReport, error) {
 			}},
 		}, nil
 	}
-	homeScope, err := scopeLiveDogfoodSubprocessHome(opts.CLIDir, opts.BinaryName)
+	homeScope, err := scopeLiveDogfoodSubprocessHome(opts.CLIDir, opts.BinaryName, opts.AuthEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +276,6 @@ func RunLiveDogfood(opts LiveDogfoodOptions) (*LiveDogfoodReport, error) {
 	if len(commands) == 0 {
 		return nil, fmt.Errorf("no live dogfood command leaves discovered")
 	}
-
 	report := &LiveDogfoodReport{
 		Dir:     opts.CLIDir,
 		Binary:  binaryPath,
@@ -193,46 +284,102 @@ func RunLiveDogfood(opts LiveDogfoodOptions) (*LiveDogfoodReport, error) {
 		RanAt:   time.Now().UTC(),
 	}
 
+	reuseAPIName, reuseRunID, _ := resolveLiveDogfoodAcceptanceIdentity(opts.CLIDir)
+	reuse, err := loadLiveHappyReuse(opts.ReuseLiveHappyPath, source, reuseAPIName, reuseRunID)
+	if err != nil {
+		return nil, err
+	}
+
+	parsedSpec := loadLiveDogfoodParsedSpec(opts.CLIDir)
 	ctx := resolveCtx{
 		binaryPath:       binaryPath,
 		cliDir:           opts.CLIDir,
+		authEnvValue:     os.Getenv(opts.AuthEnv),
 		siblings:         buildSiblingMap(commands),
 		cache:            newCompanionCache(),
 		timeout:          timeout,
 		authTier:         resolveLiveDogfoodAuthTier(opts.AuthTier),
 		allowDestructive: opts.AllowDestructive,
+		liveHappyReuse:   reuse,
 		storeDBPath:      liveDogfoodDefaultDBPath(liveDogfoodCLINameForStore(binaryPath, opts.BinaryName)),
+		bodyFixtures:     liveDogfoodBodyFixturesFromSpec(parsedSpec),
+		specEndpoints:    liveDogfoodSpecEndpoints(parsedSpec),
 	}
+	// Snapshot before any matrix subprocess so a file created beside the
+	// binary, or by any path other than the scratch cwd, is still reported.
+	cliTreeBefore, cliTreeErr := snapshotLiveDogfoodCLITree(opts.CLIDir)
 	runLiveDogfoodPreSync(commands, ctx)
 
+	_, _, authType := resolveLiveDogfoodAcceptanceIdentity(opts.CLIDir)
+	trackRefreshCascade := strings.EqualFold(strings.TrimSpace(authType), apispec.AuthTypeOAuth2Refresh)
+	cascade := invalidGrantCascadeTracker{}
+	abortedCascade := false
 	for _, command := range commands {
 		commandName := strings.Join(command.Path, " ")
 		report.Commands = append(report.Commands, commandName)
-		report.Tests = append(report.Tests, runLiveDogfoodCommand(command, ctx)...)
+		if abortedCascade {
+			report.Tests = append(report.Tests, skippedLiveDogfoodCommandResults(commandName, reasonRefreshTokenRotationCascade)...)
+			continue
+		}
+		results := runLiveDogfoodCommand(command, ctx)
+		report.Tests = append(report.Tests, results...)
+		if trackRefreshCascade && cascade.observe(results) {
+			abortedCascade = true
+			report.Tests = append(report.Tests, failedLiveDogfoodResult("live-dogfood", LiveDogfoodTestHappy, nil, reasonRefreshTokenRotationCascade))
+		}
 	}
 
-	_, _, authType := resolveLiveDogfoodAcceptanceIdentity(opts.CLIDir)
+	if cliTreeErr == nil {
+		reportLiveDogfoodStrayCLIFiles(report, opts.CLIDir, cliTreeBefore)
+	}
 	finalizeLiveDogfoodReport(report, authType)
+	recordLiveHappyPathRuns(report, commands, ctx, source)
+	finalizeLiveDogfoodCoverage(report, opts.ResearchDir, liveDogfoodProofContext{
+		commands:           commands,
+		proofsDir:          liveDogfoodAcceptanceProofsDir(opts.WriteAcceptancePath),
+		liveHappyRejection: reuse.rejection,
+	})
+	// Persist rotated credentials before the acceptance marker: a marker-write
+	// failure must not discard the sandbox that holds the replacement token.
+	syncErr := homeScope.syncBack()
+	if syncErr == nil {
+		homeScope.warnSeededEnv()
+	} else {
+		report.Tests = append(report.Tests, failedLiveDogfoodResult("live-dogfood", LiveDogfoodTestHappy, nil, reasonCredentialSyncBackFailed))
+		refreshLiveDogfoodCoverageCounts(report)
+		report.Verdict = "FAIL"
+	}
 	// The Phase 5.6 acceptance gate's contract is "marker from the runner on
 	// every outcome": pass → promote, fail → hold-path, missing → "Phase 5
 	// was skipped or not recorded." Writing only on PASS forced operators to
 	// hand-author the FAIL marker, which the SKILL also forbids. Write on
 	// every terminal verdict; phase5_gate.go already routes status:"fail"
-	// to the hold path.
+	// to the hold path. A sync-back failure must write fail, not pass.
 	if opts.WriteAcceptancePath != "" {
-		if err := writeLiveDogfoodAcceptance(opts, report); err != nil {
+		if err := writeLiveDogfoodAcceptance(opts, report, source); err != nil {
+			if syncErr != nil {
+				return nil, errors.Join(syncErr, err)
+			}
 			return nil, err
 		}
 	}
-	if err := homeScope.syncBack(); err != nil {
-		return report, err
+	if syncErr != nil {
+		return report, syncErr
 	}
 	return report, nil
 }
 
 type liveDogfoodHomeScope struct {
-	release  func()
-	syncBack func() error
+	release      func()
+	syncBack     func() error
+	seededEnvVar string
+}
+
+func (s *liveDogfoodHomeScope) warnSeededEnv() {
+	if s == nil || strings.TrimSpace(s.seededEnvVar) == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "live dogfood: oauth2_refresh rotated %s into the CLI credential store; unset %s (it now holds a revoked refresh token)\n", s.seededEnvVar, s.seededEnvVar)
 }
 
 func noopLiveDogfoodHomeScope() *liveDogfoodHomeScope {
@@ -242,7 +389,7 @@ func noopLiveDogfoodHomeScope() *liveDogfoodHomeScope {
 	}
 }
 
-func scopeLiveDogfoodSubprocessHome(cliDir, binaryName string) (*liveDogfoodHomeScope, error) {
+func scopeLiveDogfoodSubprocessHome(cliDir, binaryName, authEnv string) (*liveDogfoodHomeScope, error) {
 	manifest, err := ReadCLIManifest(cliDir)
 	if err == nil && manifest.IsLocalDatastore() && strings.EqualFold(strings.TrimSpace(manifest.AuthType), "none") {
 		return noopLiveDogfoodHomeScope(), nil
@@ -260,10 +407,10 @@ func scopeLiveDogfoodSubprocessHome(cliDir, binaryName string) (*liveDogfoodHome
 	// <PREFIX>_HOME / <PREFIX>_<KIND>_DIR for any variant would otherwise
 	// leak through the scoped home into the live-dogfood subprocesses.
 	scrubNames := append([]string{cliName}, findCLINames(cliDir)...)
-	return scopeSubprocessHomeWithCredentialMirror(cliName, syncConfigBack, scrubNames)
+	return scopeSubprocessHomeWithCredentialMirror(cliName, syncConfigBack, scrubNames, manifest, authEnv)
 }
 
-func scopeSubprocessHomeWithCredentialMirror(cliName string, syncConfigBack bool, scrubCLINames []string) (*liveDogfoodHomeScope, error) {
+func scopeSubprocessHomeWithCredentialMirror(cliName string, syncConfigBack bool, scrubCLINames []string, manifest CLIManifest, authEnv string) (*liveDogfoodHomeScope, error) {
 	homeDir, removeHome, err := newScopedConfigHome()
 	if err != nil {
 		return nil, err
@@ -273,26 +420,38 @@ func scopeSubprocessHomeWithCredentialMirror(cliName string, syncConfigBack bool
 		removeHome()
 		return nil, err
 	}
+	seed, err := seedLiveDogfoodRotatingRefresh(homeDir, cliName, manifest, authEnv)
+	if err != nil {
+		removeHome()
+		return nil, err
+	}
+	if seed.mirror != nil {
+		mirrors = append(mirrors, *seed.mirror)
+	}
 	if len(scrubCLINames) == 0 {
 		scrubCLINames = []string{cliName}
 	}
-	restore := installScopedSubprocessHome(homeDir, scrubCLINames...)
+	restoreHome := installScopedSubprocessHome(homeDir, scrubCLINames...)
+	restoreStrip := installSubprocessEnvStrip(seed.stripEnv)
 	return &liveDogfoodHomeScope{
 		release: func() {
-			restore()
+			restoreStrip()
+			restoreHome()
 			removeHome()
 		},
 		syncBack: func() error {
 			return syncLiveDogfoodCredentialMirrors(mirrors)
 		},
+		seededEnvVar: seed.seededEnvVar,
 	}, nil
 }
 
 type liveDogfoodCredentialMirror struct {
-	src      string
-	dst      string
-	original []byte
-	mode     os.FileMode
+	src         string
+	dst         string
+	original    []byte
+	mode        os.FileMode
+	allowCreate bool
 }
 
 func mirrorLiveDogfoodCredentialFiles(scopedHome, cliName string, syncConfigBack bool) ([]liveDogfoodCredentialMirror, error) {
@@ -300,23 +459,43 @@ func mirrorLiveDogfoodCredentialFiles(scopedHome, cliName string, syncConfigBack
 	if scopedHome == "" || cliName == "" {
 		return nil, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil, nil
-	}
-	paths := []struct {
-		rel      string
+	type credPath struct {
+		src      string
+		dst      string
 		syncBack bool
-	}{
-		{rel: filepath.Join(".config", cliName, "config.toml"), syncBack: syncConfigBack},
-		{rel: filepath.Join(".config", cliName, "config.json"), syncBack: syncConfigBack},
-		{rel: filepath.Join(".local", "share", cliName, "cookies.json")},
+	}
+	var paths []credPath
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths,
+			credPath{
+				src:      filepath.Join(home, ".config", cliName, "config.toml"),
+				dst:      filepath.Join(scopedHome, ".config", cliName, "config.toml"),
+				syncBack: syncConfigBack,
+			},
+			credPath{
+				src:      filepath.Join(home, ".config", cliName, "config.json"),
+				dst:      filepath.Join(scopedHome, ".config", cliName, "config.json"),
+				syncBack: syncConfigBack,
+			},
+		)
+	}
+	if operatorDataDir := liveDogfoodOperatorDataDir(cliName); operatorDataDir != "" {
+		sandboxDataDir := filepath.Join(scopedHome, ".local", "share", cliName)
+		paths = append(paths,
+			credPath{
+				src:      filepath.Join(operatorDataDir, "credentials.toml"),
+				dst:      filepath.Join(sandboxDataDir, "credentials.toml"),
+				syncBack: syncConfigBack,
+			},
+			credPath{
+				src: filepath.Join(operatorDataDir, "cookies.json"),
+				dst: filepath.Join(sandboxDataDir, "cookies.json"),
+			},
+		)
 	}
 	var mirrors []liveDogfoodCredentialMirror
 	for _, path := range paths {
-		src := filepath.Join(home, path.rel)
-		dst := filepath.Join(scopedHome, path.rel)
-		mirror, err := copyLiveDogfoodCredentialFile(src, dst)
+		mirror, err := copyLiveDogfoodCredentialFile(path.src, path.dst)
 		if err != nil {
 			return nil, err
 		}
@@ -380,10 +559,13 @@ func writeLiveDogfoodCredentialFileIfUnchanged(mirror liveDogfoodCredentialMirro
 	// last comparison catches operator edits made before live dogfood commits
 	// the rotated credential.
 	current, err := os.ReadFile(mirror.src)
-	if err != nil {
+	if os.IsNotExist(err) {
+		if !mirror.allowCreate || len(mirror.original) != 0 {
+			return fmt.Errorf("reading operator credential file before sync-back %s: %w", mirror.src, err)
+		}
+	} else if err != nil {
 		return fmt.Errorf("reading operator credential file before sync-back %s: %w", mirror.src, err)
-	}
-	if !bytes.Equal(current, mirror.original) {
+	} else if !bytes.Equal(current, mirror.original) {
 		return fmt.Errorf("refusing to sync refreshed live dogfood credentials to %s: operator config changed during dogfood", mirror.src)
 	}
 	if err := os.Rename(tmpName, mirror.src); err != nil {
@@ -444,6 +626,9 @@ func liveDogfoodBinaryPath(dir, name string) (string, func(), error) {
 		return "", func() {}, fmt.Errorf("rebuilding staged binary: %s", refresh.Reason)
 	}
 	if path, err := resolveBinaryPath(dir, name); err == nil {
+		if err := refreshLiveDogfoodBinary(dir, path); err != nil {
+			return "", func() {}, fmt.Errorf("rebuilding stale live dogfood binary: %w", err)
+		}
 		return path, func() {}, nil
 	} else if strings.TrimSpace(name) != "" {
 		return "", func() {}, err
@@ -458,6 +643,28 @@ func liveDogfoodBinaryPath(dir, name string) (string, func(), error) {
 		return "", func() {}, err
 	}
 	return path, func() { _ = os.Remove(path) }, nil
+}
+
+func refreshLiveDogfoodBinary(cliDir, binaryPath string) error {
+	binaryInfo, err := os.Stat(binaryPath)
+	if err != nil {
+		return err
+	}
+	cmdDir, err := findCLICommandDir(cliDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	newestSource, ok, err := newestLiveCheckSourceModTime(cliDir, cmdDir)
+	if err != nil {
+		return err
+	}
+	if !ok || !binaryInfo.ModTime().Before(newestSource) {
+		return nil
+	}
+	return rebuildLiveCheckBinary(cliDir, binaryPath)
 }
 
 func discoverLiveDogfoodCommands(binaryPath string) ([]liveDogfoodCommand, error) {
@@ -497,6 +704,24 @@ var liveDogfoodFrameworkSkip = map[string]bool{
 	"version":       true,
 }
 
+// liveDogfoodHollowExemptPaths are generator commands on every printed CLI.
+// Their examples need a saved profile, a learning id, or a placeholder the
+// sandbox cannot satisfy, so the matrix skips them. They are not novel
+// coverage. Match the full path: a leaf named "save" is not profile save.
+var liveDogfoodHollowExemptPaths = map[string]bool{
+	"which":             true,
+	"tail":              true,
+	"api":               true,
+	"import":            true,
+	"profile save":      true,
+	"profile show":      true,
+	"profile use":       true,
+	"profile delete":    true,
+	"learnings forget":  true,
+	"learnings confirm": true,
+	"learnings reject":  true,
+}
+
 // crossAPIListVerbs are leaf names a modern API CLI may expose as a
 // list-shape companion to a get-shape command.
 var crossAPIListVerbs = map[string]bool{
@@ -530,6 +755,16 @@ var mutatingVerbs = map[string]bool{
 	"set": true, "modify": true, "replace": true,
 	"post": true, "put": true, "send": true, "submit": true,
 	"transfer": true, "cancel": true, "freeze": true, "unfreeze": true,
+	"sync": true, "rename": true, "move": true, "copy": true,
+	"mkdir": true, "rmdir": true, "upload": true,
+}
+
+var readVerbs = map[string]bool{
+	"get": true, "list": true, "show": true, "read": true,
+	"describe": true, "view": true, "info": true, "lookup": true,
+	"fetch": true, "retrieve": true, "query": true, "find": true,
+	"search": true, "status": true, "stats": true, "history": true,
+	"recent": true, "feed": true,
 }
 
 func isMutatingLeaf(name string) bool {
@@ -541,17 +776,58 @@ func isMutatingLeaf(name string) bool {
 	return false
 }
 
+func isReadLeaf(name string) bool {
+	for _, token := range commandNameTokens(name) {
+		if readVerbs[token] {
+			return true
+		}
+	}
+	return isCompanionLeaf(name)
+}
+
+func isSyncLeaf(name string) bool {
+	return slices.Contains(commandNameTokens(name), "sync")
+}
+
 func liveDogfoodCommandMutates(command liveDogfoodCommand) bool {
-	if annotationIsTrueValue(command.Annotations[mcpReadOnlyAnnotation]) {
-		return false
+	return commandMutates(command.Annotations, command.Path)
+}
+
+func commandMutates(annotations map[string]string, commandPath []string) bool {
+	return commandMutation(annotations, commandPath).mutating
+}
+
+type commandMutationClassification struct {
+	mutating     bool
+	unclassified bool
+}
+
+func liveDogfoodCommandMutation(command liveDogfoodCommand) commandMutationClassification {
+	return commandMutation(command.Annotations, command.Path)
+}
+
+func commandMutation(annotations map[string]string, commandPath []string) commandMutationClassification {
+	if annotationIsTrueValue(annotations[mcpReadOnlyAnnotation]) {
+		return commandMutationClassification{}
 	}
-	if method := strings.ToUpper(strings.TrimSpace(command.Annotations[endpointMethodAnnotation])); method != "" {
-		return method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+	if annotationIsTrueValue(annotations[mcpLocalWriteAnnotation]) {
+		return commandMutationClassification{mutating: true}
 	}
-	if len(command.Path) == 0 {
-		return false
+	if method := strings.ToUpper(strings.TrimSpace(annotations[endpointMethodAnnotation])); method != "" {
+		return commandMutationClassification{
+			mutating: method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE",
+		}
 	}
-	return isMutatingLeaf(command.Path[len(command.Path)-1])
+	if len(commandPath) == 0 {
+		return commandMutationClassification{}
+	}
+	if isMutatingLeaf(commandPath[len(commandPath)-1]) {
+		return commandMutationClassification{mutating: true}
+	}
+	if isReadLeaf(commandPath[len(commandPath)-1]) {
+		return commandMutationClassification{}
+	}
+	return commandMutationClassification{mutating: true, unclassified: true}
 }
 
 func commandNameTokens(name string) []string {
@@ -575,12 +851,22 @@ type companionCache struct {
 type resolveCtx struct {
 	binaryPath       string
 	cliDir           string
+	authEnvValue     string
 	siblings         map[string][]liveDogfoodCommand
 	cache            *companionCache
 	timeout          time.Duration
 	authTier         string
 	allowDestructive bool
+	liveHappyReuse   liveHappyReuse
 	storeDBPath      string
+	bodyFixtures     []liveDogfoodBodyFixture
+	specEndpoints    []liveDogfoodSpecEndpoint
+}
+
+type liveDogfoodBodyFixture struct {
+	names  []string
+	method string
+	path   string
 }
 
 func newCompanionCache() *companionCache {
@@ -621,7 +907,10 @@ func runLiveDogfoodPreSync(commands []liveDogfoodCommand, ctx resolveCtx) {
 	}
 	for _, command := range commands {
 		if len(command.Path) == 1 && command.Path[0] == "sync" {
-			_ = runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, []string{"sync"}, liveDogfoodPreSyncTimeout(ctx.timeout))
+			if _, heldBack := ctx.holdsBackLiveHappyPath(command); heldBack {
+				return
+			}
+			_ = runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, []string{"sync"}, 1, liveDogfoodPreSyncTimeout(ctx.timeout), nil)
 			return
 		}
 	}
@@ -677,23 +966,29 @@ func findListCompanion(candidates []liveDogfoodCommand) *liveDogfoodCommand {
 func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, annotatedPositionals int, ctx resolveCtx) ([]string, bool, string, string) {
 	// Explicit pp:happy-args positionals are authoritative — skip placeholder
 	// re-resolution, which would otherwise overwrite them via a list companion.
-	// Flag-only pp:happy-args still allow the normal ID fixture resolver to fill
-	// the command's positional placeholders.
+	// Flag-only pp:happy-args are the invocation: drop optional example
+	// positionals, and still resolve required ones.
 	if annotatedPositionals > 0 {
 		return happyArgs, false, "", ""
 	}
-	placeholders := extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))
+	if happyArgsAreFlagOnly(command) {
+		happyArgs = omitOptionalPositionals(command, happyArgs)
+	}
+	placeholders, usageDepth := liveDogfoodPlaceholdersToResolve(command, happyArgs)
 	if len(placeholders) == 0 {
 		return happyArgs, false, "", ""
 	}
 
 	pathLen := len(command.Path)
 	nPlaceholders := len(placeholders)
-	if pathLen < nPlaceholders+1 {
+	// usageDepth counts every Usage positional, including an optional tail
+	// that is not resolved, so each resolved placeholder keeps the parent
+	// path its position in Usage implies.
+	if pathLen < usageDepth {
 		// More placeholders than path segments before the verb. Unusual
 		// shape (top-level command with multiple positionals); skip.
-		return nil, true, fmt.Sprintf(
-			"command path %v has fewer segments than placeholders (%d)", command.Path, nPlaceholders), ""
+		return nil, true, positionalFixtureSkipReason(fmt.Sprintf(
+			"command path %v has fewer segments than placeholders (%d)", command.Path, usageDepth)), ""
 	}
 
 	resolved := make([]string, 0, nPlaceholders)
@@ -705,11 +1000,11 @@ func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, a
 		// generator.go exampleValue's predicate — no spec type info is available
 		// from CLI help text, so the string-type fence applied there is omitted.
 		if !isIDShapePlaceholderName(nameLower) {
-			return nil, true, fmt.Sprintf("non-id positional %q at depth %d", name, i), ""
+			return nil, true, positionalFixtureSkipReason(fmt.Sprintf("non-id positional %q at depth %d", name, i)), ""
 		}
 
 		// parent path of the verb that expects this placeholder.
-		parentPath := command.Path[:pathLen-nPlaceholders+i]
+		parentPath := command.Path[:pathLen-usageDepth+i]
 		siblingKey := strings.Join(parentPath, " ")
 		listCmd := findListCompanion(ctx.siblings[siblingKey])
 		if listCmd == nil {
@@ -720,10 +1015,25 @@ func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, a
 			} else if storeAvailable {
 				return nil, true, reasonRequiredParamFixture, ""
 			}
-			if liveDogfoodSyntheticPositionalValue(happyArgs, command.Path, i, nPlaceholders) {
+			if liveDogfoodSyntheticPositionalValue(happyArgs, command.Path, i, usageDepth) {
 				return nil, true, reasonRequiredParamFixture, ""
 			}
-			return nil, true, fmt.Sprintf("no list companion at depth %d for %q", i, name), ""
+			return nil, true, positionalFixtureSkipReason(fmt.Sprintf("no list companion at depth %d for %q", i, name)), ""
+		}
+
+		// A held-back companion is a real call like any other, so resolving
+		// an ID through it would repeat the paid run this flag exists to
+		// avoid. Fall back the way a failed companion does.
+		if _, heldBack := ctx.holdsBackLiveHappyPath(*listCmd); heldBack {
+			if id, ok, storeAvailable := resolveStoreFixtureID(name, parentPath, ctx); ok {
+				storeResolved++
+				resolved = append(resolved, id)
+				continue
+			} else if storeAvailable {
+				return nil, true, reasonRequiredParamFixture, ""
+			}
+			return nil, true, positionalFixtureSkipReason(fmt.Sprintf(
+				"list companion %q is a held-back live happy path at depth %d", strings.Join(listCmd.Path, " "), i)), ""
 		}
 
 		listArgs := append([]string{}, listCmd.Path...)
@@ -746,14 +1056,14 @@ func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, a
 				} else if storeAvailable {
 					return nil, true, reasonRequiredParamFixture, ""
 				}
-				return nil, true, fmt.Sprintf(
-					"list companion previously failed at depth %d for %q", i, name), ""
+				return nil, true, positionalFixtureSkipReason(fmt.Sprintf(
+					"list companion previously failed at depth %d for %q", i, name)), ""
 			}
 			resolved = append(resolved, id)
 			continue
 		}
 
-		run := runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, listArgs, ctx.timeout)
+		run := runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, listArgs, len(listCmd.Path), ctx.timeout, nil)
 		if run.exitCode != 0 {
 			ctx.cache.results[cacheKey] = "" // negative-cache sentinel
 			if id, ok, storeAvailable := resolveStoreFixtureID(name, parentPath, ctx); ok {
@@ -763,8 +1073,8 @@ func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, a
 			} else if storeAvailable {
 				return nil, true, reasonRequiredParamFixture, ""
 			}
-			return nil, true, fmt.Sprintf(
-				"list companion failed at depth %d: exit %d", i, run.exitCode), ""
+			return nil, true, positionalFixtureSkipReason(fmt.Sprintf(
+				"list companion failed at depth %d: exit %d", i, run.exitCode)), ""
 		}
 
 		id, ok := extractFirstIDFromJSON(run.stdout)
@@ -777,8 +1087,8 @@ func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, a
 			} else if storeAvailable {
 				return nil, true, reasonRequiredParamFixture, ""
 			}
-			return nil, true, fmt.Sprintf(
-				"no id parseable from companion at depth %d", i), ""
+			return nil, true, positionalFixtureSkipReason(fmt.Sprintf(
+				"no id parseable from companion at depth %d", i)), ""
 		}
 
 		ctx.cache.results[cacheKey] = id
@@ -792,14 +1102,291 @@ func resolveCommandPositionals(command liveDogfoodCommand, happyArgs []string, a
 	return substitutePositionals(happyArgs, command.Path, resolved), false, "", fixtureSource
 }
 
-func happyPathSyntheticParamFixtureSkip(command liveDogfoodCommand, happyArgs []string) string {
-	if liveDogfoodCommandMutates(command) {
+func positionalFixtureSkipReason(detail string) string {
+	if detail == "" || detail == reasonRequiredParamFixture || strings.Contains(detail, happyArgsFixtureHint) {
+		return detail
+	}
+	return detail + "; " + happyArgsFixtureHint
+}
+
+// happyArgsAreFlagOnly reports a pp:happy-args value that sets flags and no
+// positionals. An annotation that parses to nothing is not flag-only: it
+// must not discard the Example's positionals.
+func happyArgsAreFlagOnly(command liveDogfoodCommand) bool {
+	raw := strings.TrimSpace(command.Annotations[happyArgsAnnotation])
+	if raw == "" {
+		return false
+	}
+	parsed := parseHappyArgsAnnotation(raw)
+	return len(parsed.positionals) == 0 && len(parsed.flags) > 0
+}
+
+// omitOptionalPositionals drops optional Usage positionals from happy args.
+// Flag values follow the same consumption rules as
+// liveDogfoodSuppliedPositionalCount so `--limit 5` and `-l 5` stay flags.
+func omitOptionalPositionals(command liveDogfoodCommand, happyArgs []string) []string {
+	specs := extractPositionalPlaceholderSpecs(liveDogfoodUsageSuffix(command.Help))
+	anyOptional := false
+	for _, spec := range specs {
+		if spec.optional {
+			anyOptional = true
+			break
+		}
+	}
+	if !anyOptional {
+		return happyArgs
+	}
+
+	valueFlags := liveDogfoodFlagValueNames(command.Help)
+	shorthands := liveDogfoodShorthandTypes(command.Help)
+	positionalCount := len(specs)
+	start := min(len(command.Path), len(happyArgs))
+	out := append([]string{}, happyArgs[:start]...)
+	pos := 0
+	afterTerminator := false
+	for i := start; i < len(happyArgs); i++ {
+		arg := happyArgs[i]
+		if arg == "--" && !afterTerminator {
+			afterTerminator = true
+			out = append(out, arg)
+			continue
+		}
+		if !afterTerminator && isLiveDogfoodFlagToken(arg) {
+			out = append(out, arg)
+			if cluster, short := strings.CutPrefix(arg, "-"); short && !strings.HasPrefix(cluster, "-") {
+				consumesNext, known := liveDogfoodShorthandClusterValue(cluster, shorthands)
+				if known {
+					if consumesNext && i+1 < len(happyArgs) && !isLiveDogfoodFlagToken(happyArgs[i+1]) {
+						i++
+						out = append(out, happyArgs[i])
+					}
+					continue
+				}
+			}
+			if !strings.Contains(arg, "=") && liveDogfoodFlagHasSeparateValueWithTypes(happyArgs, start, i, positionalCount, valueFlags) {
+				i++
+				out = append(out, happyArgs[i])
+			}
+			continue
+		}
+		if pos < len(specs) && specs[pos].optional {
+			pos++
+			continue
+		}
+		out = append(out, arg)
+		pos++
+	}
+	return out
+}
+
+// resolveLiveDogfoodHappyArgs resolves positional fixtures, then substitutes
+// a no-arg framework invocation when the command documents one. A
+// blocked-fixture skip stays: the author already said no portable value exists.
+func resolveLiveDogfoodHappyArgs(command liveDogfoodCommand, happyArgs []string, annotatedPositionals int, ctx resolveCtx) ([]string, bool, string, string) {
+	args, skipped, reason, source := resolveCommandPositionals(command, happyArgs, annotatedPositionals, ctx)
+	if !skipped || reason == reasonRequiredParamFixture {
+		return args, skipped, reason, source
+	}
+	if pressArgs, ok := pressFrameworkHappyArgs(command); ok {
+		return pressArgs, false, "", ""
+	}
+	return nil, true, reason, ""
+}
+
+// pressFrameworkHappyArgs is the no-fixture read for generator commands whose
+// empty form exits 0. which lists its index with the query omitted. tail
+// lists known resources when every positional is optional and --json is
+// supported. A required positional is not invented: older tails reject a bare
+// call, and that must stay a skip rather than a matrix failure. A non-empty
+// pp:happy-args on tail is the author's fixture.
+func pressFrameworkHappyArgs(command liveDogfoodCommand) ([]string, bool) {
+	switch strings.Join(command.Path, " ") {
+	case "which":
+		if !liveDogfoodPositionalsAllOptional(command) {
+			return nil, false
+		}
+		return append([]string{}, command.Path...), true
+	case "tail":
+		if strings.TrimSpace(command.Annotations[happyArgsAnnotation]) != "" {
+			return nil, false
+		}
+		if !commandSupportsJSON(command.Help) || !liveDogfoodPositionalsAllOptional(command) {
+			return nil, false
+		}
+		return append(append([]string{}, command.Path...), "--json"), true
+	default:
+		return nil, false
+	}
+}
+
+func liveDogfoodPositionalsAllOptional(command liveDogfoodCommand) bool {
+	specs := extractPositionalPlaceholderSpecs(liveDogfoodUsageSuffix(command.Help))
+	if len(specs) == 0 {
+		return false
+	}
+	for _, spec := range specs {
+		if !spec.optional {
+			return false
+		}
+	}
+	return true
+}
+
+func liveDogfoodHollowExempt(feature NovelFeature, paths map[string]bool) bool {
+	plan := commandPath(feature.Command)
+	return plan != "" && paths[plan] && liveDogfoodHollowExemptPaths[plan]
+}
+
+func liveDogfoodHappySkipReason(feature NovelFeature, tests []LiveDogfoodTestResult) string {
+	for _, result := range tests {
+		if result.Kind != LiveDogfoodTestHappy || result.Status != LiveDogfoodStatusSkip {
+			continue
+		}
+		if matchNovelFeature(feature, map[string]bool{commandPath(result.Command): true}, nil) {
+			return result.Reason
+		}
+	}
+	return ""
+}
+
+func addHollowFeature(report *LiveDogfoodReport, feature, reason string) {
+	report.HollowFeatures = append(report.HollowFeatures, feature)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return
+	}
+	if report.HollowReasons == nil {
+		report.HollowReasons = make(map[string]string)
+	}
+	if _, exists := report.HollowReasons[feature]; !exists {
+		report.HollowReasons[feature] = reason
+	}
+}
+
+// liveDogfoodPlaceholdersToResolve returns the Usage positionals that need a
+// fixture id, plus the full Usage positional count. An optional positional
+// (`[name]`) that the happy args leave empty is dropped along with every
+// later one, so the command runs as its Example wrote it instead of
+// requiring a list-companion lookup it never asked for. Required positionals
+// (`<name>`) always resolve.
+func liveDogfoodPlaceholdersToResolve(command liveDogfoodCommand, happyArgs []string) ([]string, int) {
+	specs := extractPositionalPlaceholderSpecs(liveDogfoodUsageSuffix(command.Help))
+	if len(specs) == 0 {
+		return nil, 0
+	}
+	supplied := -1
+	names := make([]string, 0, len(specs))
+	for i, spec := range specs {
+		if spec.optional {
+			if supplied < 0 {
+				supplied = liveDogfoodSuppliedPositionalCount(happyArgs, command.Path, len(specs), liveDogfoodFlagValueNames(command.Help), liveDogfoodShorthandTypes(command.Help))
+			}
+			if i >= supplied {
+				break
+			}
+		}
+		names = append(names, spec.name)
+	}
+	return names, len(specs)
+}
+
+// liveDogfoodShorthandTypes maps each shorthand letter in help to whether it
+// takes a value (`-l, --limit int` or `-l int`) or is boolean
+// (`-v, --verbose`). Shorthands are case-sensitive, as in pflag, so `-v` and
+// `-V` stay distinct.
+func liveDogfoodShorthandTypes(help string) map[byte]bool {
+	types := make(map[byte]bool)
+	for line := range strings.SplitSeq(extractFlagsSection(help), "\n") {
+		if decl, ok := parseLiveDogfoodFlagDecl(line); ok && decl.shorthand != 0 {
+			types[decl.shorthand] = decl.takesValue
+		}
+	}
+	return types
+}
+
+// liveDogfoodShorthandClusterValue reads a single-dash cluster the way pflag
+// does and reports whether its last value-taking shorthand reads the next
+// argument as its value. known is false when no letter appears in help.
+func liveDogfoodShorthandClusterValue(cluster string, shorthands map[byte]bool) (consumesNext, known bool) {
+	for i := 0; i < len(cluster); i++ {
+		c := cluster[i]
+		if c == '=' {
+			return false, known
+		}
+		takesValue, ok := shorthands[c]
+		if !ok {
+			continue
+		}
+		known = true
+		if takesValue {
+			// The rest of the token, if any, is the value.
+			return i == len(cluster)-1, true
+		}
+	}
+	return false, known
+}
+
+// liveDogfoodSuppliedPositionalCount counts the positional values present in
+// happy args after the command path. Typed value flags consume their
+// separate value so `--limit 5` and `-l 5` are not mistaken for positionals,
+// while a boolean shorthand such as `-V` leaves the next argument alone.
+func liveDogfoodSuppliedPositionalCount(happyArgs, commandPath []string, positionalCount int, valueFlags map[string]struct{}, shorthands map[byte]bool) int {
+	start := min(len(commandPath), len(happyArgs))
+	count := 0
+	afterTerminator := false
+	for i := start; i < len(happyArgs); i++ {
+		arg := happyArgs[i]
+		if arg == "--" && !afterTerminator {
+			afterTerminator = true
+			continue
+		}
+		if !afterTerminator && isLiveDogfoodFlagToken(arg) {
+			if cluster, short := strings.CutPrefix(arg, "-"); short && !strings.HasPrefix(cluster, "-") {
+				consumesNext, known := liveDogfoodShorthandClusterValue(cluster, shorthands)
+				if known {
+					if consumesNext && i+1 < len(happyArgs) && !isLiveDogfoodFlagToken(happyArgs[i+1]) {
+						i++
+					}
+					continue
+				}
+			}
+			if !strings.Contains(arg, "=") && liveDogfoodFlagHasSeparateValueWithTypes(happyArgs, start, i, positionalCount, valueFlags) {
+				i++
+			}
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+// runsReal marks a mutating command whose happy path skips --dry-run, so a
+// placeholder would reach the API exactly as it would for a read.
+func happyPathSyntheticParamFixtureSkip(command liveDogfoodCommand, args []string, declared happyArgs, runsReal bool) string {
+	if liveDogfoodCommandMutates(command) && !runsReal {
 		return ""
 	}
-	if !happyArgsContainSyntheticFlagPlaceholder(happyArgs, command.Path) {
+	if !happyArgsContainSyntheticFlagPlaceholder(args, command.Path) &&
+		!happyArgsContainSyntheticPositionalPlaceholder(args, command.Path) &&
+		!happyArgsDeclareFixtureBlockedFlag(declared) {
 		return ""
 	}
 	return reasonRequiredParamFixture
+}
+
+// happyArgsDeclareFixtureBlockedFlag reports whether an explicit pp:happy-args
+// flag carries a placeholder literal. Example-derived placeholders only count
+// on id/token/key-shaped flags because an ordinary Example value such as
+// `--query example-value` can still pass; an author-declared placeholder is a
+// deliberate "no portable fixture exists" statement (continuation cursors,
+// account-specific paths, resource URLs), so it counts on any flag.
+func happyArgsDeclareFixtureBlockedFlag(declared happyArgs) bool {
+	for i := 0; i+1 < len(declared.flags); i += 2 {
+		if liveDogfoodSyntheticExampleValue(declared.flags[i+1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func liveDogfoodSyntheticPositionalValue(happyArgs, commandPath []string, position, positionalCount int) bool {
@@ -812,7 +1399,7 @@ func liveDogfoodSyntheticPositionalValue(happyArgs, commandPath []string, positi
 			afterTerminator = true
 			continue
 		}
-		if !afterTerminator && strings.HasPrefix(arg, "-") {
+		if !afterTerminator && isLiveDogfoodFlagToken(arg) {
 			if !strings.Contains(arg, "=") && liveDogfoodFlagHasSeparateValue(happyArgs, start, i, positionalCount) {
 				i++
 			}
@@ -833,7 +1420,7 @@ func happyArgsContainSyntheticFlagPlaceholder(happyArgs, commandPath []string) b
 		if arg == "--" {
 			return false
 		}
-		if !strings.HasPrefix(arg, "-") {
+		if !isLiveDogfoodFlagToken(arg) {
 			continue
 		}
 		if flag, value, ok := strings.Cut(arg, "="); ok {
@@ -842,7 +1429,29 @@ func happyArgsContainSyntheticFlagPlaceholder(happyArgs, commandPath []string) b
 			}
 			continue
 		}
-		if i+1 < len(happyArgs) && !strings.HasPrefix(happyArgs[i+1], "-") && liveDogfoodSyntheticFixtureFlagValue(arg, happyArgs[i+1]) {
+		if i+1 < len(happyArgs) && !isLiveDogfoodFlagToken(happyArgs[i+1]) && liveDogfoodSyntheticFixtureFlagValue(arg, happyArgs[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func happyArgsContainSyntheticPositionalPlaceholder(happyArgs, commandPath []string) bool {
+	start := min(len(commandPath), len(happyArgs))
+	afterTerminator := false
+	for i := start; i < len(happyArgs); i++ {
+		arg := happyArgs[i]
+		if arg == "--" {
+			afterTerminator = true
+			continue
+		}
+		if !afterTerminator && isLiveDogfoodFlagToken(arg) {
+			if !strings.Contains(arg, "=") && liveDogfoodFlagHasSeparateValue(happyArgs, start, i, 0) {
+				i++
+			}
+			continue
+		}
+		if liveDogfoodSyntheticExampleValue(arg) {
 			return true
 		}
 	}
@@ -1007,7 +1616,7 @@ func companionSupportsLimit(companion liveDogfoodCommand, ctx resolveCtx) bool {
 	help, cached := ctx.cache.helps[pathKey]
 	if !cached {
 		helpArgs := append(append([]string{}, companion.Path...), "--help")
-		run := runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, helpArgs, ctx.timeout)
+		run := runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, helpArgs, len(companion.Path), ctx.timeout, nil)
 		if run.exitCode != 0 {
 			ctx.cache.helps[pathKey] = ""
 			return false
@@ -1212,9 +1821,181 @@ func collectLiveDogfoodCommands(prefix []string, command dogfoodAgentCommand, cm
 		*cmds = append(*cmds, liveDogfoodCommand{Path: next, Annotations: command.Annotations})
 		return
 	}
+	if command.Runnable && !annotationIsTrueValue(command.Annotations[liveDogfoodParentGroupAnnotation]) {
+		*cmds = append(*cmds, liveDogfoodCommand{Path: next, Annotations: command.Annotations})
+	}
 	for _, sub := range command.Subcommands {
 		collectLiveDogfoodCommands(next, sub, cmds)
 	}
+}
+
+func loadLiveDogfoodParsedSpec(cliDir string) *apispec.APISpec {
+	for _, specPath := range liveDogfoodBundledSpecPaths(cliDir) {
+		data, err := openapiparser.LoadSpecBytes(specPath, false, false)
+		if err != nil {
+			continue
+		}
+
+		parsed, err := apispec.ParseBytes(data)
+		if err != nil {
+			parsed, err = openapiparser.ParseWithOptions(data, openapiparser.ParseOptions{
+				Path:    specPath,
+				Lenient: true,
+			})
+		}
+		if err != nil || parsed == nil {
+			continue
+		}
+		return parsed
+	}
+	return nil
+}
+
+func loadLiveDogfoodBodyFixtures(cliDir string) []liveDogfoodBodyFixture {
+	return liveDogfoodBodyFixturesFromSpec(loadLiveDogfoodParsedSpec(cliDir))
+}
+
+func liveDogfoodBodyFixturesFromSpec(parsed *apispec.APISpec) []liveDogfoodBodyFixture {
+	if parsed == nil {
+		return nil
+	}
+	var fixtures []liveDogfoodBodyFixture
+	for resourceName, resource := range parsed.Resources {
+		fixtures = appendLiveDogfoodBodyFixtures(fixtures, []string{resourceName}, resource, "")
+	}
+	return fixtures
+}
+
+func liveDogfoodBundledSpecPaths(cliDir string) []string {
+	paths := make([]string, 0, 3)
+	for _, name := range []string{"spec.json", "spec.yaml", "spec.yml"} {
+		path := filepath.Join(cliDir, name)
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+func appendLiveDogfoodBodyFixtures(fixtures []liveDogfoodBodyFixture, prefix []string, resource apispec.Resource, inheritedBaseURL string) []liveDogfoodBodyFixture {
+	for endpointName, endpoint := range resource.Endpoints {
+		if !liveDogfoodEndpointHasUnsynthesizableBody(endpoint) {
+			continue
+		}
+		fullName := append(append([]string{}, prefix...), endpointName)
+		names := []string{strings.Join(fullName, ".")}
+		for start := 1; start < len(fullName)-1; start++ {
+			names = append(names, strings.Join(fullName[start:], "."))
+		}
+		baseURL := strings.TrimSpace(endpoint.BaseURL)
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(resource.BaseURL)
+		}
+		if baseURL == "" {
+			baseURL = inheritedBaseURL
+		}
+		fixtures = append(fixtures, liveDogfoodBodyFixture{
+			names:  names,
+			method: strings.ToUpper(strings.TrimSpace(endpoint.Method)),
+			path:   normalizeLiveDogfoodPathWithBase(baseURL, endpoint.Path),
+		})
+	}
+	for subName, subResource := range resource.SubResources {
+		childPrefix := append(append([]string{}, prefix...), subName)
+		fixtures = appendLiveDogfoodBodyFixtures(fixtures, childPrefix, subResource, inheritedBaseURL)
+	}
+	return fixtures
+}
+
+func normalizeLiveDogfoodPathWithBase(baseURL, path string) string {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	path = strings.TrimSpace(path)
+	if baseURL != "" && !strings.HasPrefix(path, "https://") && !strings.HasPrefix(path, "http://") {
+		path = baseURL + path
+	}
+	return normalizeLiveDogfoodPath(path)
+}
+
+func liveDogfoodEndpointHasUnsynthesizableBody(endpoint apispec.Endpoint) bool {
+	if endpoint.BodyJSONFallback {
+		return endpoint.BodyRequired
+	}
+	for _, param := range endpoint.Body {
+		if param.Required && liveDogfoodAggregateBodyParam(param) && !liveDogfoodBodyParamHasScalarLeaf(param) {
+			return true
+		}
+	}
+	return false
+}
+
+func liveDogfoodAggregateBodyParam(param apispec.Param) bool {
+	typ := strings.ToLower(strings.TrimSpace(param.Type))
+	return typ == "object" || typ == "array"
+}
+
+func liveDogfoodBodyParamHasScalarLeaf(param apispec.Param) bool {
+	typ := strings.ToLower(strings.TrimSpace(param.Type))
+	if typ == "array" && strings.TrimSpace(param.ItemType) != "" {
+		itemType := strings.ToLower(strings.TrimSpace(param.ItemType))
+		if itemType != "object" && itemType != "array" {
+			return true
+		}
+	}
+	for _, field := range param.Fields {
+		if !liveDogfoodAggregateBodyParam(field) || liveDogfoodBodyParamHasScalarLeaf(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeLiveDogfoodPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		return "/"
+	}
+	return path
+}
+
+func liveDogfoodUnsynthesizableBodyFixtureSkip(command liveDogfoodCommand, fixtures []liveDogfoodBodyFixture) string {
+	if strings.TrimSpace(command.Annotations[happyArgsAnnotation]) == "" && strings.TrimSpace(command.Annotations[happyStdinAnnotation]) == "" {
+		endpointName := strings.TrimSpace(command.Annotations[endpointAnnotation])
+		if endpointName == "" {
+			return ""
+		}
+
+		method := strings.ToUpper(strings.TrimSpace(command.Annotations[endpointMethodAnnotation]))
+		path := normalizeLiveDogfoodPath(command.Annotations[endpointPathAnnotation])
+		var matches []liveDogfoodBodyFixture
+		for _, fixture := range fixtures {
+			nameMatch := slices.ContainsFunc(fixture.names, func(name string) bool {
+				return strings.EqualFold(name, endpointName)
+			})
+			pathMatch := method != "" && path != "" && method == fixture.method && path == fixture.path
+			if nameMatch || pathMatch {
+				matches = append(matches, fixture)
+			}
+		}
+		if len(matches) == 1 {
+			return reasonUnsynthesizableBody
+		}
+		if len(matches) > 1 && path != "" {
+			pathMatches := 0
+			for _, match := range matches {
+				if method == match.method && path == match.path {
+					pathMatches++
+				}
+			}
+			if pathMatches == 1 {
+				return reasonUnsynthesizableBody
+			}
+		}
+	}
+	return ""
 }
 
 func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDogfoodTestResult {
@@ -1228,21 +2009,39 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHelp, reasonDestructiveAtAuth),
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reasonDestructiveAtAuth),
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonDestructiveAtAuth),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestDryRunJSON, reasonDestructiveAtAuth),
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reasonDestructiveAtAuth),
 		}
 	}
 
 	helpArgs := append(append([]string{}, command.Path...), "--help")
-	helpRun := runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, helpArgs, ctx.timeout)
-	helpResult := liveDogfoodResult(commandName, LiveDogfoodTestHelp, helpArgs, helpRun)
+	helpRun := runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, helpArgs, len(command.Path), ctx.timeout, nil)
+	helpResult := liveDogfoodResult(commandName, LiveDogfoodTestHelp, helpArgs, helpRun, ctx.authEnvValue)
 	helpPassed := helpRun.exitCode == 0
 	help := helpRun.stdout + helpRun.stderr
 	if helpPassed && extractExamplesSection(help) == "" {
-		helpPassed = false
-		helpResult.Status = LiveDogfoodStatusFail
-		helpResult.Reason = "missing Examples section"
+		if reason := liveDogfoodOmittedExampleSkipReason(command, ctx.specEndpoints); reason != "" {
+			helpResult.Status = LiveDogfoodStatusSkip
+			helpResult.Reason = reason
+			// No declared fixture means the rest of the matrix cannot run.
+			// Continuing would fail reads with "missing runnable example"
+			// and still block promotion. A pp:happy-args or pp:happy-stdin
+			// fixture stays probed; only the help row is non-blocking.
+			if !liveDogfoodCommandHasDeclaredFixture(command) {
+				return []LiveDogfoodTestResult{
+					helpResult,
+					skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reason),
+					skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reason),
+					skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reason),
+				}
+			}
+		} else {
+			helpPassed = false
+			helpResult.Status = LiveDogfoodStatusFail
+			helpResult.Reason = "missing Examples section"
+		}
 	}
-	if helpPassed {
+	if helpPassed && helpResult.Status != LiveDogfoodStatusSkip {
 		helpResult.Status = LiveDogfoodStatusPass
 		helpResult.Reason = ""
 	}
@@ -1258,8 +2057,39 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 	}
 
 	command.Help = help
-	mutating := liveDogfoodCommandMutates(command)
+	// Success is exit 0 plus any code the command declares via
+	// pp:typed-exit-codes (or a command-level "Exit codes:" help block) — the
+	// same contract `verify` honors. Commands with no declaration keep the
+	// default {0}, so their happy/json verdicts are unchanged.
+	successCodes := liveDogfoodSuccessExitCodes(command)
+	mutation := liveDogfoodCommandMutation(command)
+	mutating := mutation.mutating
 	useDryRun := mutating && commandSupportsDryRun(command.Help)
+	// Live happy path needs two keys: the command opts in by annotation and
+	// the operator opts in per run with --allow-destructive. Either alone
+	// keeps the default dry-run behavior.
+	liveHappy := mutating && ctx.allowDestructive && annotationIsTrueValue(command.Annotations[liveHappyPathAnnotation])
+	// A preview happy path writes nothing without its confirm flag, so it
+	// runs for real without the matrix-wide --allow-destructive. The
+	// destructive-at-auth short-circuit above still applies.
+	previewHappy := mutating && !liveHappy && annotationIsTrueValue(command.Annotations[previewHappyPathAnnotation])
+	if liveHappy || previewHappy {
+		useDryRun = false
+	}
+	if reason, heldBack := ctx.holdsBackLiveHappyPath(command); heldBack && !useDryRun && !previewHappy {
+		// Return before anything can execute it: this command opted in to a
+		// real run, so even an error probe could reach the paid upstream.
+		return append(results,
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reason),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reason),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reason),
+		)
+	}
+	appendDryRunJSON := func(args []string, argsOK bool, stdin []byte, skipReason string) {
+		if dryRunJSON := probeLiveDogfoodDryRunJSON(command, ctx, mutation, args, stdin, argsOK, skipReason); dryRunJSON != nil {
+			results = append(results, *dryRunJSON)
+		}
+	}
 
 	if annotationIsTrueValue(command.Annotations[interactiveAnnotation]) {
 		results = append(results,
@@ -1270,6 +2100,7 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 		if useDryRun {
 			results = append(results, skippedLiveDogfoodResult(commandName, LiveDogfoodTestErrorReal, reasonInteractiveCommand))
 		}
+		appendDryRunJSON(nil, false, nil, reasonInteractiveCommand)
 		return results
 	}
 
@@ -1283,17 +2114,66 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 		if useDryRun {
 			results = append(results, skippedLiveDogfoodResult(commandName, LiveDogfoodTestErrorReal, tierSkip))
 		}
+		appendDryRunJSON(nil, false, nil, tierSkip)
 		return results
 	}
 
+	if mutating && len(command.Path) > 0 && isSyncLeaf(command.Path[len(command.Path)-1]) && !useDryRun {
+		results = append(results,
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reasonSyncDryRunRequired),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonSyncDryRunRequired),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reasonSyncDryRunRequired),
+		)
+		appendDryRunJSON(nil, false, nil, reasonSyncDryRunRequired)
+		return results
+	}
+
+	bodyFixtureSkip := liveDogfoodUnsynthesizableBodyFixtureSkip(command, ctx.bodyFixtures)
+	stdinFixture := strings.TrimSpace(command.Annotations[happyStdinAnnotation])
+	stdinOnly := liveDogfoodCommandStdinOnly(command)
+	if stdinOnly && stdinFixture == "" {
+		results = append(results,
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reasonNoStdinFixture),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonNoStdinFixture),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reasonNoStdinFixture),
+		)
+		appendDryRunJSON(nil, false, nil, reasonNoStdinFixture)
+		return results
+	}
+	var stdinPayload []byte
+	if stdinFixture != "" {
+		stdinPayload = []byte(stdinFixture)
+		if !json.Valid(stdinPayload) {
+			results = append(results,
+				failedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, nil, "invalid pp:happy-stdin fixture"),
+				failedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, nil, "invalid pp:happy-stdin fixture"),
+			)
+			appendDryRunJSON(nil, false, nil, "invalid pp:happy-stdin fixture")
+			return results
+		}
+	}
 	happyArgs, ok, parsedHappyArgs := liveDogfoodHappyArgsParsed(command)
+	if stdinFixture != "" {
+		happyArgs = liveDogfoodAppendStdinArg(happyArgs)
+		ok = true
+	}
 	if !ok {
+		if bodyFixtureSkip != "" {
+			results = append(results,
+				skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, bodyFixtureSkip),
+				skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, bodyFixtureSkip),
+				skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, bodyFixtureSkip),
+			)
+			appendDryRunJSON(nil, false, stdinPayload, bodyFixtureSkip)
+			return results
+		}
 		if mutating {
 			results = append(results,
 				skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reasonMutatingRunnableFixture),
 				skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonMutatingRunnableFixture),
 				skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reasonMutatingRunnableFixture),
 			)
+			appendDryRunJSON(nil, false, stdinPayload, reasonMutatingRunnableFixture)
 			return results
 		}
 		results = append(results,
@@ -1301,16 +2181,22 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, "missing runnable example"),
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, "missing runnable example"),
 		)
+		appendDryRunJSON(nil, false, stdinPayload, "missing runnable example")
 		return results
 	}
 
-	fixtureSkip := happyPathFileFixtureSkip(happyArgs, ctx.cliDir)
-	resolvedArgs, resolveSkipped, resolveReason, fixtureSource := resolveCommandPositionals(command, happyArgs, len(parsedHappyArgs.positionals), ctx)
+	fixtureSkip := happyPathFileFixtureSkipForCommand(command, happyArgs, ctx.cliDir)
+	resolvedArgs, resolveSkipped, resolveReason, fixtureSource := resolveLiveDogfoodHappyArgs(command, happyArgs, len(parsedHappyArgs.positionals), ctx)
 	syntheticParamSkip := ""
 	if fixtureSkip == "" && !resolveSkipped {
-		syntheticParamSkip = happyPathSyntheticParamFixtureSkip(command, resolvedArgs)
+		syntheticParamSkip = happyPathSyntheticParamFixtureSkip(command, resolvedArgs, parsedHappyArgs, previewHappy)
 	}
 	switch {
+	case bodyFixtureSkip != "":
+		results = append(results,
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, bodyFixtureSkip),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, bodyFixtureSkip),
+		)
 	case fixtureSkip != "":
 		results = append(results,
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, fixtureSkip),
@@ -1326,61 +2212,169 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, syntheticParamSkip),
 			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, syntheticParamSkip),
 		)
+	case mutation.unclassified && !useDryRun && !liveHappy && !previewHappy:
+		results = append(results,
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reasonUnclassifiedNoMethod),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonUnclassifiedNoMethod),
+			skippedLiveDogfoodResult(commandName, LiveDogfoodTestError, reasonUnclassifiedNoMethod),
+		)
+		appendDryRunJSON(happyArgs, true, stdinPayload, reasonUnclassifiedNoMethod)
+		return results
 	default:
 		happyArgs = resolvedArgs
 
-		runArgs := happyArgs
-		if useDryRun {
-			runArgs = appendDryRunArg(happyArgs)
+		// Skip live Example execution for classified mutators that cannot
+		// preview. Stdin fixtures are curated request bodies, so they still
+		// run; missing-example / no-stdin / resolve skips above stay more
+		// specific. error_path keeps its own mutating skip after the switch.
+		if mutating && !useDryRun && !ctx.allowDestructive && !previewHappy && !mutation.unclassified && len(stdinPayload) == 0 {
+			results = append(results,
+				skippedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, reasonMutatingRequiresAllowDestructive),
+				skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonMutatingRequiresAllowDestructive),
+			)
+			break
+		}
+		if previewHappy {
+			if flag := liveDogfoodConfirmFlag(happyArgs, liveDogfoodShorthandTypes(command.Help)); flag != "" {
+				results = append(results,
+					failedLiveDogfoodResult(commandName, LiveDogfoodTestHappy, happyArgs, fmt.Sprintf("%s: %s", reasonPreviewHappyConfirmFlag, flag)),
+					skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonPreviewHappyConfirmFlag),
+				)
+				break
+			}
 		}
 
-		happyRun := runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, runArgs, ctx.timeout)
-		happyResult := liveDogfoodResult(commandName, LiveDogfoodTestHappy, runArgs, happyRun)
+		runArgs := happyArgs
+		realOptIn := (annotationIsTrueValue(command.Annotations[liveHappyPathAnnotation]) && !useDryRun) || previewHappy
+		declaredHappyArgs := strings.TrimSpace(command.Annotations[happyArgsAnnotation]) != ""
+		// pp:happy-args is the author's happy path. A --dry-run copied from
+		// the Example is not part of that path, so a read and an approved
+		// live run must not inherit it. Putting --dry-run in pp:happy-args
+		// keeps the preview. The mutating dry-run path forces an enabled
+		// flag so --dry-run=false or an unrecognized value cannot run it.
+		if useDryRun {
+			runArgs = ensureLiveDogfoodDryRunArg(happyArgs, command.Help)
+		} else if !happyArgsMentionDryRun(parsedHappyArgs) && (realOptIn || declaredHappyArgs) {
+			runArgs = stripLiveDogfoodDryRunFlags(happyArgs, command.Help)
+		}
+		// Ask for JSON on the one live run so json_fidelity can be judged
+		// from it instead of from a second paid run. The approved args
+		// are never stripped: --output can be a file destination, so an
+		// explicit output mode leaves json_fidelity skipped instead.
+		// An author-requested --dry-run is not that live run.
+		liveOnce := realOptIn && !liveDogfoodEffectiveDryRun(runArgs, command.Help)
+		if liveOnce && commandSupportsJSON(command.Help) && !hasExplicitNonJSONOutputMode(runArgs) {
+			runArgs = appendJSONArg(runArgs)
+		}
+		runArgs = protectLiveDogfoodNegativeNumericPositionals(runArgs, command.Path,
+			len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))), liveDogfoodFlagValueNames(command.Help), liveDogfoodFlagNames(command.Help))
+
+		// Capture the baseline before the write. A read after the call cannot
+		// tell a silent no-op from a server that stored a different value.
+		readback := startLiveDogfoodWriteReadback(command, ctx, runArgs, stdinPayload, previewHappy)
+		happyRun := runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, runArgs, len(command.Path), ctx.timeout, stdinPayload)
+		happyResult := liveDogfoodResult(commandName, LiveDogfoodTestHappy, runArgs, happyRun, ctx.authEnvValue)
 		happyResult.FixtureSource = fixtureSource
+		happyResult = annotateLiveDogfoodDryRun(happyResult, command.Help)
+		if happyResult.requestsDryRun {
+			happyResult.dryRunHollowReason = formatDryRunHollowReason(happyResult.Args, liveDogfoodDryRunTokenSource(command, parsedHappyArgs, useDryRun))
+		}
 		if happyRun.exitCode == 0 {
 			happyResult.Status = LiveDogfoodStatusPass
 			happyResult.Reason = ""
+		} else if successCodes[happyRun.exitCode] {
+			happyResult.Status = LiveDogfoodStatusSkip
+			happyResult.Reason = liveDogfoodDeclaredNonzeroExitReason(happyRun.exitCode)
+			if liveDogfoodStructuredOutcome(happyRun) {
+				happyResult.Status = LiveDogfoodStatusPass
+			}
+		} else if featureAbsentReason := liveDogfoodFeatureAbsentFixtureReason(happyRun); featureAbsentReason != "" {
+			happyResult.Status = LiveDogfoodStatusSkip
+			happyResult.Reason = featureAbsentReason
+		} else if liveDogfoodUnverifiedNeedsAccess(happyRun) {
+			happyResult.Status = LiveDogfoodStatusUnverified
+			happyResult.Reason = reasonUnverifiedNeedsAccess
 		} else if liveDogfoodUnavailableForRunner(happyRun) {
 			happyResult.Status = LiveDogfoodStatusSkip
 			happyResult.Reason = reasonUnavailableRunnerCredentials
 		} else if requiredParamReason := liveDogfoodRequiredParamFixtureReason(happyRun); requiredParamReason != "" {
 			happyResult.Status = LiveDogfoodStatusSkip
 			happyResult.Reason = requiredParamReason
-		} else if featureAbsentReason := liveDogfoodFeatureAbsentFixtureReason(happyRun); featureAbsentReason != "" {
-			happyResult.Status = LiveDogfoodStatusSkip
-			happyResult.Reason = featureAbsentReason
 		}
 		results = append(results, happyResult)
+		if readback != nil {
+			if extra := readback.finish(happyResult, happyRun, ctx.authEnvValue); extra != nil {
+				results = append(results, *extra)
+			}
+		}
 
-		if happyResult.Status == LiveDogfoodStatusSkip &&
+		if (happyResult.Status == LiveDogfoodStatusSkip || happyResult.Status == LiveDogfoodStatusUnverified) &&
 			(happyResult.Reason == reasonUnavailableRunnerCredentials ||
+				happyResult.Reason == reasonUnverifiedNeedsAccess ||
 				happyResult.Reason == reasonRequiredParamFixture ||
 				happyResult.Reason == reasonFeatureAbsentFixture) {
 			jsonResult := skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, happyResult.Reason)
+			if happyResult.Status == LiveDogfoodStatusUnverified {
+				jsonResult.Status = LiveDogfoodStatusUnverified
+			}
 			jsonResult.FixtureSource = fixtureSource
+			jsonResult.OutputSample = happyResult.OutputSample
+			jsonResult.ExitCode = happyResult.ExitCode
 			results = append(results, jsonResult)
+		} else if liveOnce && commandSupportsJSON(command.Help) && hasExplicitNonJSONOutputMode(runArgs) {
+			// The approved args chose a non-JSON output mode and are never
+			// rewritten, and the side effect never runs twice, so there is no
+			// JSON run to judge.
+			results = append(results, skippedLiveDogfoodResult(commandName, LiveDogfoodTestJSON, reasonLiveHappyExplicitOutputMode))
 		} else if commandSupportsJSON(command.Help) {
-			jsonArgs := appendJSONArg(runArgs)
-			jsonRun := runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, jsonArgs, ctx.timeout)
-			jsonResult := liveDogfoodResult(commandName, LiveDogfoodTestJSON, jsonArgs, jsonRun)
+			jsonArgs := runArgs
+			if hasExplicitNonJSONOutputMode(jsonArgs) {
+				jsonArgs = removeNonJSONOutputModes(jsonArgs)
+			}
+			jsonArgs = appendJSONArg(jsonArgs)
+			var jsonRun liveDogfoodRun
+			if liveOnce {
+				// Never repeat an opted-in real run: a second paid generation
+				// would bill twice. Judge JSON fidelity from the happy run,
+				// which already requested --json when supported.
+				jsonArgs = runArgs
+				jsonRun = happyRun
+			} else {
+				jsonRun = runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, jsonArgs, len(command.Path), ctx.timeout, stdinPayload)
+			}
+			jsonResult := liveDogfoodResult(commandName, LiveDogfoodTestJSON, jsonArgs, jsonRun, ctx.authEnvValue)
 			jsonResult.FixtureSource = fixtureSource
+			jsonResult = annotateLiveDogfoodDryRun(jsonResult, command.Help)
 			if jsonRun.exitCode == 0 {
-				if jsonRun.stdoutTruncated || !validLiveDogfoodJSONOutput(jsonRun.stdout) {
+				if jsonResult.requestsDryRun {
+					status, reason := liveDogfoodDryRunJSONContract(jsonRun, true)
+					jsonResult.Status = status
+					jsonResult.Reason = reason
+				} else if !liveDogfoodJSONValid(jsonRun) {
 					jsonResult.Status = LiveDogfoodStatusFail
-					jsonResult.Reason = liveDogfoodInvalidJSONReason(jsonRun, "invalid JSON")
+					jsonResult.Reason = "invalid JSON"
 				} else {
 					jsonResult.Status = LiveDogfoodStatusPass
 					jsonResult.Reason = ""
 				}
+			} else if successCodes[jsonRun.exitCode] {
+				jsonResult.Status = LiveDogfoodStatusSkip
+				jsonResult.Reason = liveDogfoodDeclaredNonzeroExitReason(jsonRun.exitCode)
+				if liveDogfoodStructuredOutcome(jsonRun) {
+					jsonResult.Status = LiveDogfoodStatusPass
+				}
+			} else if featureAbsentReason := liveDogfoodFeatureAbsentFixtureReason(jsonRun); featureAbsentReason != "" {
+				jsonResult.Status = LiveDogfoodStatusSkip
+				jsonResult.Reason = featureAbsentReason
+			} else if liveDogfoodUnverifiedNeedsAccess(jsonRun) {
+				jsonResult.Status = LiveDogfoodStatusUnverified
+				jsonResult.Reason = reasonUnverifiedNeedsAccess
 			} else if liveDogfoodUnavailableForRunner(jsonRun) {
 				jsonResult.Status = LiveDogfoodStatusSkip
 				jsonResult.Reason = reasonUnavailableRunnerCredentials
 			} else if requiredParamReason := liveDogfoodRequiredParamFixtureReason(jsonRun); requiredParamReason != "" {
 				jsonResult.Status = LiveDogfoodStatusSkip
 				jsonResult.Reason = requiredParamReason
-			} else if featureAbsentReason := liveDogfoodFeatureAbsentFixtureReason(jsonRun); featureAbsentReason != "" {
-				jsonResult.Status = LiveDogfoodStatusSkip
-				jsonResult.Reason = featureAbsentReason
 			}
 			results = append(results, jsonResult)
 		} else {
@@ -1422,37 +2416,13 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 				errorArgs = append(append([]string{}, command.Path...), "__printing_press_invalid__")
 			}
 
-			errorRun := runLiveDogfoodProcess(ctx.binaryPath, ctx.cliDir, errorArgs, ctx.timeout)
-			errorResult := liveDogfoodResult(commandName, LiveDogfoodTestError, errorArgs, errorRun)
-
-			if isSearch {
-				// Real-world feed/content APIs return recent items as a fallback
-				// for unmatched queries, so non-empty results under exit 0 are
-				// not a failure signal. The only fail mode is invalid JSON when
-				// the caller asked for --json.
-				switch {
-				case errorRun.exitCode != 0:
-					errorResult.Status = LiveDogfoodStatusPass
-					errorResult.Reason = ""
-				case suppliedJSON && errorRun.stdoutTruncated:
-					errorResult.Status = LiveDogfoodStatusFail
-					errorResult.Reason = liveDogfoodInvalidJSONReason(errorRun, "invalid JSON under --json")
-				case suppliedJSON && !json.Valid([]byte(errorRun.stdout)):
-					errorResult.Status = LiveDogfoodStatusFail
-					errorResult.Reason = liveDogfoodInvalidJSONReason(errorRun, "invalid JSON under --json")
-				default:
-					errorResult.Status = LiveDogfoodStatusPass
-					errorResult.Reason = ""
-				}
-			} else {
-				if errorRun.exitCode != 0 {
-					errorResult.Status = LiveDogfoodStatusPass
-					errorResult.Reason = ""
-				} else {
-					errorResult.Status = LiveDogfoodStatusFail
-					errorResult.Reason = "expected non-zero exit for invalid argument"
-				}
-			}
+			errorRun := runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, errorArgs, len(command.Path), ctx.timeout, nil)
+			errorResult := applyLiveDogfoodErrorPathVerdict(
+				liveDogfoodResult(commandName, LiveDogfoodTestError, errorArgs, errorRun, ctx.authEnvValue),
+				errorRun,
+				isSearch,
+				suppliedJSON,
+			)
 			results = append(results, errorResult)
 		}
 	} else {
@@ -1467,6 +2437,7 @@ func runLiveDogfoodCommand(command liveDogfoodCommand, ctx resolveCtx) []LiveDog
 		}
 	}
 
+	appendDryRunJSON(happyArgs, true, stdinPayload, "")
 	return results
 }
 
@@ -1484,6 +2455,54 @@ func commandSupportsSearch(help string) bool {
 		return true
 	}
 	return slices.Contains(extractPositionalPlaceholders(liveDogfoodUsageSuffix(help)), "query")
+}
+
+// liveDogfoodCommandStdinOnly reports body commands with no command-local
+// request input besides --stdin. Inherited global flags are runner controls,
+// not request inputs, so they do not prevent the honest no-fixture skip.
+func liveDogfoodCommandStdinOnly(command liveDogfoodCommand) bool {
+	flags := extractCommandFlagsSection(command.Help)
+	if !slices.Contains(extractFlagNames(flags), "stdin") ||
+		liveDogfoodCommandTakesArg(command.Help) {
+		return false
+	}
+	allowed := map[string]bool{
+		"all": true, "content-type": true, "dry-run": true, "file": true,
+		"json": true, "stdin": true,
+	}
+	for _, name := range extractFlagNames(flags) {
+		if !allowed[name] {
+			return false
+		}
+	}
+	return true
+}
+
+// extractCommandFlagsSection returns only the command-local Cobra "Flags:"
+// block. "Global Flags:" contains process controls such as --config and
+// --timeout, which are not request inputs for stdin-only classification.
+func extractCommandFlagsSection(help string) string {
+	lines := strings.Split(help, "\n")
+	var out []string
+	inFlags := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "Flags:" {
+			inFlags = true
+			continue
+		}
+		if trimmed == "Global Flags:" {
+			inFlags = false
+			continue
+		}
+		if inFlags {
+			if trimmed == "" {
+				break
+			}
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // extractFlagsSection returns the body of a Cobra `--help` "Flags:" or
@@ -1511,9 +2530,141 @@ func extractFlagsSection(help string) string {
 	return strings.Join(out, "\n")
 }
 
+// runLiveDogfoodMatrixProcess runs one live-matrix subprocess from a
+// throwaway working directory. Example commands write relative files
+// (plans, downloads, starter configs); those must not land in the CLI
+// source tree, which is what gets published. Fixture paths named in args
+// that already exist under cliDir are copied in so the command still
+// finds them. The scratch directory is removed before return.
+func runLiveDogfoodMatrixProcess(binaryPath, cliDir string, args []string, pathLen int, timeout time.Duration, stdin []byte) liveDogfoodRun {
+	scratch, err := os.MkdirTemp("", "printing-press-live-dogfood-*")
+	if err != nil {
+		return liveDogfoodRun{exitCode: -1, err: fmt.Errorf("create live dogfood scratch dir: %w", err), setupFailure: true}
+	}
+	defer func() { _ = os.RemoveAll(scratch) }()
+	if err := copyCLIDirFixtures(args, pathLen, cliDir, scratch); err != nil {
+		return liveDogfoodRun{exitCode: -1, err: err, setupFailure: true}
+	}
+	return runLiveDogfoodProcessWithStdin(binaryPath, scratch, args, timeout, stdin)
+}
+
+// snapshotLiveDogfoodCLITree records every path under cliDir so a later diff
+// can report files a subprocess left behind. The walk is bounded to cliDir.
+func snapshotLiveDogfoodCLITree(cliDir string) (map[string]struct{}, error) {
+	if strings.TrimSpace(cliDir) == "" {
+		return nil, fmt.Errorf("CLI dir is empty")
+	}
+	root := filepath.Clean(cliDir)
+	snap := make(map[string]struct{})
+	err := filepath.WalkDir(root, func(path string, _ os.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if filepath.Clean(path) == root {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		snap[rel] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+func liveDogfoodNewCLIPaths(before, after map[string]struct{}) []string {
+	var out []string
+	for path := range after {
+		if _, ok := before[path]; !ok {
+			out = append(out, path)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// omitUnshippableCLIPaths drops new paths the publish step already removes.
+// Publish force-adds the CLI tree, so a gitignore rule does not keep a
+// leftover out of the public library. Only live-check staging directories
+// and compiled probe binaries are stripped before that add.
+func omitUnshippableCLIPaths(cliDir string, paths []string) []string {
+	if len(paths) == 0 {
+		return paths
+	}
+	kept := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if cliPathPublishWouldDrop(cliDir, path) {
+			continue
+		}
+		kept = append(kept, path)
+	}
+	return kept
+}
+
+func cliPathPublishWouldDrop(cliDir, rel string) bool {
+	rel = filepath.Clean(rel)
+	if rel == "." || rel == "" || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+		return false
+	}
+	if slices.ContainsFunc(strings.Split(rel, string(filepath.Separator)), isLiveCheckStagingDirName) {
+		return true
+	}
+	abs := filepath.Join(cliDir, rel)
+	info, err := os.Lstat(abs)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	drop, err := isStrayPackageExecutable(abs, fs.FileInfoToDirEntry(info))
+	if err != nil {
+		return false
+	}
+	return drop
+}
+
+func liveDogfoodStrayCLIFileReason(paths []string) string {
+	listed := paths
+	extra := ""
+	if len(paths) > liveDogfoodStrayCLIFileListMax {
+		listed = paths[:liveDogfoodStrayCLIFileListMax]
+		extra = fmt.Sprintf(" (+%d more)", len(paths)-liveDogfoodStrayCLIFileListMax)
+	}
+	return reasonStrayCLIFiles + ": " + strings.Join(listed, ", ") + extra
+}
+
+func reportLiveDogfoodStrayCLIFiles(report *LiveDogfoodReport, cliDir string, before map[string]struct{}) {
+	if report == nil || before == nil {
+		return
+	}
+	after, err := snapshotLiveDogfoodCLITree(cliDir)
+	if err != nil {
+		return
+	}
+	stray := omitUnshippableCLIPaths(cliDir, liveDogfoodNewCLIPaths(before, after))
+	if len(stray) == 0 {
+		return
+	}
+	report.Tests = append(report.Tests, failedLiveDogfoodResult(
+		"live-dogfood",
+		LiveDogfoodTestHappy,
+		nil,
+		liveDogfoodStrayCLIFileReason(stray),
+	))
+}
+
 func runLiveDogfoodProcess(binaryPath, cliDir string, args []string, timeout time.Duration) liveDogfoodRun {
+	return runLiveDogfoodProcessWithStdin(binaryPath, cliDir, args, timeout, nil)
+}
+
+func runLiveDogfoodProcessWithStdin(binaryPath, cliDir string, args []string, timeout time.Duration, stdin []byte) liveDogfoodRun {
 	deadline := time.Now().Add(timeout)
-	run := runLiveDogfoodProcessOnce(binaryPath, cliDir, args, timeout)
+	run := runLiveDogfoodProcessOnceWithStdin(binaryPath, cliDir, args, timeout, stdin)
 	if !liveDogfoodRetryableAuth401(run) || time.Until(deadline) <= liveDogfoodAuthRetryDelay {
 		return run
 	}
@@ -1522,10 +2673,10 @@ func runLiveDogfoodProcess(binaryPath, cliDir string, args []string, timeout tim
 	if remaining <= 0 {
 		return run
 	}
-	return runLiveDogfoodProcessOnce(binaryPath, cliDir, args, remaining)
+	return runLiveDogfoodProcessOnceWithStdin(binaryPath, cliDir, args, remaining, stdin)
 }
 
-func runLiveDogfoodProcessOnce(binaryPath, cliDir string, args []string, timeout time.Duration) liveDogfoodRun {
+func runLiveDogfoodProcessOnceWithStdin(binaryPath, cliDir string, args []string, timeout time.Duration, stdin []byte) liveDogfoodRun {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -1538,20 +2689,48 @@ func runLiveDogfoodProcessOnce(binaryPath, cliDir string, args []string, timeout
 	// The transport-layer short-circuit is for verify mock-mode only.
 	cmd.Env = filterVerifyEnv(cmd.Env)
 	cmd.Env = append(cmd.Env, dogfoodEnvVar+"=1")
-	stdout := &bytes.Buffer{}
+	stdoutSample := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
-	stdoutCap := &limitedWriter{w: stdout, remaining: liveDogfoodMaxOutputBytes}
+	stdoutCap := &limitedWriter{w: stdoutSample, remaining: liveDogfoodMaxOutputBytes}
 	stderrCap := &limitedWriter{w: stderr, remaining: MaxErrorOutputBytes}
-	cmd.Stdout = stdoutCap
+	jsonRequested := liveDogfoodJSONRequested(args)
+	var rawStdout *os.File
+	if jsonRequested {
+		var err error
+		rawStdout, err = os.CreateTemp("", "printing-press-live-dogfood-stdout-*")
+		if err != nil {
+			return liveDogfoodRun{exitCode: -1, err: fmt.Errorf("create raw stdout capture: %w", err)}
+		}
+		cmd.Stdout = io.MultiWriter(rawStdout, stdoutCap)
+	} else {
+		cmd.Stdout = stdoutCap
+	}
 	cmd.Stderr = stderrCap
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 
 	err := cmd.Run()
+	rawJSONValid := false
+	rawStructuredOutcome := false
+	if rawStdout != nil {
+		rawPath := rawStdout.Name()
+		closeErr := rawStdout.Close()
+		if err == nil {
+			err = closeErr
+		}
+		rawJSONValid, rawStructuredOutcome = inspectLiveDogfoodJSONFile(rawPath)
+		_ = os.Remove(rawPath)
+	}
 	result := liveDogfoodRun{
-		stdout:          stdout.String(),
-		stderr:          stderr.String(),
-		stdoutTruncated: stdoutCap.truncated,
-		exitCode:        0,
-		err:             err,
+		stdout:                  stdoutSample.String(),
+		stderr:                  stderr.String(),
+		stdoutTruncated:         stdoutCap.truncated,
+		stdoutJSONValid:         rawJSONValid,
+		stdoutJSONCheck:         jsonRequested,
+		stdoutStructuredOutcome: rawStructuredOutcome,
+		exitCode:                0,
+		err:                     err,
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		result.exitCode = -1
@@ -1576,21 +2755,33 @@ func liveDogfoodRetryableAuth401(run liveDogfoodRun) bool {
 	return liveDogfoodAuth401(run)
 }
 
-func liveDogfoodInvalidJSONReason(run liveDogfoodRun, fallback string) string {
-	if run.stdoutTruncated {
-		return "output exceeded capture cap"
+func liveDogfoodJSONRequested(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" || strings.HasPrefix(arg, "--json=") {
+			return true
+		}
 	}
-	return fallback
+	return false
 }
 
-func liveDogfoodResult(command string, kind LiveDogfoodTestKind, args []string, run liveDogfoodRun) LiveDogfoodTestResult {
+func liveDogfoodJSONValid(run liveDogfoodRun) bool {
+	if run.stdoutJSONCheck {
+		return run.stdoutJSONValid
+	}
+	return validLiveDogfoodJSONOutput(run.stdout)
+}
+
+func liveDogfoodResult(command string, kind LiveDogfoodTestKind, args []string, run liveDogfoodRun, authEnvValue string) LiveDogfoodTestResult {
 	result := LiveDogfoodTestResult{
 		Command:      command,
 		Kind:         kind,
 		Args:         append([]string{}, args...),
 		Status:       LiveDogfoodStatusFail,
 		ExitCode:     run.exitCode,
-		OutputSample: sampleOutputParts(run.stdout, run.stderr),
+		OutputSample: sampleLiveDogfoodOutput(authEnvValue, run.stdout, run.stderr),
 	}
 	if run.exitCode != 0 {
 		result.Reason = fmt.Sprintf("exit %d", run.exitCode)
@@ -1598,7 +2789,101 @@ func liveDogfoodResult(command string, kind LiveDogfoodTestKind, args []string, 
 	if run.err != nil && result.Reason == "" {
 		result.Reason = run.err.Error()
 	}
+	if run.setupFailure && run.err != nil {
+		result.Reason = run.err.Error()
+	}
 	return result
+}
+
+// preserveLiveDogfoodSetupFailure keeps a scratch-directory or fixture-copy
+// error from being reclassified. The command never started, so a non-zero
+// exit is not evidence that an error-path probe worked or that --dry-run
+// declined to short-circuit.
+func preserveLiveDogfoodSetupFailure(result *LiveDogfoodTestResult, run liveDogfoodRun) bool {
+	if !run.setupFailure {
+		return false
+	}
+	result.Status = LiveDogfoodStatusFail
+	if run.err != nil {
+		result.Reason = run.err.Error()
+	}
+	return true
+}
+
+func applyLiveDogfoodErrorPathVerdict(result LiveDogfoodTestResult, run liveDogfoodRun, isSearch, suppliedJSON bool) LiveDogfoodTestResult {
+	if preserveLiveDogfoodSetupFailure(&result, run) {
+		return result
+	}
+	if isSearch {
+		// Real-world feed/content APIs return recent items as a fallback
+		// for unmatched queries, so non-empty results under exit 0 are
+		// not a failure signal. The only fail mode is invalid JSON when
+		// the caller asked for --json.
+		switch {
+		case run.exitCode != 0:
+			result.Status = LiveDogfoodStatusPass
+			result.Reason = ""
+		case suppliedJSON && !liveDogfoodJSONValid(run):
+			result.Status = LiveDogfoodStatusFail
+			result.Reason = "invalid JSON under --json"
+		default:
+			result.Status = LiveDogfoodStatusPass
+			result.Reason = ""
+		}
+		return result
+	}
+	if run.exitCode != 0 {
+		result.Status = LiveDogfoodStatusPass
+		result.Reason = ""
+		return result
+	}
+	result.Status = LiveDogfoodStatusFail
+	result.Reason = "expected non-zero exit for invalid argument"
+	return result
+}
+
+func applyLiveDogfoodDryRunJSONVerdict(result LiveDogfoodTestResult, run liveDogfoodRun, requireHonour bool) LiveDogfoodTestResult {
+	if preserveLiveDogfoodSetupFailure(&result, run) {
+		return result
+	}
+	status, reason := liveDogfoodDryRunJSONContract(run, requireHonour)
+	result.Status = status
+	result.Reason = reason
+	return result
+}
+
+func sampleLiveDogfoodOutput(authEnvValue string, parts ...string) string {
+	combined := boundedLiveDogfoodOutput(parts...)
+	redacted := artifacts.RedactLiveOutputSecrets([]byte(combined), authEnvValue)
+	if bytes.Equal(redacted, []byte(combined)) {
+		return sampleOutputParts(parts...)
+	}
+	redactedParts := make([]string, len(parts))
+	for i, part := range parts {
+		redactedParts[i] = string(artifacts.RedactLiveOutputSecrets([]byte(part), authEnvValue))
+	}
+	if bytes.Equal(redacted, []byte(boundedLiveDogfoodOutput(redactedParts...))) {
+		return sampleOutputParts(redactedParts...)
+	}
+	return sampleOutput(string(redacted))
+}
+
+func boundedLiveDogfoodOutput(parts ...string) string {
+	remaining := outputSampleMaxBytes + sampleRedactionLookaheadBytes
+	var combined strings.Builder
+	combined.Grow(remaining)
+	for _, part := range parts {
+		if remaining == 0 {
+			break
+		}
+		if len(part) > remaining {
+			combined.WriteString(truncateUTF8(part, remaining))
+			break
+		}
+		combined.WriteString(part)
+		remaining -= len(part)
+	}
+	return combined.String()
 }
 
 func failedLiveDogfoodResult(command string, kind LiveDogfoodTestKind, args []string, reason string) LiveDogfoodTestResult {
@@ -1620,17 +2905,107 @@ func skippedLiveDogfoodResult(command string, kind LiveDogfoodTestKind, reason s
 	}
 }
 
+func skippedLiveDogfoodCommandResults(command, reason string) []LiveDogfoodTestResult {
+	return []LiveDogfoodTestResult{
+		skippedLiveDogfoodResult(command, LiveDogfoodTestHelp, reason),
+		skippedLiveDogfoodResult(command, LiveDogfoodTestHappy, reason),
+		skippedLiveDogfoodResult(command, LiveDogfoodTestJSON, reason),
+		skippedLiveDogfoodResult(command, LiveDogfoodTestDryRunJSON, reason),
+		skippedLiveDogfoodResult(command, LiveDogfoodTestError, reason),
+	}
+}
+
 const (
 	endpointAnnotation         = "pp:endpoint"
 	endpointMethodAnnotation   = "pp:method"
 	endpointPathAnnotation     = "pp:path"
 	mcpReadOnlyAnnotation      = "mcp:read-only"
+	mcpLocalWriteAnnotation    = "mcp:local-write"
 	destructiveAuthAnnotation  = "pp:destructive-auth"
 	noErrorPathProbeAnnotation = "pp:no-error-path-probe"
 	requiresTierAnnotation     = "pp:requires-tier"
 	interactiveAnnotation      = "pp:interactive"
+	// Paid generations and local writes deliver value only as a side effect,
+	// so dry-run alone leaves them as hollow coverage forever; this lets the
+	// operator approve one real run (together with --allow-destructive).
+	liveHappyPathAnnotation = "pp:live-happy-path"
+	// A mutating command whose default run only previews (it writes only
+	// behind a confirm flag) declares this so its happy path runs for real,
+	// without --dry-run and without the matrix-wide --allow-destructive.
+	previewHappyPathAnnotation = "pp:preview-happy-path"
 	liveDogfoodMaxOutputBytes  = 10 << 20
 )
+
+const reasonPreviewHappyConfirmFlag = "preview happy path must not pass a confirm flag"
+
+// liveDogfoodConfirmFlags are the flags that turn a preview-by-default
+// command into a real write. A preview happy path carrying one of them
+// would write without operator approval.
+var liveDogfoodConfirmFlags = map[string]bool{
+	"yes": true, "y": true, "confirm": true, "force": true,
+	"execute": true, "apply": true, "send": true, "launch": true,
+}
+
+// liveDogfoodConfirmFlag returns the first argument that enables a confirm
+// flag, or "". An explicit false value (`--yes=false`, `-y=false`) does not
+// confirm. Single-dash tokens follow pflag shorthand clustering, so `-vy`
+// and `-yy` both enable `-y`, while `-qy` with a value-taking `-q` only sets
+// `-q` to "y".
+func liveDogfoodConfirmFlag(args []string, shorthands map[byte]bool) string {
+	for _, arg := range args {
+		if arg == "--" {
+			return ""
+		}
+		if !isLiveDogfoodFlagToken(arg) {
+			continue
+		}
+		if long, ok := strings.CutPrefix(arg, "--"); ok {
+			name, value, hasValue := strings.Cut(long, "=")
+			if liveDogfoodConfirmFlags[strings.ToLower(name)] && (!hasValue || !liveDogfoodFalseFlagValue(value)) {
+				return arg
+			}
+			continue
+		}
+		if liveDogfoodShorthandClusterConfirms(strings.TrimPrefix(arg, "-"), shorthands) {
+			return arg
+		}
+	}
+	return ""
+}
+
+// liveDogfoodShorthandClusterConfirms reads a shorthand cluster the way pflag
+// does: `-abc` sets each letter, `-ab=v` gives the value to the letter right
+// before `=`, and a value-taking letter takes the rest of the token as its
+// value. Letters missing from help are treated as boolean, which keeps
+// scanning and errs toward refusing.
+func liveDogfoodShorthandClusterConfirms(cluster string, shorthands map[byte]bool) bool {
+	for i := 0; i < len(cluster); i++ {
+		c := cluster[i]
+		if c == '=' {
+			return false
+		}
+		if !liveDogfoodConfirmFlags[strings.ToLower(string(c))] {
+			if shorthands[c] {
+				return false
+			}
+			continue
+		}
+		if i+1 < len(cluster) && cluster[i+1] == '=' && liveDogfoodFalseFlagValue(cluster[i+2:]) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func liveDogfoodFalseFlagValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "false", "0", "no":
+		return true
+	default:
+		return false
+	}
+}
 
 var liveDogfoodRequiredParamFixturePhrases = []string{
 	"missing parameter",
@@ -1660,26 +3035,49 @@ var destructiveAuthResources = map[string]bool{
 	"tokens":   true,
 }
 
+type destructiveAuthScope string
+
+const (
+	destructiveAuthScopeAuth              destructiveAuthScope = "auth"
+	destructiveAuthScopeOAuth             destructiveAuthScope = "oauth"
+	destructiveAuthScopeAPIKeys           destructiveAuthScope = "api-keys"
+	destructiveAuthScopeAPIKeysUnderscore destructiveAuthScope = "api_keys"
+	destructiveAuthScopeSessions          destructiveAuthScope = "sessions"
+	destructiveAuthScopeTokens            destructiveAuthScope = "tokens"
+)
+
+var destructiveAuthScopes = map[destructiveAuthScope]bool{
+	destructiveAuthScopeAuth:              true,
+	destructiveAuthScopeOAuth:             true,
+	destructiveAuthScopeAPIKeys:           true,
+	destructiveAuthScopeAPIKeysUnderscore: true,
+	destructiveAuthScopeSessions:          true,
+	destructiveAuthScopeTokens:            true,
+}
+
 // isDestructiveAtAuth reports whether a command can invalidate the bearer
 // the live-dogfood runner is using. Reads pp:endpoint
 // (authoritative for endpoint-mirror commands) and falls back to
 // path-segment matching across the command path for novel commands.
-// Read-only commands are exempt regardless of name.
+// Auth-scoped destructive endpoint names take precedence over inferred
+// read-only metadata; ordinary read endpoints named refresh remain probeable.
 func isDestructiveAtAuth(annotations map[string]string, commandPath []string) bool {
 	if v, ok := annotations[destructiveAuthAnnotation]; ok {
 		return annotationIsTrueValue(v)
 	}
-	if annotationIsTrueValue(annotations[mcpReadOnlyAnnotation]) {
-		return false
-	}
 	if endpoint := annotations[endpointAnnotation]; endpoint != "" {
-		if containsDestructiveAuthTerm(endpoint) {
+		readOnly := annotationIsTrueValue(annotations[mcpReadOnlyAnnotation])
+		if containsDestructiveAuthTerm(endpoint) &&
+			(!readOnly || endpointTargetsAuthScope(endpoint, annotations[endpointPathAnnotation])) {
 			return true
 		}
 		if strings.EqualFold(strings.TrimSpace(annotations[endpointMethodAnnotation]), "DELETE") &&
 			endpointTargetsAuthResource(endpoint, annotations[endpointPathAnnotation]) {
 			return true
 		}
+		return false
+	}
+	if annotationIsTrueValue(annotations[mcpReadOnlyAnnotation]) {
 		return false
 	}
 	return slices.ContainsFunc(commandPath, containsDestructiveAuthTerm)
@@ -1703,14 +3101,28 @@ func endpointTargetsAuthResource(endpoint, path string) bool {
 	})
 }
 
-// happyPathFileFixtureSkip returns a skip reason when the parsed Example
-// references a file-flag value that doesn't exist on disk relative to
-// cliDir. Flag names containing "file" or "csv" trigger the check; the
-// motivating cases are `--file accounts.csv` / `--csv prospects.csv` shapes
-// where the example would otherwise fail with `open <path>: no such file
-// or directory`, masking the signal that the command is callable.
-func happyPathFileFixtureSkip(args []string, cliDir string) string {
+func endpointTargetsAuthScope(endpoint, path string) bool {
+	if slices.ContainsFunc(splitPath(path), func(segment string) bool {
+		segment = strings.ToLower(strings.Trim(segment, "{}:"))
+		return destructiveAuthScopes[destructiveAuthScope(segment)]
+	}) {
+		return true
+	}
+	return slices.ContainsFunc(strings.Split(strings.ToLower(endpoint), "."), func(segment string) bool {
+		return destructiveAuthScopes[destructiveAuthScope(strings.Trim(segment, "{}:"))]
+	})
+}
+
+// File-shaped positional placeholders are classified before positional ID
+// resolution so missing local files are reported as harness skips.
+func happyPathFileFixtureSkipForCommand(command liveDogfoodCommand, args []string, cliDir string) string {
+	start := min(len(command.Path), len(args))
+	placeholders := extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))
+	valueFlags := liveDogfoodFlagValueNames(command.Help)
 	for i := 0; i < len(args); i++ {
+		if i < start {
+			continue
+		}
 		a := args[i]
 		if !strings.HasPrefix(a, "--") {
 			continue
@@ -1720,11 +3132,13 @@ func happyPathFileFixtureSkip(args []string, cliDir string) string {
 		if eq := strings.IndexByte(name, '='); eq >= 0 {
 			value = name[eq+1:]
 			name = name[:eq]
-		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		} else if i+1 < len(args) && !isLiveDogfoodFlagToken(args[i+1]) &&
+			(liveDogfoodFlagSuggestsFile(name, command.Help, valueFlags) ||
+				liveDogfoodFlagHasSeparateValueWithTypes(args, start, i, len(placeholders), valueFlags)) {
 			value = args[i+1]
 			i++
 		}
-		if !flagNameSuggestsFile(name) {
+		if !liveDogfoodFlagSuggestsFile(name, command.Help, valueFlags) {
 			continue
 		}
 		if value == "" || strings.Contains(value, "://") {
@@ -1735,7 +3149,70 @@ func happyPathFileFixtureSkip(args []string, cliDir string) string {
 		}
 		return fmt.Sprintf("%s: --%s %s", reasonFileFixtureRequired, name, value)
 	}
+
+	if len(placeholders) == 0 {
+		return ""
+	}
+	positional := 0
+	afterTerminator := false
+	for i := start; i < len(args) && positional < len(placeholders); i++ {
+		arg := args[i]
+		if arg == "--" {
+			afterTerminator = true
+			continue
+		}
+		if !afterTerminator && isLiveDogfoodFlagToken(arg) {
+			if !strings.Contains(arg, "=") && liveDogfoodFlagHasSeparateValueWithTypes(args, start, i, len(placeholders), valueFlags) {
+				i++
+			}
+			continue
+		}
+		name := placeholders[positional]
+		positional++
+		if !positionalFileFixtureValue(name, arg) || strings.Contains(arg, "://") {
+			continue
+		}
+		if fileExistsRelativeTo(arg, cliDir) {
+			continue
+		}
+		return fmt.Sprintf("%s: <%s> %s", reasonFileFixtureRequired, name, arg)
+	}
 	return ""
+}
+
+func positionalFileFixtureValue(name, value string) bool {
+	var normalized strings.Builder
+	runes := []rune(strings.TrimSpace(name))
+	for i, r := range runes {
+		if unicode.IsUpper(r) && i > 0 {
+			previous := runes[i-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(previous) || unicode.IsDigit(previous) || (unicode.IsUpper(previous) && nextIsLower) {
+				normalized.WriteByte('-')
+			}
+		}
+		normalized.WriteRune(unicode.ToLower(r))
+	}
+	name = strings.ReplaceAll(strings.ReplaceAll(normalized.String(), "_", "-"), " ", "-")
+	parts := strings.FieldsFunc(name, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+	if slices.Contains(parts, "id") || slices.Contains(parts, "ids") || strings.HasSuffix(name, "id") || strings.HasSuffix(name, "ids") {
+		return false
+	}
+	for _, marker := range []string{"file", "path", "csv", "tsv", "pdf", "docx", "xls", "xlsx", "json", "yaml", "yml", "xml", "document"} {
+		fileMarker := marker == "file" && strings.HasSuffix(name, "file") && !strings.HasSuffix(name, "profile")
+		if slices.Contains(parts, marker) || strings.HasSuffix(name, "-"+marker) || fileMarker {
+			if marker == "json" || marker == "yaml" || marker == "yml" || marker == "xml" {
+				return strings.EqualFold(filepath.Ext(filepath.Base(value)), "."+marker)
+			}
+			if marker == "path" || marker == "document" {
+				return filepath.Ext(filepath.Base(value)) != ""
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func flagNameSuggestsFile(name string) bool {
@@ -1748,6 +3225,16 @@ func flagNameSuggestsFile(name string) bool {
 	// `--input-file`, `--output_file`, `--import-csv`, `--config-csv`.
 	return strings.HasSuffix(n, "-file") || strings.HasSuffix(n, "_file") ||
 		strings.HasSuffix(n, "-csv") || strings.HasSuffix(n, "_csv")
+}
+
+func liveDogfoodFlagSuggestsFile(name, help string, valueFlags map[string]struct{}) bool {
+	if !flagNameSuggestsFile(name) {
+		return false
+	}
+	if _, ok := valueFlags[strings.ToLower(name)]; ok {
+		return true
+	}
+	return strings.TrimSpace(help) == ""
 }
 
 func fileExistsRelativeTo(p, cliDir string) bool {
@@ -1775,6 +3262,15 @@ func liveDogfoodHappyArgs(command liveDogfoodCommand) ([]string, bool) {
 	return args, ok
 }
 
+func liveDogfoodAppendStdinArg(args []string) []string {
+	if slices.ContainsFunc(args, func(arg string) bool {
+		return arg == "--stdin" || strings.HasPrefix(arg, "--stdin=")
+	}) {
+		return args
+	}
+	return append(append([]string{}, args...), "--stdin")
+}
+
 func liveDogfoodHappyArgsParsed(command liveDogfoodCommand) ([]string, bool, happyArgs) {
 	// pp:happy-args supplies real happy-path args, overlaying the Example-derived
 	// placeholders (e.g. "--ids example-value") that strict upstream validators
@@ -1788,20 +3284,46 @@ func liveDogfoodHappyArgsParsed(command liveDogfoodCommand) ([]string, bool, hap
 			args = append([]string{}, command.Path...)
 		}
 		args = overlayLiveDogfoodHappyArgs(args, command, parsed)
+		args = normalizeLiveDogfoodNegativeNumericArgs(args, command.Path,
+			len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))), liveDogfoodFlagValueNames(command.Help))
 		return args, len(args) > len(command.Path) || hasExample, parsed
 	}
 	args, ok := liveDogfoodExampleArgs(command)
-	return args, ok, happyArgs{}
+	return normalizeLiveDogfoodNegativeNumericArgs(args, command.Path,
+		len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))), liveDogfoodFlagValueNames(command.Help)), ok, happyArgs{}
 }
 
 func liveDogfoodExampleArgs(command liveDogfoodCommand) ([]string, bool) {
 	examples := extractExamplesSection(command.Help)
+	// Split the example section into logical commands: backslash-newline
+	// continuations fold into the command they belong to; any other line
+	// boundary starts a new candidate. Generated examples use
+	// backslash-newline continuations, so a per-line parse of the first
+	// continuation line yields a stray "\" token as a positional and drops
+	// the real example flags (e.g. teach-pattern --query-template). Parsing
+	// the whole block as one command is wrong the other way: shellargs
+	// treats a bare newline as whitespace, so a target-first example
+	// swallows every later example's tokens into its argument list.
+	var blocks []string
+	var cur strings.Builder
 	for line := range strings.SplitSeq(examples, "\n") {
-		candidate := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "$"))
-		if candidate == "" || strings.HasPrefix(candidate, "#") {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "$"))
+		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		args, err := parseExampleArgs(candidate)
+		cur.WriteString(t)
+		if strings.HasSuffix(t, "\\") {
+			cur.WriteString("\n") // backslash continuation: newline folds like the real help text
+			continue
+		}
+		blocks = append(blocks, cur.String()) // distinct example command boundary
+		cur.Reset()
+	}
+	if cur.Len() > 0 {
+		blocks = append(blocks, cur.String())
+	}
+	for _, block := range blocks {
+		args, err := parseExampleArgs(block)
 		if err == nil && len(args) > 0 && slices.Equal(args[:min(len(command.Path), len(args))], command.Path) {
 			return args, true
 		}
@@ -1811,16 +3333,83 @@ func liveDogfoodExampleArgs(command liveDogfoodCommand) ([]string, bool) {
 
 func overlayLiveDogfoodHappyArgs(args []string, command liveDogfoodCommand, parsed happyArgs) []string {
 	out := append([]string{}, args...)
+	valueFlags := liveDogfoodFlagValueNames(command.Help)
 	if len(parsed.positionals) > 0 {
-		out = overlayLiveDogfoodPositionals(out, command.Path, parsed.positionals)
+		out = overlayLiveDogfoodPositionals(out, command.Path, parsed.positionals,
+			len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))), valueFlags)
 	}
 	if len(parsed.flags) > 0 {
-		out = overlayLiveDogfoodFlags(out, command.Path, parsed.flags, len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))))
+		out = overlayLiveDogfoodFlags(out, command.Path, parsed.flags, len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))), valueFlags)
 	}
 	return out
 }
 
-func overlayLiveDogfoodPositionals(args, commandPath, positionals []string) []string {
+func normalizeLiveDogfoodNegativeNumericArgs(args, commandPath []string, positionalCount int, valueFlags map[string]struct{}) []string {
+	out := append([]string{}, args...)
+	start := min(len(commandPath), len(out))
+	for i := start; i+1 < len(out); i++ {
+		if out[i] == "--" {
+			break
+		}
+		if !isLiveDogfoodFlagToken(out[i]) || strings.Contains(out[i], "=") ||
+			!isNegativeNumericArg(out[i+1]) || !liveDogfoodFlagHasSeparateValueWithTypes(out, start, i, positionalCount, valueFlags) {
+			continue
+		}
+		out[i] += "=" + out[i+1]
+		out = append(out[:i+1], out[i+2:]...)
+	}
+	return out
+}
+
+func protectLiveDogfoodNegativeNumericPositionals(args, commandPath []string, positionalCount int, valueFlags, flagNames map[string]struct{}) []string {
+	if positionalCount == 0 {
+		return args
+	}
+	start := min(len(commandPath), len(args))
+	var flags []string
+	var positionals []string
+	hasNegativePositional := false
+	hasTerminator := false
+	for i := start; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			hasTerminator = true
+			continue
+		}
+		if !hasTerminator && isLiveDogfoodFlagToken(arg) {
+			if !strings.Contains(arg, "=") && i+1 < len(args) && !isLiveDogfoodFlagToken(args[i+1]) {
+				if liveDogfoodFlagHasTypedValue(args, i, valueFlags) {
+					flags = append(flags, arg, args[i+1])
+					i++
+					continue
+				}
+				if !isNegativeNumericArg(args[i+1]) {
+					flagName := strings.ToLower(strings.TrimPrefix(arg, "--"))
+					if _, known := flagNames[flagName]; !known {
+						return args
+					}
+				}
+			}
+			flags = append(flags, arg)
+			continue
+		}
+		positionals = append(positionals, arg)
+		if isNegativeNumericArg(arg) {
+			hasNegativePositional = true
+		}
+	}
+	if !hasNegativePositional {
+		return args
+	}
+
+	out := append([]string{}, args[:start]...)
+	out = append(out, flags...)
+	out = append(out, "--")
+	out = append(out, positionals...)
+	return out
+}
+
+func overlayLiveDogfoodPositionals(args, commandPath, positionals []string, positionalCount int, valueFlags map[string]struct{}) []string {
 	if len(positionals) == 0 {
 		return args
 	}
@@ -1830,11 +3419,13 @@ func overlayLiveDogfoodPositionals(args, commandPath, positionals []string) []st
 	insertAt := len(out)
 	for i := start; i < len(out); i++ {
 		arg := out[i]
-		if strings.HasPrefix(arg, "-") {
+		if isLiveDogfoodFlagToken(arg) {
 			if insertAt == len(out) {
 				insertAt = i
 			}
-			if !strings.Contains(arg, "=") && i+1 < len(out) && !strings.HasPrefix(out[i+1], "-") {
+			if !strings.Contains(arg, "=") && i+1 < len(out) &&
+				(liveDogfoodFlagHasSeparateValueWithTypes(out, start, i, positionalCount, valueFlags) ||
+					(!isLiveDogfoodFlagToken(out[i+1]) && !isNegativeNumericArg(out[i+1]))) {
 				i++
 			}
 			continue
@@ -1852,7 +3443,7 @@ func overlayLiveDogfoodPositionals(args, commandPath, positionals []string) []st
 	return out
 }
 
-func overlayLiveDogfoodFlags(args, commandPath, flags []string, positionalCount int) []string {
+func overlayLiveDogfoodFlags(args, commandPath, flags []string, positionalCount int, valueFlags map[string]struct{}) []string {
 	out := append([]string{}, args...)
 	for i := 0; i+1 < len(flags); i += 2 {
 		flag := flags[i]
@@ -1869,8 +3460,19 @@ func overlayLiveDogfoodFlags(args, commandPath, flags []string, positionalCount 
 			if arg != flag {
 				continue
 			}
-			if liveDogfoodFlagHasSeparateValue(out, start, j, positionalCount) {
+			if isNegativeNumericArg(value) {
+				separate := liveDogfoodFlagHasSeparateValueWithTypes(out, start, j, positionalCount, valueFlags)
+				out[j] = flag + "=" + value
+				if separate {
+					out = append(out[:j+1], out[j+2:]...)
+				}
+			} else if liveDogfoodFlagHasSeparateValueWithTypes(out, start, j, positionalCount, valueFlags) {
 				out[j+1] = value
+			} else if !liveDogfoodFlagTakesTypedValue(flag, valueFlags) && liveDogfoodBoolAnnotationValue(value) {
+				// No value slot. A separate "true" would be a positional, and
+				// dropping an optional positional makes the resolver treat it
+				// as the placeholder it just removed.
+				out[j] = liveDogfoodBooleanFlagArg(flag, value)
 			} else {
 				out = append(out[:j+1], append([]string{value}, out[j+1:]...)...)
 			}
@@ -1878,15 +3480,187 @@ func overlayLiveDogfoodFlags(args, commandPath, flags []string, positionalCount 
 			break
 		}
 		if !replaced {
-			out = append(out, flag, value)
+			if isNegativeNumericArg(value) {
+				out = append(out, flag+"="+value)
+			} else if !liveDogfoodFlagTakesTypedValue(flag, valueFlags) && liveDogfoodBoolAnnotationValue(value) {
+				out = append(out, liveDogfoodBooleanFlagArg(flag, value))
+			} else {
+				out = append(out, flag, value)
+			}
 		}
 	}
 	return out
 }
 
+func liveDogfoodBooleanFlagArg(flag, value string) string {
+	if liveDogfoodBoolAnnotationTrue(value) {
+		return flag
+	}
+	return flag + "=" + value
+}
+
+func liveDogfoodBoolAnnotationValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "0", "t", "f", "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+func liveDogfoodBoolAnnotationTrue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "t", "true":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLiveDogfoodFlagToken(arg string) bool {
+	return strings.HasPrefix(arg, "-") && !isNegativeNumericArg(arg)
+}
+
+func liveDogfoodFlagValueNames(help string) map[string]struct{} {
+	valueFlags := make(map[string]struct{})
+	for line := range strings.SplitSeq(extractFlagsSection(help), "\n") {
+		decl, ok := parseLiveDogfoodFlagDecl(line)
+		if ok && decl.long != "" && decl.takesValue {
+			valueFlags[strings.ToLower(decl.long)] = struct{}{}
+		}
+	}
+	return valueFlags
+}
+
+// liveDogfoodFlagDecl is one Cobra help flag declaration.
+type liveDogfoodFlagDecl struct {
+	shorthand  byte // 0 when the flag has no shorthand
+	long       string
+	takesValue bool
+	slice      bool
+}
+
+// parseLiveDogfoodFlagDecl reads the declaration segment of a Cobra help
+// flag line: `-v, --name type`, then two or more spaces, then the usage
+// text. Only a type token inside that segment counts, so a description
+// that starts with a word like "String" never makes a boolean flag look
+// value-taking.
+func parseLiveDogfoodFlagDecl(line string) (liveDogfoodFlagDecl, bool) {
+	segment := strings.TrimSpace(line)
+	if gap := strings.Index(segment, "  "); gap >= 0 {
+		segment = segment[:gap]
+	}
+	fields := strings.Fields(segment)
+	if len(fields) == 0 || !strings.HasPrefix(fields[0], "-") {
+		return liveDogfoodFlagDecl{}, false
+	}
+	var decl liveDogfoodFlagDecl
+	i := 0
+	if short := strings.TrimSuffix(fields[0], ","); len(short) == 2 && short[0] == '-' && short[1] != '-' {
+		decl.shorthand = short[1]
+		i = 1
+	}
+	if i < len(fields) && strings.HasPrefix(fields[i], "--") {
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(strings.TrimSuffix(fields[i], ","), "--"), "=")
+		decl.long = name
+		if hasValue {
+			applyLiveDogfoodFlagType(&decl, value)
+			return decl, true
+		}
+		i++
+	}
+	if decl.shorthand == 0 && decl.long == "" {
+		return liveDogfoodFlagDecl{}, false
+	}
+	if i < len(fields) {
+		applyLiveDogfoodFlagType(&decl, fields[i])
+	}
+	return decl, true
+}
+
+func applyLiveDogfoodFlagType(decl *liveDogfoodFlagDecl, value string) {
+	decl.takesValue = isLiveDogfoodFlagValueType(value)
+	decl.slice = isLiveDogfoodSliceType(value)
+}
+
+func liveDogfoodSliceFlagNames(help string) map[string]struct{} {
+	names := make(map[string]struct{})
+	for line := range strings.SplitSeq(extractFlagsSection(help), "\n") {
+		decl, ok := parseLiveDogfoodFlagDecl(line)
+		if ok && decl.long != "" && decl.slice {
+			names[strings.ToLower(decl.long)] = struct{}{}
+		}
+	}
+	return names
+}
+
+func liveDogfoodFlagNames(help string) map[string]struct{} {
+	flagNames := make(map[string]struct{})
+	for _, name := range extractFlagNames(help) {
+		flagNames[name] = struct{}{}
+	}
+	return flagNames
+}
+
+func isLiveDogfoodFlagValueType(value string) bool {
+	value = strings.ToLower(strings.Trim(value, ","))
+	switch value {
+	case "string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float", "float32", "float64", "duration":
+		return true
+	default:
+		return isLiveDogfoodSliceType(value)
+	}
+}
+
+func isLiveDogfoodSliceType(value string) bool {
+	value = strings.ToLower(strings.Trim(value, ","))
+	switch value {
+	case "stringslice", "stringarray", "strings", "ints", "uints", "bools", "floats", "durations", "ips":
+		return true
+	default:
+		return strings.HasSuffix(value, "slice") || strings.HasSuffix(value, "array")
+	}
+}
+
+func liveDogfoodFlagTakesTypedValue(flag string, valueFlags map[string]struct{}) bool {
+	name, ok := strings.CutPrefix(flag, "--")
+	if !ok || name == "" || strings.Contains(name, "=") {
+		return false
+	}
+	_, takesValue := valueFlags[strings.ToLower(name)]
+	return takesValue
+}
+
+func liveDogfoodFlagHasTypedValue(args []string, flagIndex int, valueFlags map[string]struct{}) bool {
+	if flagIndex < 0 || flagIndex >= len(args) {
+		return false
+	}
+	flag := strings.TrimPrefix(args[flagIndex], "--")
+	if name, _, ok := strings.Cut(flag, "="); ok {
+		flag = name
+	}
+	_, ok := valueFlags[strings.ToLower(flag)]
+	return ok
+}
+
+func liveDogfoodFlagHasSeparateValueWithTypes(args []string, start, flagIndex, positionalCount int, valueFlags map[string]struct{}) bool {
+	next := flagIndex + 1
+	if next >= len(args) || isLiveDogfoodFlagToken(args[next]) {
+		return false
+	}
+	flag := strings.TrimPrefix(args[flagIndex], "--")
+	if name, _, ok := strings.Cut(flag, "="); ok {
+		flag = name
+	}
+	if _, ok := valueFlags[strings.ToLower(flag)]; ok {
+		return true
+	}
+	return liveDogfoodFlagHasSeparateValue(args, start, flagIndex, positionalCount)
+}
+
 func liveDogfoodFlagHasSeparateValue(args []string, start, flagIndex, positionalCount int) bool {
 	next := flagIndex + 1
-	if next >= len(args) || strings.HasPrefix(args[next], "-") {
+	if next >= len(args) || isLiveDogfoodFlagToken(args[next]) {
 		return false
 	}
 	remainingPositionals := positionalCount - countNonFlagArgs(args[start:flagIndex])
@@ -1903,8 +3677,8 @@ func countNonFlagArgs(args []string) int {
 		if arg == "--" {
 			break
 		}
-		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		if isLiveDogfoodFlagToken(arg) {
+			if !strings.Contains(arg, "=") && i+1 < len(args) && !isLiveDogfoodFlagToken(args[i+1]) {
 				i++
 			}
 			continue
@@ -1938,12 +3712,136 @@ func validLiveDogfoodJSONOutput(stdout string) bool {
 	return true
 }
 
+func inspectLiveDogfoodJSONFile(path string) (valid, structuredOutcome bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	return validLiveDogfoodJSONData(data), liveDogfoodStructuredOutcomeData(data)
+}
+
+func validLiveDogfoodJSONReader(reader io.Reader) bool {
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return false
+	}
+	return validLiveDogfoodJSONData(data)
+}
+
+func validLiveDogfoodJSONData(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	documents := 0
+	for {
+		if err := consumeLiveDogfoodJSONValue(decoder); err != nil {
+			if errors.Is(err, io.EOF) {
+				return documents > 0
+			}
+			return false
+		}
+		documents++
+
+		// Multiple top-level JSON documents are valid only as JSONL. The
+		// decoder accepts adjacent values, so explicitly require a newline
+		// between documents rather than treating concatenated JSON as valid.
+		offset := decoder.InputOffset()
+		hasNextDocument := false
+		hasNewline := false
+		for i := int(offset); i < len(data); i++ {
+			switch data[i] {
+			case ' ', '\t', '\r':
+				continue
+			case '\n':
+				hasNewline = true
+			default:
+				hasNextDocument = true
+			}
+			if hasNextDocument {
+				break
+			}
+		}
+		if hasNextDocument && !hasNewline {
+			return false
+		}
+	}
+}
+
+func consumeLiveDogfoodJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+
+	var closing json.Delim
+	switch delim {
+	case '{':
+		closing = '}'
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			if _, ok := key.(string); !ok {
+				return fmt.Errorf("JSON object key is %T", key)
+			}
+			if err := consumeLiveDogfoodJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+	case '[':
+		closing = ']'
+		for decoder.More() {
+			if err := consumeLiveDogfoodJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+
+	end, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if end != closing {
+		return fmt.Errorf("expected JSON delimiter %q, got %v", closing, end)
+	}
+	return nil
+}
+
 func liveDogfoodUnavailableForRunner(run liveDogfoodRun) bool {
 	output := strings.ToLower(run.stdout + run.stderr)
+	// A non-typed process failure that happens to print 403/permission text is
+	// not enough to excuse the command. The runner may skip clean output or the
+	// generated auth exit code, but a crash must remain a matrix failure.
+	if run.exitCode != 0 && run.exitCode != liveDogfoodAuthExitCode {
+		return false
+	}
+	if liveDogfoodAuth401(run) {
+		return true
+	}
 	return strings.Contains(output, "http 403") ||
-		liveDogfoodAuth401Output(output) ||
 		strings.Contains(output, "permission denied") ||
 		strings.Contains(output, "your credentials are valid but lack access")
+}
+
+// liveDogfoodUnverifiedNeedsAccess recognizes a clean permission denial from
+// the generated CLI. The typed auth exit code is the important boundary: a
+// process crash that happens to print 401/403 remains a real failure, while a
+// command that returned the CLI's documented auth/permission code is evidence
+// that the runner lacks access to the target account or tier.
+func liveDogfoodUnverifiedNeedsAccess(run liveDogfoodRun) bool {
+	if run.exitCode != liveDogfoodAuthExitCode {
+		return false
+	}
+	output := strings.ToLower(run.stdout + " " + run.stderr)
+	return strings.Contains(output, "http 401") ||
+		strings.Contains(output, "http 403") ||
+		strings.Contains(output, "permission denied") ||
+		strings.Contains(output, "forbidden")
 }
 
 func liveDogfoodRequiredParamFixtureReason(run liveDogfoodRun) string {
@@ -1970,6 +3868,8 @@ func liveDogfoodFeatureAbsentFixtureReason(run liveDogfoodRun) string {
 	}
 	featureAbsentPhrases := []string{
 		"feature not enabled",
+		" are not enabled for this ",
+		" is not enabled for this ",
 		"upgrade your plan",
 		"requires a paid plan",
 		"plan does not include",
@@ -2000,41 +3900,361 @@ func liveDogfoodRequiresTierSkipReason(annotations map[string]string, activeTier
 	return fmt.Sprintf("blocked-fixture: requires auth tier %q", requiredTier)
 }
 
+// liveDogfoodAuthExitCode is the typed exit code a printed CLI returns from
+// authErr, so it is authoritative about the failure class regardless of how the
+// vendor worded the 401 body.
+const liveDogfoodAuthExitCode = 4
+
 func liveDogfoodAuth401(run liveDogfoodRun) bool {
-	return liveDogfoodAuth401Output(strings.ToLower(run.stdout + run.stderr))
+	output := strings.ToLower(run.stdout + run.stderr)
+	if run.exitCode == liveDogfoodAuthExitCode && strings.Contains(output, "http 401") {
+		return true
+	}
+	return liveDogfoodAuth401Output(output)
 }
 
 func liveDogfoodAuth401Output(output string) bool {
 	if !strings.Contains(output, "http 401") {
 		return false
 	}
-	return strings.Contains(output, "couldn't authenticate") ||
-		strings.Contains(output, "could not authenticate") ||
-		strings.Contains(output, "login required") ||
-		strings.Contains(output, "request is missing required authentication credential") ||
-		strings.Contains(output, "not authenticated")
+	return containsAnyOf(output, liveDogfoodAuth401Phrases)
+}
+
+// Vendor 401 bodies are unstandardized; each entry is a lowercase substring
+// observed in a real provider's unauthenticated response.
+var liveDogfoodAuth401Phrases = []string{
+	"couldn't authenticate",
+	"could not authenticate",
+	"login required",
+	"request is missing required authentication credential",
+	"not authenticated",
+	"invalid access token",
+	"invalid token",
+	"expired token",
+	"token expired",
+	"unauthorized",
 }
 
 func commandSupportsDryRun(help string) bool {
 	return slices.Contains(extractFlagNames(help), "dry-run")
 }
 
+func probeLiveDogfoodDryRunJSON(command liveDogfoodCommand, ctx resolveCtx, mutation commandMutationClassification, happyArgs []string, stdinPayload []byte, argsOK bool, skipReason string) *LiveDogfoodTestResult {
+	if !commandSupportsDryRun(command.Help) {
+		return nil
+	}
+	commandName := strings.Join(command.Path, " ")
+	if mutation.mutating && !ctx.allowDestructive {
+		result := skippedLiveDogfoodResult(commandName, LiveDogfoodTestDryRunJSON, reasonMutatingRequiresAllowDestructive)
+		return &result
+	}
+	if skipReason != "" {
+		result := skippedLiveDogfoodResult(commandName, LiveDogfoodTestDryRunJSON, skipReason)
+		return &result
+	}
+	args := append([]string{}, command.Path...)
+	if argsOK && len(happyArgs) >= len(command.Path) {
+		args = append([]string{}, happyArgs...)
+	} else if liveDogfoodCommandTakesArg(command.Help) {
+		result := skippedLiveDogfoodResult(commandName, LiveDogfoodTestDryRunJSON, "missing runnable example")
+		return &result
+	}
+	args = protectLiveDogfoodNegativeNumericPositionals(args, command.Path,
+		len(extractPositionalPlaceholders(liveDogfoodUsageSuffix(command.Help))), liveDogfoodFlagValueNames(command.Help), liveDogfoodFlagNames(command.Help))
+	args = ensureLiveDogfoodDryRunArg(appendJSONArg(args), command.Help)
+	run := runLiveDogfoodMatrixProcess(ctx.binaryPath, ctx.cliDir, args, len(command.Path), ctx.timeout, stdinPayload)
+	result := applyLiveDogfoodDryRunJSONVerdict(
+		liveDogfoodResult(commandName, LiveDogfoodTestDryRunJSON, args, run, ctx.authEnvValue),
+		run,
+		false,
+	)
+	return &result
+}
+
+func liveDogfoodDryRunJSONContract(run liveDogfoodRun, requireHonour bool) (LiveDogfoodStatus, string) {
+	if run.exitCode != 0 {
+		return LiveDogfoodStatusSkip, "no --dry-run short-circuit"
+	}
+	payload, ok := parseLiveDogfoodJSONObject(run.stdout)
+	if !ok {
+		return LiveDogfoodStatusFail, "invalid JSON"
+	}
+	dryRun, hasDryRun := liveDogfoodJSONBool(payload["dry_run"])
+	if !hasDryRun || !dryRun {
+		if requireHonour {
+			return LiveDogfoodStatusFail, "missing dry_run:true"
+		}
+		return LiveDogfoodStatusSkip, "command does not honour --dry-run"
+	}
+	action, _ := payload["action"].(string)
+	if strings.TrimSpace(action) == "" {
+		return LiveDogfoodStatusFail, "empty dry-run action"
+	}
+	return LiveDogfoodStatusPass, ""
+}
+
+func parseLiveDogfoodJSONObject(stdout string) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return nil, false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err == nil {
+		return payload, true
+	}
+	for line := range strings.SplitSeq(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &payload); err == nil {
+			return payload, true
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+func liveDogfoodJSONBool(v any) (bool, bool) {
+	b, ok := v.(bool)
+	return b, ok
+}
+
 func appendJSONArg(args []string) []string {
 	out := append([]string{}, args...)
 	for _, arg := range out {
-		if arg == "--json" || strings.HasPrefix(arg, "--json=") {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" {
 			return out
 		}
+		if value, ok := strings.CutPrefix(arg, "--json="); ok {
+			value = strings.TrimSpace(value)
+			if !strings.EqualFold(value, "false") && value != "0" {
+				return out
+			}
+		}
+	}
+	if hasExplicitOutputMode(out) {
+		return out
+	}
+	if terminator := slices.Index(out, "--"); terminator >= 0 {
+		out = append(out, "")
+		copy(out[terminator+1:], out[terminator:len(out)-1])
+		out[terminator] = "--json"
+		return out
 	}
 	return append(out, "--json")
+}
+
+// copyCLIDirFixtures copies relative argument paths that exist under cliDir
+// (input fixtures such as ./input.png or a fixture directory) into the same
+// relative location under scratch, so a command run from scratch still finds
+// its inputs while anything it writes, including over a same-named fixture,
+// lands in the scratch copy instead of the CLI tree. Args are not rewritten.
+// Paths that are absolute, URLs, or escape cliDir are ignored.
+func copyCLIDirFixtures(args []string, pathLen int, cliDir, scratch string) error {
+	if strings.TrimSpace(cliDir) == "" {
+		return nil
+	}
+	root, err := filepath.EvalSymlinks(cliDir)
+	if err != nil {
+		return nil
+	}
+	// One budget covers every fixture argument of the run.
+	budget := &liveDogfoodFixtureBudget{}
+	for i := min(pathLen, len(args)); i < len(args); i++ {
+		value := args[i]
+		if value == "--" {
+			continue
+		}
+		if strings.HasPrefix(value, "-") {
+			_, v, ok := strings.Cut(value, "=")
+			if !ok {
+				continue
+			}
+			value = v
+		}
+		value = strings.TrimPrefix(value, "@")
+		if value == "" || filepath.IsAbs(value) || strings.Contains(value, "://") {
+			continue
+		}
+		rel := filepath.Clean(value)
+		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		src, ok := liveDogfoodFixtureSource(root, filepath.Join(cliDir, rel))
+		if !ok {
+			continue
+		}
+		if err := budget.copy(root, src, filepath.Join(scratch, rel), nil); err != nil {
+			return fmt.Errorf("copy fixture %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+// liveDogfoodFixtureSource resolves symlinks so a linked fixture is copied
+// as its target, but only when the target stays inside the CLI directory;
+// a link pointing elsewhere on the host is never followed.
+func liveDogfoodFixtureSource(root, path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	if resolved != root && !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+		return "", false
+	}
+	return resolved, true
+}
+
+// Fixture copies run before the subprocess timeout is armed, so total work
+// is capped: a tree whose links fan back into each other would otherwise be
+// copied once per link path.
+const (
+	liveDogfoodFixtureMaxLinkDepth = 8
+	liveDogfoodFixtureMaxFiles     = 2000
+	liveDogfoodFixtureMaxBytes     = 256 << 20
+)
+
+type liveDogfoodFixtureBudget struct {
+	files  int
+	bytes  int64
+	copied map[string]struct{}
+}
+
+// copy walks src into dst. ancestors holds the resolved directories already
+// being copied on this link chain; a directory link back into one of them is
+// a cycle and is skipped rather than copied again.
+func (b *liveDogfoodFixtureBudget) copy(root, src, dst string, ancestors []string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return b.copyFile(src, dst, info)
+	}
+	if len(ancestors) > liveDogfoodFixtureMaxLinkDepth {
+		return nil
+	}
+	chain := append(append([]string{}, ancestors...), src)
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		real, ok := liveDogfoodFixtureSource(root, path)
+		if !ok {
+			return nil
+		}
+		fi, err := os.Stat(real)
+		if err != nil {
+			return nil
+		}
+		if fi.IsDir() {
+			// WalkDir does not follow directory symlinks; copy the in-tree
+			// target explicitly so inputs read through the link exist.
+			for _, a := range chain {
+				if real == a || strings.HasPrefix(a, real+string(filepath.Separator)) {
+					return nil
+				}
+			}
+			return b.copy(root, real, target, chain)
+		}
+		return b.copyFile(real, target, fi)
+	})
+}
+
+func (b *liveDogfoodFixtureBudget) copyFile(src, dst string, info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	// The same fixture can be named twice (./in.png and --image=@in.png);
+	// it lands on one scratch file, so it is copied and charged once.
+	if _, done := b.copied[dst]; done {
+		return nil
+	}
+	if b.copied == nil {
+		b.copied = map[string]struct{}{}
+	}
+	b.copied[dst] = struct{}{}
+	b.files++
+	b.bytes += info.Size()
+	if b.files > liveDogfoodFixtureMaxFiles || b.bytes > liveDogfoodFixtureMaxBytes {
+		return fmt.Errorf("fixture copy exceeds %d files or %d MiB", liveDogfoodFixtureMaxFiles, liveDogfoodFixtureMaxBytes>>20)
+	}
+	return copyLiveDogfoodFile(src, dst, info)
+}
+
+// copyLiveDogfoodFile copies regular files only. FIFOs, sockets and devices
+// are skipped because reading them can block before the subprocess timeout
+// is armed.
+func copyLiveDogfoodFile(src, dst string, info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, info.Mode().Perm())
+}
+
+// pflag booleans use strconv.ParseBool, so f, F, false, and 0 are live runs.
+// A value that does not parse still counts, and tokens after "--" are positional.
+func liveDogfoodArgsContainDryRun(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--dry-run" {
+			return true
+		}
+		value, ok := strings.CutPrefix(arg, "--dry-run=")
+		if !ok {
+			continue
+		}
+		parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+		if err != nil || parsed {
+			return true
+		}
+	}
+	return false
+}
+
+// Example strings on paid commands usually show --dry-run so copying them is
+// safe; an approved live run must not inherit it. Values after "--" are
+// positional data, not flags, so they are left alone.
+func removeDryRunArgs(args []string) []string {
+	return stripLiveDogfoodDryRunFlags(args, "")
 }
 
 func appendDryRunArg(args []string) []string {
 	out := append([]string{}, args...)
 	for _, arg := range out {
+		if arg == "--" {
+			break
+		}
 		if arg == "--dry-run" || strings.HasPrefix(arg, "--dry-run=") {
 			return out
 		}
+	}
+	if terminator := slices.Index(out, "--"); terminator >= 0 {
+		out = append(out, "")
+		copy(out[terminator+1:], out[terminator:len(out)-1])
+		out[terminator] = "--dry-run"
+		return out
 	}
 	return append(out, "--dry-run")
 }
@@ -2059,26 +4279,31 @@ func liveDogfoodUsageSuffix(help string) string {
 
 func finalizeLiveDogfoodReport(report *LiveDogfoodReport, authType string) {
 	hasUnavailableRunnerSkip := false
+	hasUnverifiedAccess := false
 	hasLiveHappyOrJSONPass := false
 	for _, result := range report.Tests {
 		switch result.Status {
 		case LiveDogfoodStatusPass:
 			report.Passed++
 			report.MatrixSize++
-			if (result.Kind == LiveDogfoodTestHappy || result.Kind == LiveDogfoodTestJSON) && !slices.Contains(result.Args, "--dry-run") {
+			if (result.Kind == LiveDogfoodTestHappy || result.Kind == LiveDogfoodTestJSON) && !liveDogfoodResultRequestsDryRun(result) {
 				hasLiveHappyOrJSONPass = true
 			}
 		case LiveDogfoodStatusFail:
 			report.Failed++
 			report.MatrixSize++
-		default:
+		case LiveDogfoodStatusSkip, LiveDogfoodStatusUnverified:
 			report.Skipped++
+			report.Unverified++
 			if result.Reason == reasonUnavailableRunnerCredentials {
 				hasUnavailableRunnerSkip = true
 			}
+			if result.Status == LiveDogfoodStatusUnverified || result.Reason == reasonUnverifiedNeedsAccess {
+				hasUnverifiedAccess = true
+			}
 		}
 	}
-	if hasUnavailableRunnerSkip && !hasLiveHappyOrJSONPass {
+	if (hasUnavailableRunnerSkip || hasUnverifiedAccess) && !hasLiveHappyOrJSONPass {
 		// Browser-session auth (cookie/composed/session_handshake) cannot be
 		// exercised by the sandboxed dogfood HOME: it carries no captured
 		// session, so every command 401s. That is a harness artifact, not a CLI
@@ -2099,6 +4324,7 @@ func finalizeLiveDogfoodReport(report *LiveDogfoodReport, authType string) {
 				Status:  LiveDogfoodStatusSkip,
 				Reason:  reasonCookieAuthNoHarnessSession,
 			})
+			refreshLiveDogfoodCoverageCounts(report)
 			report.Verdict = liveDogfoodVerdictCookieAuthNoSession
 			return
 		}
@@ -2111,6 +4337,7 @@ func finalizeLiveDogfoodReport(report *LiveDogfoodReport, authType string) {
 			Reason:  reasonNoLiveSignal,
 		})
 	}
+	refreshLiveDogfoodCoverageCounts(report)
 	// Failed-or-empty wins. Skips are non-failures, but quick acceptance still
 	// needs enough counted signal before it can write an acceptance marker.
 	switch {
@@ -2121,6 +4348,132 @@ func finalizeLiveDogfoodReport(report *LiveDogfoodReport, authType string) {
 	case report.Level == "quick":
 		report.Verdict = "FAIL"
 	}
+}
+
+func refreshLiveDogfoodCoverageCounts(report *LiveDogfoodReport) {
+	if report == nil {
+		return
+	}
+	report.Passed = 0
+	report.Failed = 0
+	report.Skipped = 0
+	report.MatrixSize = 0
+	report.Unverified = 0
+	for _, result := range report.Tests {
+		switch result.Status {
+		case LiveDogfoodStatusPass:
+			report.Passed++
+			report.MatrixSize++
+		case LiveDogfoodStatusFail:
+			report.Failed++
+			report.MatrixSize++
+		case LiveDogfoodStatusSkip, LiveDogfoodStatusUnverified:
+			report.Skipped++
+			report.Unverified++
+		}
+	}
+	if report.Passed+report.Failed == 0 {
+		report.PassRate = 0
+		return
+	}
+	report.PassRate = float64(report.Passed) / float64(report.Passed+report.Failed) * 100
+}
+
+// finalizeLiveDogfoodCoverage compares planned novel-feature commands with
+// the checks that actually reached a happy_path pass. A feature can be
+// present in research.json and still have only help or skipped checks, which
+// must be visible instead of disappearing into the headline pass rate.
+// A feature with no live pass can still be proof-covered (see
+// liveDogfoodProofCoverage); those are listed separately, never merged into
+// passes.
+func finalizeLiveDogfoodCoverage(report *LiveDogfoodReport, researchDir string, proofs liveDogfoodProofContext) {
+	if report == nil || strings.TrimSpace(researchDir) == "" {
+		return
+	}
+	research, err := loadResearchNearDir(researchDir)
+	if err != nil {
+		markLiveDogfoodCoverageUnchecked(report, err)
+		return
+	}
+	checked := len(research.NovelFeatures)
+	report.NovelFeaturesChecked = &checked
+	if checked == 0 {
+		return
+	}
+
+	paths := make(map[string]bool, len(report.Commands))
+	leaves := make(map[string]bool, len(report.Commands))
+	for _, command := range report.Commands {
+		path := commandPath(command)
+		if path == "" {
+			continue
+		}
+		paths[path] = true
+		_, leaf := splitCommandPath(path)
+		leaves[leaf] = true
+	}
+
+	for _, feature := range research.NovelFeatures {
+		if !matchNovelFeature(feature, paths, leaves) {
+			addHollowFeature(report, feature.Command, "")
+			continue
+		}
+		featurePassed := false
+		for _, result := range report.Tests {
+			if result.Kind != LiveDogfoodTestHappy || result.Status != LiveDogfoodStatusPass || liveDogfoodResultRequestsDryRun(result) {
+				continue
+			}
+			candidate := map[string]bool{commandPath(result.Command): true}
+			if matchNovelFeature(feature, candidate, nil) {
+				featurePassed = true
+				break
+			}
+		}
+		if featurePassed {
+			continue
+		}
+		if covered, ok := liveDogfoodProofCoverage(feature, report.Tests, proofs); ok {
+			report.ProofCoveredFeatures = append(report.ProofCoveredFeatures, covered)
+			continue
+		}
+		if liveDogfoodReusedHappyCoverage(feature, report.LiveHappyPathRuns) {
+			continue
+		}
+		if liveDogfoodHollowExempt(feature, paths) {
+			continue
+		}
+		reason := liveHappyRejectionReason(feature, proofs)
+		if reason == "" {
+			reason = liveDogfoodHappySkipReason(feature, report.Tests)
+		}
+		if reason == "" {
+			reason = liveDogfoodDryRunPassHollowReason(feature, report.Tests)
+		}
+		addHollowFeature(report, feature.Command, reason)
+	}
+	sort.Strings(report.HollowFeatures)
+	sort.Slice(report.ProofCoveredFeatures, func(i, j int) bool {
+		return report.ProofCoveredFeatures[i].Command < report.ProofCoveredFeatures[j].Command
+	})
+	report.CoverageHollow = len(report.HollowFeatures) > 0
+}
+
+// markLiveDogfoodCoverageUnchecked records that --research-dir was set but
+// research.json could not be loaded. A missing check must not look like a
+// pass: the verdict fails and the acceptance marker records the skip.
+func markLiveDogfoodCoverageUnchecked(report *LiveDogfoodReport, err error) {
+	reason := "novel-feature coverage skipped: " + err.Error()
+	report.ResearchLoadError = reason
+	report.NovelFeatureCoverageSkipped = true
+	report.NovelFeaturesChecked = nil
+	report.Tests = append(report.Tests, LiveDogfoodTestResult{
+		Command: "novel-feature-coverage",
+		Kind:    LiveDogfoodTestHappy,
+		Status:  LiveDogfoodStatusFail,
+		Reason:  reason,
+	})
+	refreshLiveDogfoodCoverageCounts(report)
+	report.Verdict = DogfoodVerdictFail
 }
 
 // isBrowserSessionAuthType reports whether the auth type relies on a captured
@@ -2136,7 +4489,7 @@ func isBrowserSessionAuthType(authType string) bool {
 	}
 }
 
-func writeLiveDogfoodAcceptance(opts LiveDogfoodOptions, report *LiveDogfoodReport) error {
+func writeLiveDogfoodAcceptance(opts LiveDogfoodOptions, report *LiveDogfoodReport, source SourceFingerprint) error {
 	// Identity (api_name/run_id) is recorded so `lock promote`'s cross-check
 	// in validatePhase5Marker can reject stale markers. Three sources, in
 	// order: the working-dir manifest (most authoritative — already merged
@@ -2156,19 +4509,21 @@ func writeLiveDogfoodAcceptance(opts LiveDogfoodOptions, report *LiveDogfoodRepo
 	// acceptance marker. The 401-cascade is a harness artifact, not a defect.
 	if report.Verdict == liveDogfoodVerdictCookieAuthNoSession {
 		skipMarker := Phase5GateMarker{
-			SchemaVersion: 1,
-			APIName:       apiName,
-			RunID:         runID,
-			Status:        "skip",
-			Level:         "none",
-			SkipReason:    phase5SkipReasonCookieAuthNoHarnessSession,
+			SchemaVersion:     1,
+			APIName:           apiName,
+			RunID:             runID,
+			Status:            "skip",
+			Level:             "none",
+			SkipReason:        phase5SkipReasonCookieAuthNoHarnessSession,
+			SourceFingerprint: source.Digest,
+			SourceFiles:       source.Files,
 			AuthContext: Phase5AuthContext{
 				Type:                    authType,
 				BrowserSessionAvailable: false,
 			},
 		}
 		skipPath := filepath.Join(filepath.Dir(opts.WriteAcceptancePath), Phase5SkipFilename)
-		return writeLiveDogfoodMarkerFile(skipPath, skipMarker)
+		return writeLiveDogfoodAcceptanceAndMirror(opts, skipPath, skipMarker)
 	}
 
 	status := "pass"
@@ -2179,22 +4534,69 @@ func writeLiveDogfoodAcceptance(opts LiveDogfoodOptions, report *LiveDogfoodRepo
 	}
 
 	marker := Phase5GateMarker{
-		SchemaVersion: 1,
-		APIName:       apiName,
-		RunID:         runID,
-		Status:        status,
-		Level:         report.Level,
-		MatrixSize:    report.MatrixSize,
-		TestsPassed:   report.Passed,
-		TestsSkipped:  report.Skipped,
-		TestsFailed:   report.Failed,
+		SchemaVersion:               1,
+		APIName:                     apiName,
+		RunID:                       runID,
+		Status:                      status,
+		Level:                       report.Level,
+		MatrixSize:                  report.MatrixSize,
+		TestsPassed:                 report.Passed,
+		TestsSkipped:                report.Skipped,
+		TestsUnverified:             report.Unverified,
+		TestsFailed:                 report.Failed,
+		CoverageHollow:              report.CoverageHollow,
+		HollowFeatures:              append([]string(nil), report.HollowFeatures...),
+		NovelFeaturesChecked:        report.NovelFeaturesChecked,
+		NovelFeatureCoverageSkipped: report.NovelFeatureCoverageSkipped,
+		HollowReasons:               maps.Clone(report.HollowReasons),
+		ProofCoveredFeatures:        append([]ProofCoveredFeature(nil), report.ProofCoveredFeatures...),
+		LiveHappyPathRuns:           append([]LiveHappyPathRun(nil), report.LiveHappyPathRuns...),
+		SourceFingerprint:           source.Digest,
+		SourceFiles:                 source.Files,
 		AuthContext: Phase5AuthContext{
 			Type:            authType,
 			APIKeyAvailable: opts.AuthEnv != "" && os.Getenv(opts.AuthEnv) != "",
 		},
 		FailureSummary: failureSummary,
 	}
-	return writeLiveDogfoodMarkerFile(opts.WriteAcceptancePath, marker)
+	return writeLiveDogfoodAcceptanceAndMirror(opts, opts.WriteAcceptancePath, marker)
+}
+
+func writeLiveDogfoodAcceptanceAndMirror(opts LiveDogfoodOptions, path string, marker Phase5GateMarker) error {
+	if err := writeLiveDogfoodMarkerFile(path, marker); err != nil {
+		return err
+	}
+	if err := mirrorLiveDogfoodAcceptanceToRunstate(opts, path, marker); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not mirror phase5 marker into runstate proofs: %v\n", err)
+	}
+	return nil
+}
+
+func mirrorLiveDogfoodAcceptanceToRunstate(opts LiveDogfoodOptions, path string, marker Phase5GateMarker) error {
+	if strings.TrimSpace(opts.CLIDir) == "" || strings.TrimSpace(path) == "" {
+		return nil
+	}
+	state, err := FindStateByWorkingDir(opts.CLIDir)
+	if err != nil || state == nil || strings.TrimSpace(state.RunID) == "" {
+		return nil
+	}
+	dest := filepath.Join(state.ProofsDir(), filepath.Base(path))
+	if sameResolvedPath(path, dest) {
+		return nil
+	}
+	if err := writeLiveDogfoodMarkerFile(dest, marker); err != nil {
+		return err
+	}
+	return copyProofFiles(filepath.Dir(path), state.ProofsDir(), marker.ProofCoveredFeatures)
+}
+
+func sameResolvedPath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
 }
 
 func writeLiveDogfoodMarkerFile(path string, marker Phase5GateMarker) error {
@@ -2293,6 +4695,53 @@ func classifyLiveDogfoodFailure(t LiveDogfoodTestResult) string {
 		return "exit_nonzero"
 	}
 	return "other"
+}
+
+// happy_path and json_fidelity share one declared-success set with verify so
+// both gates honor the same typed-exit contract. Declared non-zero codes
+// count as coverage only when they carry a structured outcome, not an error.
+func liveDogfoodSuccessExitCodes(command liveDogfoodCommand) map[int]bool {
+	if command.Annotations != nil {
+		if raw := strings.TrimSpace(command.Annotations[typedExitCodesAnnotation]); raw != "" {
+			if codes, ok := parseTypedExitCodesAnnotation(raw); ok {
+				codes[0] = true
+				return codes
+			}
+		}
+	}
+	if codes, ok := parseExitCodesFromHelp(command.Help); ok {
+		codes[0] = true
+		return codes
+	}
+	return map[int]bool{0: true}
+}
+
+func liveDogfoodDeclaredNonzeroExitReason(exitCode int) string {
+	return fmt.Sprintf("declared non-zero exit %d", exitCode)
+}
+
+func liveDogfoodStructuredOutcome(run liveDogfoodRun) bool {
+	if run.stdoutJSONCheck {
+		return run.stdoutJSONValid && run.stdoutStructuredOutcome
+	}
+	return liveDogfoodStructuredOutcomeData([]byte(run.stdout))
+}
+
+func liveDogfoodStructuredOutcomeData(data []byte) bool {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(data, &body); err != nil || len(body) == 0 {
+		return false
+	}
+	if len(body["error"]) != 0 || string(body["success"]) == "false" {
+		return false
+	}
+	if result, ok := body["results"]; ok {
+		body = nil
+		if err := json.Unmarshal(result, &body); err != nil || len(body) == 0 {
+			return false
+		}
+	}
+	return len(body["error"]) == 0 && string(body["success"]) != "false"
 }
 
 // resolveLiveDogfoodAcceptanceIdentity finds the marker's api_name, run_id,

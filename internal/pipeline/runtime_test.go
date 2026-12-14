@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	apispec "github.com/mvanhorn/cli-printing-press/v4/internal/spec"
@@ -125,7 +126,7 @@ func TestRunBrowserSessionProofTestRequiresValidDoctorProof(t *testing.T) {
 	result := runBrowserSessionProofTest(binary, apispec.AuthConfig{
 		RequiresBrowserSession:       true,
 		BrowserSessionValidationPath: "/api/items",
-	})
+	}, nil)
 
 	assert.Equal(t, 0, result.Score)
 	assert.False(t, result.Execute)
@@ -138,7 +139,7 @@ func TestRunBrowserSessionProofTestPassesValidDoctorProof(t *testing.T) {
 	result := runBrowserSessionProofTest(binary, apispec.AuthConfig{
 		RequiresBrowserSession:       true,
 		BrowserSessionValidationPath: "/api/items",
-	})
+	}, nil)
 
 	assert.Equal(t, 3, result.Score)
 	assert.True(t, result.Execute)
@@ -168,7 +169,7 @@ func TestRunBrowserSessionProofTestPropagatesVerifyEnv(t *testing.T) {
 	result := runBrowserSessionProofTest(binary, apispec.AuthConfig{
 		RequiresBrowserSession:       true,
 		BrowserSessionValidationPath: "/api/items",
-	})
+	}, nil)
 
 	assert.Equal(t, 3, result.Score)
 	assert.True(t, result.Execute)
@@ -179,7 +180,7 @@ func TestRunCommandTestsExecutesMockReadCommands(t *testing.T) {
 	binary := buildCommandProbeBinary(t)
 	cmd := discoveredCommand{Name: "items", Kind: "read"}
 
-	result := runCommandTests(binary, cmd, "mock", os.Environ())
+	result := runCommandTests(binary, cmd, "mock", os.Environ(), false, true)
 	assert.True(t, result.Help)
 	assert.True(t, result.DryRun)
 	assert.False(t, result.Execute)
@@ -196,7 +197,7 @@ func TestRunCommandTestsUsesHappyArgsAnnotation(t *testing.T) {
 		},
 	}
 
-	result := runCommandTests(binary, cmd, "mock", os.Environ())
+	result := runCommandTests(binary, cmd, "mock", os.Environ(), false, true)
 
 	assert.True(t, result.Help)
 	assert.True(t, result.DryRun)
@@ -204,11 +205,37 @@ func TestRunCommandTestsUsesHappyArgsAnnotation(t *testing.T) {
 	assert.Equal(t, 3, result.Score)
 }
 
+func TestRunCommandTestsUsesSafeHappyArgsArgv(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "argv.log")
+	binary := buildRuntimeArgProbeBinary(t)
+	env := append(os.Environ(), "PP_PROBE_LOG="+logPath)
+	cmd := discoveredCommand{
+		Name: "whereabouts",
+		Kind: "read",
+		Args: []string{"-122.1"},
+		Annotations: map[string]string{
+			happyArgsAnnotation: "<longitude>=-122.1;--west=-122.1;--csv=true",
+		},
+	}
+
+	result := runCommandTests(binary, cmd, "mock", env, false, true)
+
+	assert.True(t, result.Help)
+	assert.True(t, result.DryRun)
+	assert.True(t, result.Execute)
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "whereabouts --west=-122.1 --csv=true --dry-run -- -122.1")
+	assert.Contains(t, string(data), "whereabouts --west=-122.1 --csv=true -- -122.1")
+	assert.NotContains(t, string(data), "--json")
+}
+
 func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 	t.Run("fails when sync creates tables but stores no rows", func(t *testing.T) {
 		binary := buildDataPipelineProbeBinary(t, 0)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.False(t, pass)
 		assert.Contains(t, detail, "1 domain tables created but 0 rows after sync")
@@ -216,8 +243,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("fails when nested mock sync stores fewer rows than served", func(t *testing.T) {
 		binary := buildDataPipelineProbeBinary(t, 1)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.False(t, pass)
 		assert.Contains(t, detail, "items has 1 rows after sync, expected at least 2")
@@ -225,8 +253,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("passes when sync stores rows", func(t *testing.T) {
 		binary := buildDataPipelineProbeBinary(t, 2)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.True(t, pass)
 		assert.Contains(t, detail, "items has 2 rows")
@@ -234,8 +263,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("falls back when sync rejects full flag", func(t *testing.T) {
 		binary := buildNoFullSyncDataPipelineProbeBinary(t, 2)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.True(t, pass)
 		assert.Contains(t, detail, "items has 2 rows")
@@ -243,8 +273,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("reports unknown sync flag distinctly", func(t *testing.T) {
 		binary := buildUnknownFlagSyncDataPipelineProbeBinary(t)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.False(t, pass)
 		assert.Equal(t, "FAIL: sync rejected flag --full", detail)
@@ -263,8 +294,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("passes when an auxiliary table is empty before populated data table", func(t *testing.T) {
 		binary := buildAuxiliaryFirstDataPipelineProbeBinary(t, 0, 2)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.True(t, pass)
 		assert.Contains(t, detail, "items has 2 rows")
@@ -272,8 +304,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("passes when an auxiliary table has fewer rows before populated data table", func(t *testing.T) {
 		binary := buildAuxiliaryFirstDataPipelineProbeBinary(t, 1, 2)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.True(t, pass)
 		assert.Contains(t, detail, "items has 2 rows")
@@ -281,8 +314,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("fails when only an auxiliary table satisfies expected rows", func(t *testing.T) {
 		binary := buildAuxiliaryFirstDataPipelineProbeBinary(t, 3, 0)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.False(t, pass)
 		assert.Contains(t, detail, "items has 0 rows")
@@ -290,8 +324,9 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("warns when sync command is absent", func(t *testing.T) {
 		binary := buildNoSyncDataPipelineProbeBinary(t)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.True(t, pass)
 		assert.Equal(t, "WARN: no sync command — data-pipeline check skipped", detail)
@@ -299,12 +334,23 @@ func TestRunDataPipelineTestMockModeRequiresRows(t *testing.T) {
 
 	t.Run("fails when sync command exists but crashes", func(t *testing.T) {
 		binary := buildFailingSyncDataPipelineProbeBinary(t)
+		dir := seedRunnableSyncProbeCLI(t, "items")
 
-		pass, detail := runDataPipelineTest(binary, "", "mock", os.Environ, 2)
+		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
 
 		assert.False(t, pass)
 		assert.Equal(t, "FAIL: sync crashed", detail)
 	})
+}
+
+func TestRunDataPipelineTestBoundsLiveSync(t *testing.T) {
+	binary := buildLiveBoundedSyncProbeBinary(t)
+	dir := seedRunnableSyncProbeCLI(t, "repos", "issues")
+
+	pass, detail := runDataPipelineTest(binary, dir, "live", os.Environ, 1)
+
+	assert.True(t, pass)
+	assert.Contains(t, detail, "items has 1 rows")
 }
 
 func TestUnknownSyncFlagIgnoresEmptyFlagName(t *testing.T) {
@@ -349,16 +395,18 @@ func TestRunDataPipelineTestSkipsUnsyncableCLIs(t *testing.T) {
 		assert.Contains(t, detail, "items has 2 rows")
 	})
 
-	t.Run("mock mode skips row requirement for stores without syncable resources", func(t *testing.T) {
+	t.Run("passes when no syncable resources are declared", func(t *testing.T) {
 		dir := seedDataPipelineCLIDir(t, true)
-		require.NoError(t, WriteCLIManifest(dir, CLIManifest{SpecFormat: "browser-sniff"}))
+		require.NoError(t, WriteCLIManifest(dir, CLIManifest{SpecFormat: "openapi3"}))
 		seedDataPipelineStore(t, dir, false)
-		binary := buildDataPipelineProbeBinary(t, 0)
+		binary := buildFailingSyncDataPipelineProbeBinary(t)
 
-		pass, detail := runDataPipelineTest(binary, dir, "mock", os.Environ, 2)
+		for _, mode := range []string{"mock", "live"} {
+			pass, detail := runDataPipelineTest(binary, dir, mode, os.Environ, 2)
 
-		assert.True(t, pass)
-		assert.Equal(t, "PASS: 1 domain tables created (mock mode; no syncable resources declared)", detail)
+			assert.True(t, pass, "%s: %s", mode, detail)
+			assert.Equal(t, dataPipelineNoSyncableResourcesDetail, detail)
+		}
 	})
 
 	t.Run("mock mode skips graphql sync data pipeline", func(t *testing.T) {
@@ -513,7 +561,7 @@ paths:
 	assert.Len(t, body, 1)
 }
 
-func TestDetectNestedDataEnvelopeFixturesSortsHTTPMethods(t *testing.T) {
+func TestDetectResponseFixturesKeepsEachMethod(t *testing.T) {
 	spec := []byte(`openapi: 3.0.0
 info:
   title: Method Order API
@@ -556,8 +604,13 @@ paths:
 
 	fixtures := detectNestedDataEnvelopeFixtures(spec)
 
-	require.Contains(t, fixtures, "/items")
-	assert.Equal(t, "items", fixtures["/items"].ArrayKey)
+	getKey := responseFixtureKey{Method: http.MethodGet, Path: "/items"}
+	patchKey := responseFixtureKey{Method: http.MethodPatch, Path: "/items"}
+	require.Contains(t, fixtures, getKey)
+	require.Contains(t, fixtures, patchKey)
+	assert.Equal(t, responseFixtureNestedDataObject, fixtures[getKey].Kind)
+	assert.Equal(t, "items", fixtures[getKey].ArrayKey)
+	assert.Equal(t, "results", fixtures[patchKey].ArrayKey)
 }
 
 func TestRunCommandTestsWithoutHappyArgsKeepsGenericFailure(t *testing.T) {
@@ -568,7 +621,7 @@ func TestRunCommandTestsWithoutHappyArgsKeepsGenericFailure(t *testing.T) {
 		Args: []string{"mock-value"},
 	}
 
-	result := runCommandTests(binary, cmd, "mock", os.Environ())
+	result := runCommandTests(binary, cmd, "mock", os.Environ(), false, true)
 
 	assert.True(t, result.Help)
 	assert.False(t, result.DryRun)
@@ -735,6 +788,48 @@ func main() {
 	return binaryPath
 }
 
+func buildRuntimeArgProbeBinary(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.go")
+	writeTestFile(t, mainFile, `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func main() {
+	args := os.Args[1:]
+	if logPath := os.Getenv("PP_PROBE_LOG"); logPath != "" {
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err == nil {
+			_, _ = f.WriteString(strings.Join(args, " ") + "\n")
+			_ = f.Close()
+		}
+	}
+	if len(args) == 2 && args[0] == "whereabouts" && args[1] == "--help" {
+		return
+	}
+	if len(args) == 1 && args[0] == "whereabouts" {
+		fmt.Fprintln(os.Stderr, "required flag(s) \"west\" not set")
+		os.Exit(1)
+	}
+	if len(args) > 0 && args[0] == "whereabouts" {
+		return
+	}
+	os.Exit(1)
+}
+`)
+	binaryPath := filepath.Join(dir, "test-cli")
+	buildCmd := exec.Command("go", "build", "-o", binaryPath, mainFile)
+	out, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "building test binary: %s", string(out))
+	return binaryPath
+}
+
 func buildDataPipelineProbeBinary(t *testing.T, rowCount int) string {
 	t.Helper()
 
@@ -796,6 +891,90 @@ func dbArg(args []string) string {
 `, rowCount))
 	binaryPath := filepath.Join(dir, "test-cli")
 	buildCmd := exec.Command("go", "build", "-o", binaryPath, mainFile)
+	out, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "building test binary: %s", string(out))
+	return binaryPath
+}
+
+func buildLiveBoundedSyncProbeBinary(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.go")
+	writeTestFile(t, mainFile, `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "sync":
+		if !hasFlagValue(args[1:], "--max-pages", "1") {
+			fmt.Fprintln(os.Stderr, "live sync probe requires --max-pages 1")
+			os.Exit(1)
+		}
+		if !hasFlagValue(args[1:], "--resources", "repos") {
+			fmt.Fprintln(os.Stderr, "live sync probe requires --resources repos")
+			os.Exit(1)
+		}
+		dbPath := dbArg(args[1:])
+		if dbPath == "" {
+			os.Exit(1)
+		}
+		if err := os.WriteFile(dbPath+".marker", []byte(dbPath), 0o644); err != nil {
+			os.Exit(1)
+		}
+		return
+	case "sql":
+		dbPath := dbArg(args[1:])
+		if dbPath == "" {
+			os.Exit(1)
+		}
+		usedDB, err := os.ReadFile(dbPath + ".marker")
+		if err != nil || string(usedDB) != dbPath {
+			os.Exit(1)
+		}
+		query := args[len(args)-1]
+		if strings.Contains(query, "sqlite_master") {
+			fmt.Println("items")
+			return
+		}
+		if strings.Contains(query, "count(*)") {
+			fmt.Println(1)
+			return
+		}
+	}
+	os.Exit(1)
+}
+
+func hasFlagValue(args []string, flag, want string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == want {
+			return true
+		}
+	}
+	return false
+}
+
+func dbArg(args []string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--db" {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+`)
+	binaryPath := filepath.Join(dir, "test-cli")
+	buildCmd := exec.Command("go", "build", "-o", "./test-cli", mainFile)
+	buildCmd.Dir = dir
 	out, err := buildCmd.CombinedOutput()
 	require.NoError(t, err, "building test binary: %s", string(out))
 	return binaryPath
@@ -954,6 +1133,30 @@ func defaultSyncResources() []string {
 `
 	}
 	writeTestFile(t, filepath.Join(storeDir, "store.go"), content)
+}
+
+// seedRunnableSyncProbeCLI is a printed-CLI tree whose sync command, store,
+// and declared resources let the data-pipeline probe run a scoped sync.
+func seedRunnableSyncProbeCLI(t *testing.T, resources ...string) string {
+	t.Helper()
+
+	dir := seedDataPipelineCLIDir(t, true)
+	require.NoError(t, WriteCLIManifest(dir, CLIManifest{SpecFormat: "openapi3"}))
+	seedDataPipelineStore(t, dir, false)
+	writeDefaultSyncResources(t, dir, resources...)
+	return dir
+}
+
+func writeDefaultSyncResources(t *testing.T, dir string, resources ...string) {
+	t.Helper()
+
+	var body strings.Builder
+	body.WriteString("package cli\n\nfunc defaultSyncResources() []string {\n\treturn []string{\n")
+	for _, resource := range resources {
+		fmt.Fprintf(&body, "\t\t%q,\n", resource)
+	}
+	body.WriteString("\t}\n}\n")
+	writeTestFile(t, filepath.Join(dir, "internal", "cli", "sync.go"), body.String())
 }
 
 func buildAuxiliaryFirstDataPipelineProbeBinary(t *testing.T, settingsRows, itemRows int) string {
@@ -1122,7 +1325,7 @@ func main() {
 	out, err := buildCmd.CombinedOutput()
 	require.NoError(t, err, "building test binary: %s", string(out))
 
-	commands := discoverCommands(dir, binaryPath)
+	commands := discoverCommands(dir, binaryPath, nil)
 
 	// Should use help output: iecon-items-440 (not camelToKebab's iecon-items440).
 	assert.Len(t, commands, 2)
@@ -1145,7 +1348,7 @@ func initRoot() {
 `)
 
 	// Pass a non-existent binary path — should fall back to source parsing.
-	commands := discoverCommands(dir, "/nonexistent/binary")
+	commands := discoverCommands(dir, "/nonexistent/binary", nil)
 
 	assert.Len(t, commands, 2)
 	names := make([]string, len(commands))
@@ -1165,7 +1368,7 @@ func initRoot() {
 }
 `)
 
-	commands := discoverCommands(dir, "")
+	commands := discoverCommands(dir, "", nil)
 	assert.Len(t, commands, 1)
 	assert.Equal(t, "users-list", commands[0].Name)
 }
@@ -1332,10 +1535,78 @@ func TestExtractPositionalPlaceholders(t *testing.T) {
 }
 
 func TestParseHappyArgsAnnotation(t *testing.T) {
-	got := parseHappyArgsAnnotation(" <person>= Alice ; --query= sunset ; --limit=10 ; invalid ; name=Bob ; --bad ")
+	got := parseHappyArgsAnnotation(" <person>= Alice ; --query= sunset ; --limit=10 ; invalid ; name=Bob ; empty= ; --dry-run ; --bad ")
 
-	assert.Equal(t, []string{"Alice"}, got.positionals)
-	assert.Equal(t, []string{"--query", "sunset", "--limit", "10"}, got.flags)
+	assert.Equal(t, []string{"Alice", "Bob"}, got.positionals)
+	assert.Equal(t, []string{"--query", "sunset", "--limit", "10", "--dry-run", "true", "--bad", "true"}, got.flags)
+
+	escaped := parseHappyArgsAnnotation(`<person>=vendor\;part;--query=foo\;bar`)
+	assert.Equal(t, []string{"vendor;part"}, escaped.positionals)
+	assert.Equal(t, []string{"--query", "foo;bar"}, escaped.flags)
+}
+
+func TestClassifyCommandKindUsesEndpointMutationAnnotations(t *testing.T) {
+	spec := &openAPISpec{Paths: []string{"/phone-numbers"}}
+
+	mutating := discoveredCommand{
+		Name: "create-phone-number",
+		Annotations: map[string]string{
+			endpointMethodAnnotation: "POST",
+		},
+	}
+	classifyCommandKind(&mutating, spec)
+	assert.Equal(t, "write", mutating.Kind)
+
+	readOnlyPost := discoveredCommand{
+		Name: "lookup",
+		Annotations: map[string]string{
+			endpointMethodAnnotation: "POST",
+			mcpReadOnlyAnnotation:    "true",
+		},
+	}
+	classifyCommandKind(&readOnlyPost, spec)
+	assert.Equal(t, "read", readOnlyPost.Kind)
+}
+
+func TestDryRunProbeEnvSetsVerifyOnlyForLive(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "PRINTING_PRESS_VERIFY=", "KEEP=1"}
+
+	assert.Equal(t, base, dryRunProbeEnv("mock", base))
+
+	live := dryRunProbeEnv("live", base)
+	assert.Equal(t, []string{"PATH=/usr/bin", "KEEP=1", "PRINTING_PRESS_VERIFY=1"}, live)
+	assert.Equal(t, []string{"PATH=/usr/bin", "PRINTING_PRESS_VERIFY=", "KEEP=1"}, base, "live probe must not mutate the execute env")
+}
+
+func TestRunCommandTestsSkipsLiveWriteExecuteUnlessAllowed(t *testing.T) {
+	binary := buildHappyArgsProbeBinary(t)
+	logFile := filepath.Join(t.TempDir(), "probe.log")
+	env := append(os.Environ(), "PP_PROBE_LOG="+logFile)
+	cmd := discoveredCommand{
+		Name: "whereabouts",
+		Kind: "write",
+		Annotations: map[string]string{
+			happyArgsAnnotation: "<person>=Alice;--query=sunset",
+		},
+	}
+
+	result := runCommandTests(binary, cmd, "live", env, false, true)
+	require.True(t, result.Execute, "live write execute is treated as skipped/pass")
+	assert.Equal(t, 3, result.Score)
+	assert.NotContains(t, readProbeLog(t, logFile), "whereabouts Alice --query sunset --json")
+
+	require.NoError(t, os.Remove(logFile))
+	result = runCommandTests(binary, cmd, "live", env, true, true)
+	require.True(t, result.Execute)
+	assert.Equal(t, 3, result.Score)
+	assert.Contains(t, readProbeLog(t, logFile), "whereabouts Alice --query sunset --json")
+}
+
+func readProbeLog(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return string(data)
 }
 
 func TestMergeHappyPositionalsOverlaysInOrder(t *testing.T) {
@@ -1353,6 +1624,33 @@ func TestMergeHappyFlagsOverlaysByFlagName(t *testing.T) {
 	assert.Equal(t,
 		[]string{"--query", "sunset", "--limit", "10"},
 		mergeHappyFlags([]string{"--query", "mock-query"}, []string{"--query", "sunset", "--limit", "10"}),
+	)
+}
+
+func TestAppendRuntimeFlagArgsUsesEqualsForNegativeNumericValues(t *testing.T) {
+	assert.Equal(t,
+		[]string{"map", "--west=-122.1", "--east", "140.9"},
+		appendRuntimeFlagArgs([]string{"map"}, []string{"--west", "-122.1", "--east", "140.9"}),
+	)
+}
+
+func TestBuildRuntimeTestArgsUsesEqualsForBareBooleanHappyFlags(t *testing.T) {
+	happy := parseHappyArgsAnnotation("<item>=example-id;--dry-run")
+
+	assert.Equal(t,
+		[]string{"create", "example-id", "--dry-run=true", "--json"},
+		buildRuntimeTestArgs("create", happy.positionals, happy.flags, "--json"),
+	)
+}
+
+func TestBuildRuntimeTestArgsProtectsNegativeNumericPositionals(t *testing.T) {
+	assert.Equal(t,
+		[]string{"map", "--json", "--", "-122.1", "140.9"},
+		buildRuntimeTestArgs("map", []string{"-122.1", "140.9"}, nil, "--json"),
+	)
+	assert.Equal(t,
+		[]string{"map", "140.9", "--limit", "1"},
+		buildRuntimeTestArgs("map", []string{"140.9"}, []string{"--limit", "1"}),
 	)
 }
 
@@ -1444,7 +1742,7 @@ Usage:
 Examples:
   fixture-pp-cli open recipes-1`)
 	cmd := &discoveredCommand{Name: "open"}
-	assert.True(t, helpScanIndicatesSideEffect(binaryPath, cmd),
+	assert.True(t, helpScanIndicatesSideEffect(binaryPath, cmd, nil),
 		"help text mentioning 'browser' should be classified as side-effecting")
 }
 
@@ -1457,7 +1755,7 @@ Usage:
 Examples:
   fixture-pp-cli list --json`)
 	cmd := &discoveredCommand{Name: "list"}
-	assert.False(t, helpScanIndicatesSideEffect(binaryPath, cmd),
+	assert.False(t, helpScanIndicatesSideEffect(binaryPath, cmd, nil),
 		"benign help text should not be classified as side-effecting")
 }
 
@@ -1812,7 +2110,7 @@ func TestRequiredFlagsRegex(t *testing.T) {
 
 func TestInferRequiredFlags_UnknownBinaryReturnsNil(t *testing.T) {
 	// Probing a non-existent binary should return nil cleanly, not panic or hang.
-	result := inferRequiredFlags("/nonexistent/binary/path", "somecmd")
+	result := inferRequiredFlags("/nonexistent/binary/path", "somecmd", nil)
 	assert.Nil(t, result)
 }
 
@@ -2029,13 +2327,19 @@ func Load() *Config {
 	if v := os.Getenv("SHOPIFY_BASE_URL"); v != "" {
 		cfg.BaseURL = v
 	}
+	if v := cliutil.EnvOverride("SHOPIFY_CA_CERT"); v != "" {
+		cfg.CACert = v
+	}
+	if v := cliutil.EnvOverride("SHOPIFY_TLS_SERVER_NAME"); v != "" {
+		cfg.ServerName = v
+	}
 	if cfg.TemplateVars == nil {
 		cfg.TemplateVars = map[string]string{}
 	}
-	if v := os.Getenv("SHOPIFY_SHOP"); v != "" {
+	if v := cliutil.EnvOverride("SHOPIFY_SHOP"); v != "" {
 		cfg.TemplateVars["shop"] = v
 	}
-	if v := os.Getenv("SHOPIFY_API_VERSION"); v != "" {
+	if v := cliutil.EnvOverride("SHOPIFY_API_VERSION"); v != "" {
 		cfg.TemplateVars["api_version"] = v
 	}
 	return cfg
@@ -2050,4 +2354,33 @@ func Load() *Config {
 	gotTemplate := discoverCLITemplateVarEnvs(dir)
 	assert.ElementsMatch(t, []string{"SHOPIFY_SHOP", "SHOPIFY_API_VERSION"}, gotTemplate,
 		"discoverCLITemplateVarEnvs must return the template-var env names so mock mode can inject placeholder values")
+}
+
+func TestVerifyEnvPrefixUsesManifestAPIName(t *testing.T) {
+	t.Run("manifest wins over the folder name", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "renamed-copy")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, WriteCLIManifest(dir, CLIManifest{APIName: "petstore", CLIName: "petstore-pp-cli"}))
+		assert.Equal(t, "PETSTORE", verifyEnvPrefix(dir))
+	})
+
+	t.Run("hyphenated API name matches the generated config", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "anything")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, WriteCLIManifest(dir, CLIManifest{APIName: "cal-com", CLIName: "cal-com-pp-cli"}))
+		assert.Equal(t, "CAL_COM", verifyEnvPrefix(dir))
+	})
+
+	t.Run("no manifest falls back to the folder name", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "petstore-pp-cli")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		assert.Equal(t, "PETSTORE", verifyEnvPrefix(dir))
+	})
+
+	t.Run("manifest without an API name falls back to the folder name", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "my-api")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, WriteCLIManifest(dir, CLIManifest{CLIName: "other-pp-cli"}))
+		assert.Equal(t, "MY_API", verifyEnvPrefix(dir))
+	})
 }

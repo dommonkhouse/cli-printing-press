@@ -6,22 +6,26 @@ toolchain {{goToolchainVersion}}
 
 require (
 {{- if .UsesBrowserHTTPTransport}}
-	github.com/enetx/surf v1.0.199
+	github.com/refraction-networking/utls v1.8.2
+{{- end}}
+{{- if .UsesBrowserHTTP3Transport}}
+	github.com/quic-go/quic-go v0.60.0
 {{- end}}
 {{- if eq .Auth.Subtype "auth0_spa_in_memory"}}
 	github.com/chromedp/cdproto v0.0.0-20260321001828-e3e3800016bc
 	github.com/chromedp/chromedp v0.15.1
 {{- end}}
+{{- if eq .Auth.Subtype "google_service_account"}}
+	golang.org/x/oauth2 v0.36.0
+{{- end}}
 {{- if or (eq .Auth.Type "cookie") (eq .Auth.Type "composed") .Streaming.Enabled}}
-	github.com/gorilla/websocket v1.5.3
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // fixed GO-2026-6278; v1.5.3 tag is still affected
 {{- end}}
 	github.com/spf13/cobra v1.9.1
 	github.com/spf13/pflag v1.0.6
-{{- if .HasHTMLExtraction}}
-	golang.org/x/net v0.55.0
-{{- end}}
-{{- if eq .Config.Format "toml"}}
 	github.com/pelletier/go-toml/v2 v2.2.4
+{{- if or .HasHTMLExtraction (and .UsesBrowserHTTPTransport (not .UsesBrowserHTTP3Transport))}}
+	golang.org/x/net v0.60.0
 {{- end}}
 )
 
@@ -30,19 +34,39 @@ require modernc.org/sqlite v1.37.0
 {{- end}}
 
 {{- if .VisionSet.MCP}}
-require github.com/mark3labs/mcp-go v0.47.0
+require github.com/mark3labs/mcp-go v0.57.0
 {{- end}}
 
-// Floor x/sys above the vulnerable v0.31.0. It is pulled only transitively
-// (modernc.org/sqlite, golang.org/x/net, ...), so MVS needs this explicit
-// floor; tidy drops it for CLIs that pull no x/sys at all.
-require golang.org/x/sys v0.46.0 // indirect
+{{- if .HasAuthCommand}}
+
+// x/sys is a DIRECT dependency for token-bearing bundles. The read-time
+// credentials guard imports golang.org/x/sys/unix on non-Windows
+// (creds_perms_unix.go; darwin's syscall package has no Openat) and
+// golang.org/x/sys/windows on Windows. darwin_acl_darwin.go also imports
+// golang.org/x/sys/unix. Emitted as a direct require (no // indirect) so a
+// freshly generated bundle's go.mod is correct out of the box, WITHOUT a
+// manual `go mod tidy`. The version matches the transitive floor below so a
+// single x/sys version is pinned. `go mod tidy` on linux/darwin keeps the
+// require direct because a unix import is compiled there; tidy on Windows
+// keeps it direct because of the windows import.
+require golang.org/x/sys v0.46.0
+{{- else}}
+
+// x/sys is a DIRECT dependency even without auth: filelock_windows.go
+// imports golang.org/x/sys/windows, and darwin_acl_darwin.go imports
+// golang.org/x/sys/unix. Emitted as a direct require (no // indirect) so a
+// Windows or darwin cross-compile of a freshly generated bundle succeeds
+// without a manual `go mod tidy`. The version matches the transitive floor.
+// NOTE (go mod tidy GOOS caveat): both imports are build-tagged, so tidy
+// under GOOS=linux re-marks this // indirect when auth is absent; under
+// GOOS=windows or GOOS=darwin it stays direct.
+require golang.org/x/sys v0.46.0
+{{- end}}
 {{- if .UsesBrowserHTTPTransport}}
 
-// Floor the HTTP/3 transitive deps pulled in only via github.com/enetx/surf
-// above their vulnerable versions (osv flags module presence; govulncheck
-// reachability = 0 for these REST CLIs). Emitted only when the surf transport
-// is present, so MVS keeps the floor; tidy drops it for CLIs without surf.
-require golang.org/x/crypto v0.53.0 // indirect
-require github.com/quic-go/quic-go v0.60.0 // indirect
+// Floor x/crypto, pulled in only transitively via the Chrome TLS stack, above
+// its vulnerable versions (osv flags module presence; govulncheck reachability
+// = 0 for these REST CLIs). Emitted only when the Chrome transport is present,
+// so MVS keeps the floor; tidy drops it for CLIs without it.
+require golang.org/x/crypto v0.56.0 // indirect
 {{- end}}

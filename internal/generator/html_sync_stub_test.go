@@ -45,7 +45,7 @@ func TestGenerateHTMLMajoritySyncOmittedWhenOnlyPageModeCandidates(t *testing.T)
 				},
 			},
 		},
-		"api": {
+		"typed_api": {
 			Description: "Typed API data",
 			Endpoints: map[string]spec.Endpoint{
 				"status": {
@@ -164,7 +164,7 @@ func TestHTMLSyncStubFallbackUsesInclusiveThreshold(t *testing.T) {
 				"seven": htmlPageEndpoint("/pages/{id}/seven", "Page seven", "object"),
 			},
 		},
-		"api": {
+		"typed_api": {
 			Description: "JSON API",
 			Endpoints: map[string]spec.Endpoint{
 				"one":   {Method: "GET", Path: "/api/one", Description: "API one", Response: spec.ResponseDef{Type: "object"}},
@@ -178,7 +178,7 @@ func TestHTMLSyncStubFallbackUsesInclusiveThreshold(t *testing.T) {
 	assert.True(t, gen.shouldEmitHTMLSyncStub())
 }
 
-func TestGenerateEmbeddedJSONHTMLMajorityKeepsGenericSync(t *testing.T) {
+func TestGenerateEmbeddedJSONHTMLMajorityOmitsGenericSync(t *testing.T) {
 	t.Parallel()
 
 	apiSpec := minimalSpec("embedded-json-majority")
@@ -191,7 +191,7 @@ func TestGenerateEmbeddedJSONHTMLMajorityKeepsGenericSync(t *testing.T) {
 				"archive": embeddedJSONHTMLEndpoint("/archive", "List archived pages", "array"),
 			},
 		},
-		"api": {
+		"typed_api": {
 			Description: "Typed API data",
 			Endpoints: map[string]spec.Endpoint{
 				"status": {
@@ -209,11 +209,7 @@ func TestGenerateEmbeddedJSONHTMLMajorityKeepsGenericSync(t *testing.T) {
 	gen.VisionSet = VisionTemplateSet{Store: true, Sync: true, MCP: true}
 	require.NoError(t, gen.Generate())
 
-	syncSrc := readGeneratedFile(t, outputDir, "internal", "cli", "sync.go")
-	helpersSrc := readGeneratedFile(t, outputDir, "internal", "cli", "helpers.go")
-
-	assert.Contains(t, syncSrc, "func syncResource(")
-	assert.Contains(t, helpersSrc, "func syncErrorJSON(")
+	assert.NoFileExists(t, filepath.Join(outputDir, "internal", "cli", "sync.go"))
 	runGoCommand(t, outputDir, "mod", "tidy")
 	runGoCommand(t, outputDir, "build", "./...")
 }

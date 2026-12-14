@@ -50,14 +50,21 @@ var regenmergeGeneratorOwnedDirs = map[string]struct{}{
 //
 // Steps in order:
 //  1. Per-file verdict switch — copy preserve-worthy files from snapshot
-//     into fresh; no-op on TEMPLATED-CLEAN / NEW-TEMPLATE-EMISSION;
+//     into fresh; overlay TEMPLATED-* drift/additions onto fresh so
+//     rewritten templated bodies land while hand-authored decls stay;
+//     no-op on TEMPLATED-CLEAN / NEW-TEMPLATE-EMISSION;
 //     leave PUBLISHED-ONLY-TEMPLATED files alone (fresh didn't emit them).
 //  2. Re-inject lost AddCommand calls into fresh-derived host files.
 //  3. Merge go.mod requires/replaces from snapshot into fresh's go.mod via
 //     renderMergedGoMod (preserves hand-added deps for novel packages).
 //  4. Sweep snapshot for non-classified files (README.md, Makefile, etc.)
 //     under non-generator-owned directories and copy any that don't exist
-//     in fresh.
+//     in fresh. Markerless files under generator-owned internal directories
+//     are preserved too: they are hand-authored standalone files, not stale
+//     template emissions.
+//  5. Copy `.git` and `.gitmodules` from snapshot into fresh. Walks skip
+//     `.git`, and CopyDir drops git plumbing, so force-regen would otherwise
+//     emit a tree with no history. Symlinked git metadata is refused.
 //
 // Symlinks at any preserve path or sweep path are refused — the caller is
 // expected to have validated the snapshot/fresh directory shape upstream.
@@ -66,10 +73,14 @@ var regenmergeGeneratorOwnedDirs = map[string]struct{}{
 // preserved; TEMPLATED-WITH-ADDITIONS, TEMPLATED-BODY-DRIFT, and
 // TEMPLATED-VALUE-DRIFT files are left as fresh emitted them unless the file
 // is a generated editable hook whose whole purpose is to carry agent-authored
-// additions. Lost AddCommand re-injection is skipped. The non-classified file
-// sweep and go.mod merge still run because both are spec-orthogonal — non-Go
-// files and go.mod require additions are valid preservation targets even when
-// the fresh spec differs from the snapshot's.
+// additions. Leaving Applied unset on those skips is what distinguishes a
+// dropped hand-edit from a same-spec preserve.
+// Lost AddCommand re-injection still runs when its constructor is
+// preserved in the merged novel files. The non-classified file
+// sweep, go.mod merge, and git-metadata copy still run because they are
+// spec-orthogonal — non-Go files, go.mod require additions, and history
+// are valid preservation targets even when the fresh spec differs from
+// the snapshot's.
 func MergeIntoFreshTree(snapshotDir, freshDir string, report *MergeReport, opts Options) error {
 	if report == nil {
 		return errors.New("nil report")
@@ -80,42 +91,82 @@ func MergeIntoFreshTree(snapshotDir, freshDir string, report *MergeReport, opts 
 	if _, err := os.Stat(freshDir); err != nil {
 		return fmt.Errorf("fresh dir %s: %w", freshDir, err)
 	}
+	if !opts.AllowDeclConflicts {
+		var blocking []FileClassification
+		for _, fc := range report.Files {
+			if fc.BothSides == nil || len(fc.BothSides.Conflicts) == 0 {
+				continue
+			}
+			if !shouldPreserveFromSnapshot(fc, snapshotDir, freshDir, opts) {
+				continue
+			}
+			blocking = append(blocking, fc)
+		}
+		if err := declConflictRefusal(blocking); err != nil {
+			return err
+		}
+	}
 
 	for i := range report.Files {
 		fc := &report.Files[i]
 		switch fc.Verdict {
-		case VerdictTemplatedClean, VerdictNewTemplateEmission, VerdictPublishedOnlyTemplated:
-			// fresh's emission is authoritative; nothing to copy from snapshot.
-		case VerdictNovel, VerdictNovelCollision:
-			if err := copyPreserveFile(snapshotDir, freshDir, fc.Path); err != nil {
-				return err
-			}
-			fc.Applied = true
-		case VerdictTemplatedWithAdditions, VerdictTemplatedBodyDrift, VerdictTemplatedValueDrift:
-			if opts.NovelOnly && !preserveTemplatedDriftInNovelOnly(snapshotDir, freshDir, fc.Path) {
-				continue
-			}
-			if err := copyPreserveFile(snapshotDir, freshDir, fc.Path); err != nil {
-				return err
-			}
-			fc.Applied = true
+		case VerdictTemplatedClean, VerdictNewTemplateEmission, VerdictPublishedOnlyTemplated,
+			VerdictNovel, VerdictNovelCollision,
+			VerdictTemplatedWithAdditions, VerdictTemplatedBodyDrift, VerdictTemplatedValueDrift:
 		default:
 			return fmt.Errorf("unhandled verdict %q for %s", fc.Verdict, fc.Path)
 		}
-	}
-
-	if !opts.NovelOnly {
-		for i := range report.LostRegistrations {
-			lr := &report.LostRegistrations[i]
-			if len(lr.Calls) == 0 {
+		if !shouldPreserveFromSnapshot(*fc, snapshotDir, freshDir, opts) {
+			continue
+		}
+		if fc.Verdict == VerdictTemplatedWithAdditions || fc.Verdict == VerdictTemplatedBodyDrift || fc.Verdict == VerdictTemplatedValueDrift {
+			wrote, oerr := tryOverlayHandEditedDecls(snapshotDir, freshDir, opts.BaseDir, freshDir, fc.Path)
+			var unsafe *bothSidesUnsafeError
+			if errors.As(oerr, &unsafe) {
+				return oerr
+			}
+			var conflict *bothSidesConflictError
+			if errors.As(oerr, &conflict) {
+				if !opts.AllowDeclConflicts {
+					return oerr
+				}
+				fc.Applied = true
 				continue
 			}
-			hostPath := filepath.Join(freshDir, lr.HostFile)
-			if err := injectAddCommands(hostPath, lr.Calls, lr.EnclosingFunc); err != nil {
-				return fmt.Errorf("re-injecting AddCommand into %s: %w", lr.HostFile, err)
+			if wrote {
+				fc.Applied = true
+				continue
 			}
-			lr.Applied = true
 		}
+		if err := copyPreserveFile(snapshotDir, freshDir, fc.Path); err != nil {
+			return err
+		}
+		fc.Applied = true
+	}
+
+	var novelDecls declSet
+	if opts.NovelOnly {
+		var err error
+		novelDecls, err = collectDeclsFromDir(filepath.Join(snapshotDir, "internal", "cli"), true)
+		if err != nil {
+			return fmt.Errorf("collecting preserved novel command declarations: %w", err)
+		}
+	}
+	for i := range report.LostRegistrations {
+		lr := &report.LostRegistrations[i]
+		calls := lr.Calls
+		if opts.NovelOnly {
+			calls = novelOnlyRegistrationCalls(calls, novelDecls)
+			lr.Calls = calls
+		}
+		if len(calls) == 0 {
+			continue
+		}
+		hostPath := filepath.Join(freshDir, lr.HostFile)
+		if err := injectAddCommands(hostPath, calls, lr.EnclosingFunc); err != nil {
+			return fmt.Errorf("re-injecting AddCommand into %s: %w", lr.HostFile, err)
+		}
+		lr.Applied = true
 	}
 
 	if err := pruneFreshDeclCollisions(freshDir, report); err != nil {
@@ -147,6 +198,20 @@ func MergeIntoFreshTree(snapshotDir, freshDir string, report *MergeReport, opts 
 
 	if err := sweepNonClassifiedFiles(snapshotDir, freshDir); err != nil {
 		return fmt.Errorf("sweeping non-classified snapshot files: %w", err)
+	}
+
+	// Hidden-dir sweep skips .printing-press-patches; copy records back, then
+	// fail closed if a recorded file or call site did not survive the merge,
+	// or a fresh print re-emitted a path listed in removed_files.
+	if err := pipeline.PreservePatchRecords(snapshotDir, freshDir); err != nil {
+		return fmt.Errorf("preserving patch records: %w", err)
+	}
+	if err := pipeline.ValidatePatchRecords(freshDir); err != nil {
+		return fmt.Errorf("recorded patches no longer match the merged tree: %w", err)
+	}
+
+	if err := preserveGitMetadata(snapshotDir, freshDir); err != nil {
+		return fmt.Errorf("preserving git metadata: %w", err)
 	}
 
 	report.Applied = true
@@ -898,6 +963,60 @@ func pruneCollidingSpec(spec ast.Spec, collisions declSet) (ast.Spec, bool) {
 	return spec, false
 }
 
+// Applied=false on a TEMPLATED-* drift verdict is the only durable signal
+// that a hand-edit was classified and then left on the floor. Same-spec
+// merge flips Applied; NovelOnly does not. Clean templated files are
+// unapplied too, but they never carried a hand-edit.
+func SkippedTemplatedHandEdits(report *MergeReport) []FileClassification {
+	if report == nil {
+		return nil
+	}
+	var dropped []FileClassification
+	for _, fc := range report.Files {
+		if fc.Applied {
+			continue
+		}
+		switch fc.Verdict {
+		case VerdictTemplatedWithAdditions, VerdictTemplatedBodyDrift, VerdictTemplatedValueDrift:
+			dropped = append(dropped, fc)
+		}
+	}
+	slices.SortFunc(dropped, func(a, b FileClassification) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return dropped
+}
+
+// A mode suffix does not identify which Applied=false templated hand-edits
+// were discarded; the operator needs the paths to recover them.
+func FormatSkippedTemplatedHandEdits(report *MergeReport) string {
+	dropped := SkippedTemplatedHandEdits(report)
+	if len(dropped) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("warning: cross-spec --force dropped hand-edits in generated files:\n")
+	for _, fc := range dropped {
+		b.WriteString("  ")
+		b.WriteString(fc.Path)
+		b.WriteString(" (")
+		b.WriteString(string(fc.Verdict))
+		b.WriteString(")\n")
+	}
+	return b.String()
+}
+
+func shouldPreserveFromSnapshot(fc FileClassification, snapshotDir, freshDir string, opts Options) bool {
+	switch fc.Verdict {
+	case VerdictNovel, VerdictNovelCollision:
+		return true
+	case VerdictTemplatedWithAdditions, VerdictTemplatedBodyDrift, VerdictTemplatedValueDrift:
+		return !opts.NovelOnly || preserveTemplatedDriftInNovelOnly(snapshotDir, freshDir, fc.Path)
+	default:
+		return false
+	}
+}
+
 func preserveTemplatedDriftInNovelOnly(snapshotDir, freshDir, rel string) bool {
 	rel = filepath.ToSlash(rel)
 	if _, ok := novelOnlyEditableHookPaths[rel]; ok {
@@ -1022,8 +1141,9 @@ func copyFileAtomic(src, dst string, mode os.FileMode) error {
 
 // sweepNonClassifiedFiles walks the snapshot for files that the classifier
 // did not see (non-Go, non-module files like README.md, Makefile,
-// .printing-press.json) and copies any that don't exist in fresh AND don't
-// live under a generator-owned directory. Symlinks are refused.
+// .printing-press.json) and copies any that don't exist in fresh. In
+// generator-owned internal directories, only markerless files are swept; a
+// generated marker means the missing file is stale template output.
 func sweepNonClassifiedFiles(snapshotDir, freshDir string) error {
 	return filepath.WalkDir(snapshotDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1044,9 +1164,6 @@ func sweepNonClassifiedFiles(snapshotDir, freshDir string) error {
 			if !shouldWalkDir(d.Name()) {
 				return filepath.SkipDir
 			}
-			if isGeneratorOwnedInternalDir(relSlash) {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if !isManuscriptsPath(relSlash) && !shouldWalkDir(filepath.Base(filepath.Dir(path))) {
@@ -1062,6 +1179,9 @@ func sweepNonClassifiedFiles(snapshotDir, freshDir string) error {
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("statting fresh path %s: %w", relSlash, err)
 		}
+		if isGeneratorOwnedInternalPath(relSlash) && snapshotFileHasGeneratedMarker(path) {
+			return nil
+		}
 		if err := copyPreserveFile(snapshotDir, freshDir, rel); err != nil {
 			return fmt.Errorf("sweeping snapshot file %s: %w", relSlash, err)
 		}
@@ -1073,11 +1193,10 @@ func isManuscriptsPath(relSlash string) bool {
 	return relSlash == ".manuscripts" || strings.HasPrefix(relSlash, ".manuscripts/")
 }
 
-// isGeneratorOwnedInternalDir reports whether relSlash names a directory
-// under internal/ that the generator owns end-to-end. Used by the sweep to
-// avoid copying random non-Go content into a directory the generator
-// regenerates from scratch each run.
-func isGeneratorOwnedInternalDir(relSlash string) bool {
+// isGeneratorOwnedInternalPath reports whether relSlash is under an internal/
+// subtree the generator owns end-to-end. Used by the sweep to distinguish stale
+// generated sidecars from markerless standalone files.
+func isGeneratorOwnedInternalPath(relSlash string) bool {
 	const prefix = "internal/"
 	rest, ok := strings.CutPrefix(relSlash, prefix)
 	if !ok {
@@ -1089,4 +1208,9 @@ func isGeneratorOwnedInternalDir(relSlash string) bool {
 	}
 	_, owned := regenmergeGeneratorOwnedDirs[first]
 	return owned
+}
+
+func snapshotFileHasGeneratedMarker(path string) bool {
+	data, err := os.ReadFile(path)
+	return err == nil && hasGeneratedMarkerBytes(data)
 }

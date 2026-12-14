@@ -7,6 +7,29 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestStringifyDefaultFormatsFloatsLikeExamples(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "large whole number", value: float64(2112150654), want: "2112150654"},
+		{name: "fraction", value: float64(42.125), want: "42.125"},
+		{name: "two to the 63rd stays exact", value: float64(9223372036854775808), want: "9223372036854775808"},
+		{name: "float32 whole number", value: float32(1024), want: "1024"},
+		{name: "float32 fraction keeps its precision", value: float32(0.1), want: "0.1"},
+		{name: "string remains unchanged", value: "2112150654", want: "2112150654"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, stringifyDefault(tt.value))
+		})
+	}
+}
+
 // TestFirstCommandExampleHonorsPromotion covers issue #290. The Wikipedia
 // CLI's spec has a single-endpoint `feed` resource (`feed.get-on-this-day`),
 // which the generator promotes to a top-level `feed` command. The example
@@ -301,7 +324,7 @@ func TestFirstCommandExampleHonorsPromotion(t *testing.T) {
 			want: "jobs list --action example-value",
 		},
 		{
-			name: "path placeholder sharing query param name does not keep default",
+			name: "path placeholder sharing query param name still uses declared default",
 			resources: map[string]spec.Resource{
 				"reports": {
 					Endpoints: map[string]spec.Endpoint{
@@ -316,7 +339,7 @@ func TestFirstCommandExampleHonorsPromotion(t *testing.T) {
 					},
 				},
 			},
-			want: "reports list --mode example-value",
+			want: "reports list --mode summary",
 		},
 		{
 			name: "path query default keeps required param default",
@@ -337,7 +360,7 @@ func TestFirstCommandExampleHonorsPromotion(t *testing.T) {
 			want: "reports list --mode summary",
 		},
 		{
-			name: "non-dispatch string default still uses synthetic value",
+			name: "non-dispatch string default uses the declared default",
 			resources: map[string]spec.Resource{
 				"search": {
 					Endpoints: map[string]spec.Endpoint{
@@ -352,10 +375,10 @@ func TestFirstCommandExampleHonorsPromotion(t *testing.T) {
 					},
 				},
 			},
-			want: "search list --query example-value",
+			want: "search list --query cats",
 		},
 		{
-			name: "numeric default still uses synthetic value",
+			name: "numeric default uses the declared default",
 			resources: map[string]spec.Resource{
 				"items": {
 					Endpoints: map[string]spec.Endpoint{
@@ -370,7 +393,7 @@ func TestFirstCommandExampleHonorsPromotion(t *testing.T) {
 					},
 				},
 			},
-			want: "items list --limit 50",
+			want: "items list --limit 100",
 		},
 		{
 			name: "required body field uses public flag name",
@@ -506,6 +529,18 @@ func TestFirstCommandExampleHonorsPromotion(t *testing.T) {
 				},
 			},
 			want: "purchase-orders list",
+		},
+		{
+			name: "snake_case resource key is kebab-cased (non-promoted)",
+			resources: map[string]spec.Resource{
+				"time_entries": {
+					Endpoints: map[string]spec.Endpoint{
+						"list": {Method: "GET", Path: "/time_entries"},
+						"get":  {Method: "GET", Path: "/time_entries/{id}"},
+					},
+				},
+			},
+			want: "time-entries list",
 		},
 	}
 	for _, tc := range tests {

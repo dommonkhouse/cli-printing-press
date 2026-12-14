@@ -20,6 +20,8 @@ func TestWrappedArrayProjectionHelpers_EmittedRuntime(t *testing.T) {
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -86,6 +88,86 @@ func TestCompactFieldsProjectsDomainSpecificArrayWrapper(t *testing.T) {
 	}
 }
 
+func TestCompactFieldsProjectsNestedDomainSpecificArrayWrapper(t *testing.T) {
+	input := json.RawMessage(`+"`"+`{
+		"meta": {"total": 1},
+		"links": {"next": "/artists?page=2"},
+		"artists": {
+			"items": [
+				{"id":"artist-1","name":"Radiohead","description":"verbose"}
+			]
+		}
+	}`+"`"+`)
+
+	got := decodeObject(t, compactFields(input))
+	meta, ok := got["meta"].(map[string]any)
+	if !ok || meta["total"] != float64(1) {
+		t.Fatalf("compact should preserve nested envelope metadata, got %#v", got["meta"])
+	}
+	links, ok := got["links"].(map[string]any)
+	if !ok || links["next"] != "/artists?page=2" {
+		t.Fatalf("compact should preserve links metadata, got %#v", got["links"])
+	}
+	artists, ok := got["artists"].(map[string]any)
+	if !ok {
+		t.Fatalf("artists = %#v, want nested object envelope", got["artists"])
+	}
+	items, ok := artists["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("artists.items = %#v, want one item", artists["items"])
+	}
+	first := items[0].(map[string]any)
+	if first["id"] != "artist-1" || first["name"] != "Radiohead" {
+		t.Fatalf("nested compact row lost identity fields: %#v", first)
+	}
+	if _, ok := first["description"]; ok {
+		t.Fatalf("nested compact row kept verbose description: %#v", first)
+	}
+}
+
+func TestCompactFieldsPreservesNestedDetailPayload(t *testing.T) {
+	input := json.RawMessage(`+"`"+`{
+		"data": {
+			"id": "issue-1",
+			"description": "actual answer",
+			"tags": [{"id": "tag-1", "label": "bug"}]
+		}
+	}`+"`"+`)
+
+	got := decodeObject(t, compactFields(input))
+	data, ok := got["data"].(map[string]any)
+	if !ok || data["description"] != "actual answer" {
+		t.Fatalf("nested detail payload was stripped: %#v", got["data"])
+	}
+}
+
+func TestCompactFieldsStopsAtDepthBound(t *testing.T) {
+	var input strings.Builder
+	for i := 0; i < 33; i++ {
+		fmt.Fprintf(&input, `+"`"+`{"level%d":`+"`"+`, i)
+	}
+	input.WriteString(`+"`"+`{"items":[{"id":"artist-1","description":"verbose"}]}`+"`"+`)
+	for i := 0; i < 33; i++ {
+		input.WriteByte('}')
+	}
+
+	current := decodeObject(t, compactFields(json.RawMessage(input.String())))
+	for i := 0; i < 33; i++ {
+		var ok bool
+		current, ok = current[fmt.Sprintf("level%d", i)].(map[string]any)
+		if !ok {
+			t.Fatalf("level%d was not preserved while depth bound stopped descent", i)
+		}
+	}
+	items, ok := current["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("deep items = %#v, want one unprojected item", current["items"])
+	}
+	if items[0].(map[string]any)["description"] != "verbose" {
+		t.Fatalf("overly deep compact envelope was unexpectedly traversed: %#v", items[0])
+	}
+}
+
 func TestCompactFieldsProjectsHALEmbeddedArrays(t *testing.T) {
 	input := json.RawMessage(`+"`"+`{
 		"_embedded": {
@@ -110,15 +192,99 @@ func TestCompactFieldsProjectsHALEmbeddedArrays(t *testing.T) {
 	}
 }
 
+func TestCompactFieldsPreservesDocumentedSparseFields(t *testing.T) {
+	input := json.RawMessage(`+"`"+`[
+		{"id":"row-1","name":"One","event_name":"Open","shop_id":"s1","odds":1.5,"ranking":7,"undocumented":"drop"},
+		{"id":"row-2","name":"Two"},
+		{"id":"row-3","name":"Three"},
+		{"id":"row-4","name":"Four"},
+		{"id":"row-5","name":"Five"},
+		{"id":"row-6","name":"Six"},
+		{"id":"row-7","name":"Seven"},
+		{"id":"row-8","name":"Eight"},
+		{"id":"row-9","name":"Nine"},
+		{"id":"row-10","name":"Ten"}
+	]`+"`"+`)
+
+	got := compactFields(input, map[string]bool{
+		"event_name": true, "shop_id": true, "odds": true, "ranking": true,
+	})
+	var rows []map[string]any
+	if err := json.Unmarshal(got, &rows); err != nil {
+		t.Fatalf("compactFields returned invalid JSON: %v\n%s", err, got)
+	}
+	first := rows[0]
+	for _, key := range []string{"event_name", "shop_id"} {
+		if _, ok := first[key]; !ok {
+			t.Fatalf("documented sparse gravity field %q was dropped: %#v", key, first)
+		}
+	}
+	for _, key := range []string{"odds", "ranking", "undocumented"} {
+		if _, ok := first[key]; ok {
+			t.Fatalf("non-gravity or undocumented sparse field %q survived compact projection: %#v", key, first)
+		}
+	}
+}
+
+func TestCompactFieldsPreservesSoleVerbosePayloadArray(t *testing.T) {
+	input := json.RawMessage(`+"`"+`{
+		"id": "issue-1",
+		"title": "Bug",
+		"description": "issue text",
+		"comments": [{"id":"comment-1","body":"comment payload"}]
+	}`+"`"+`)
+
+	got := decodeObject(t, compactFields(input))
+	if _, ok := got["comments"].([]any); !ok {
+		t.Fatalf("sole payload comments array was stripped: %#v", got)
+	}
+	if got["description"] != "issue text" {
+		t.Fatalf("description is a single object's payload and must survive: %#v", got)
+	}
+}
+
+func TestCompactFieldsStripsVerboseArrayWhenPayloadCompetes(t *testing.T) {
+	input := json.RawMessage(`+"`"+`{
+		"id": "issue-1",
+		"body": "primary payload",
+		"comments": [{"id":"comment-1","body":"comment payload"}],
+		"tags": [{"id":"tag-1","label":"bug"}]
+	}`+"`"+`)
+
+	got := decodeObject(t, compactFields(input))
+	if _, ok := got["comments"]; ok {
+		t.Fatalf("verbose competing comments array survived: %#v", got)
+	}
+	if _, ok := got["tags"].([]any); !ok {
+		t.Fatalf("domain payload tags array was stripped: %#v", got)
+	}
+}
+
+func TestCompactFieldsPreservesFetchFailuresAlongsidePayload(t *testing.T) {
+	input := json.RawMessage(`+"`"+`{
+		"results": [{"id":"evt-1","name":"Launch","description":"verbose"}],
+		"fetch_failures": [{"resource":"venues","error":"timeout"}]
+	}`+"`"+`)
+
+	got := decodeObject(t, compactFields(input))
+	if _, ok := got["results"].([]any); !ok {
+		t.Fatalf("results payload was stripped: %#v", got)
+	}
+	if _, ok := got["fetch_failures"].([]any); !ok {
+		t.Fatalf("fetch_failures sidecar was stripped: %#v", got)
+	}
+}
+
 func TestCompactFieldsKeepsObjectBlocklistForDetailObjectsWithArrays(t *testing.T) {
 	input := json.RawMessage(`+"`"+`{
 		"id": "issue-1",
 		"title": "Bug",
-		"description": "verbose metadata",
+		"description": "issue text",
 		"body": "primary payload",
 		"comments": [
 			{"id":"comment-1","body":"verbose comment"}
-		]
+		],
+		"tags": [{"id":"tag-1","label":"bug"}]
 	}`+"`"+`)
 
 	got := decodeObject(t, compactFields(input))
@@ -128,10 +294,14 @@ func TestCompactFieldsKeepsObjectBlocklistForDetailObjectsWithArrays(t *testing.
 	if got["body"] != "primary payload" {
 		t.Fatalf("detail object should preserve primary body payload: %#v", got)
 	}
-	for _, key := range []string{"description", "comments"} {
-		if _, ok := got[key]; ok {
-			t.Fatalf("detail object kept object-path blocklisted %s field: %#v", key, got)
-		}
+	if got["description"] != "issue text" {
+		t.Fatalf("detail object should preserve its description payload: %#v", got)
+	}
+	if _, ok := got["comments"]; ok {
+		t.Fatalf("detail object kept object-path blocklisted comments field: %#v", got)
+	}
+	if _, ok := got["tags"].([]any); !ok {
+		t.Fatalf("detail object lost competing payload tags: %#v", got)
 	}
 }
 
@@ -141,7 +311,8 @@ func TestSelectFieldsProjectsWrappedSidecarArrays(t *testing.T) {
 		"results": [{"id":"evt-1","name":"Launch","description":"verbose"}]
 	}`+"`"+`)
 
-	got := decodeObject(t, filterFields(input, "id"))
+	selected := filterFields(input, "id")
+	got := decodeObject(t, selected)
 	warnings := got["warnings"].([]any)
 	warning := warnings[0].(map[string]any)
 	if warning["code"] != "W1" || warning["message"] != "rate limited" {
@@ -169,7 +340,8 @@ func TestSelectFieldsProjectsHALEmbeddedArrays(t *testing.T) {
 		"_links": {"next": {"href": "/events?cursor=next"}}
 	}`+"`"+`)
 
-	got := decodeObject(t, filterFields(input, "id,name"))
+	selected := filterFields(input, "id,name")
+	got := decodeObject(t, selected)
 	embedded := got["_embedded"].(map[string]any)
 	events := embedded["events"].([]any)
 	first := events[0].(map[string]any)
@@ -183,5 +355,5 @@ func TestSelectFieldsProjectsHALEmbeddedArrays(t *testing.T) {
 `), 0o644))
 
 	requireGeneratedCompiles(t, outputDir)
-	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestCompactFieldsProjects|TestCompactFieldsKeeps|TestSelectFieldsProjects", "-count=1")
+	runGoCommand(t, outputDir, "test", "./internal/cli", "-run", "TestCompactFieldsProjects|TestCompactFieldsPreserves|TestCompactFieldsStrips|TestCompactFieldsKeeps|TestSelectFieldsProjects", "-count=1")
 }

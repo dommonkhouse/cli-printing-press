@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/pipeline/regenmerge"
@@ -12,10 +14,12 @@ import (
 
 func newRegenMergeCmd() *cobra.Command {
 	var (
-		freshDir string
-		apply    bool
-		asJSON   bool
-		force    bool
+		freshDir           string
+		baseDir            string
+		apply              bool
+		asJSON             bool
+		force              bool
+		allowDeclConflicts bool
 	)
 	cmd := &cobra.Command{
 		Use:           "regen-merge <cli-dir>",
@@ -40,7 +44,13 @@ never lost.
 
 Supported on macOS and Linux. Windows is not supported (rename semantics
 differ when files are held by editors). --apply requires a clean git
-tree at <cli-dir> by default; --force overrides.`,
+tree at <cli-dir> by default; --force overrides.
+
+When --base is available (or synthesized), a function changed on both
+the published side and the fresh side is line-merged when those edits
+do not overlap. An overlapping edit is listed under both_sides and
+--apply refuses it. --allow-decl-conflicts continues by keeping the
+fresh body for those functions.`,
 		Example: `  # Dry-run classification report against a fresh-generated tree:
   cli-printing-press regen-merge ~/library/postman-explore --fresh /tmp/fresh-postman
 
@@ -66,13 +76,29 @@ tree at <cli-dir> by default; --force overrides.`,
 				return &ExitError{Code: ExitInputError, Err: fmt.Errorf("resolving fresh dir: %w", err)}
 			}
 
-			report, err := regenmerge.Classify(cliDir, freshAbs, regenmerge.Options{Force: force})
+			resolvedBase := baseDir
+			if resolvedBase == "" {
+				var cleanup func()
+				resolvedBase, cleanup = synthesizeForceRegenBase(cliDir, specBytesForRegenBase(cliDir, freshAbs), false)
+				if cleanup != nil {
+					defer cleanup()
+				}
+			} else {
+				absBase, err := filepath.Abs(resolvedBase)
+				if err != nil {
+					return &ExitError{Code: ExitInputError, Err: fmt.Errorf("resolving --base: %w", err)}
+				}
+				resolvedBase = absBase
+			}
+
+			opts := regenmerge.Options{Force: force, BaseDir: resolvedBase, AllowDeclConflicts: allowDeclConflicts}
+			report, err := regenmerge.Classify(cliDir, freshAbs, opts)
 			if err != nil {
 				return &ExitError{Code: ExitInputError, Err: err}
 			}
 
 			if apply {
-				if err := regenmerge.Apply(report, regenmerge.Options{Force: force}); err != nil {
+				if err := regenmerge.Apply(report, opts); err != nil {
 					return &ExitError{Code: ExitPublishError, Err: err}
 				}
 			}
@@ -84,10 +110,24 @@ tree at <cli-dir> by default; --force overrides.`,
 		},
 	}
 	cmd.Flags().StringVar(&freshDir, "fresh", "", "Path to the fresh-generated CLI tree (required)")
+	cmd.Flags().StringVar(&baseDir, "base", "", "Original template emission for the published tree (optional; synthesized from printing_press_version when omitted)")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Apply safe changes (default: dry-run)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON instead of the human report")
 	cmd.Flags().BoolVar(&force, "force", false, "Override path-containment and dirty-tree safety checks")
+	cmd.Flags().BoolVar(&allowDeclConflicts, "allow-decl-conflicts", false, "Keep the fresh body for shared functions that changed on both sides and did not merge cleanly")
 	return cmd
+}
+
+func specBytesForRegenBase(cliDir, freshDir string) []byte {
+	for _, dir := range []string{freshDir, cliDir} {
+		for _, name := range []string{"spec.yaml", "spec.yml", "spec.json"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err == nil && len(bytes.TrimSpace(data)) > 0 {
+				return data
+			}
+		}
+	}
+	return nil
 }
 
 func printJSONReport(w io.Writer, report *regenmerge.MergeReport) error {
@@ -103,7 +143,11 @@ func printHumanRegenReport(w io.Writer, report *regenmerge.MergeReport, applied 
 	}
 	fmt.Fprintf(w, "regen-merge %s\n", mode)
 	fmt.Fprintf(w, "  cli:   %s\n", report.CLIDir)
-	fmt.Fprintf(w, "  fresh: %s\n\n", report.FreshDir)
+	fmt.Fprintf(w, "  fresh: %s\n", report.FreshDir)
+	if report.BothSidesNote != "" {
+		fmt.Fprintf(w, "  note:  %s\n", report.BothSidesNote)
+	}
+	fmt.Fprintln(w)
 
 	counts := map[regenmerge.Verdict]int{}
 	for _, fc := range report.Files {
@@ -157,6 +201,17 @@ func printHumanRegenReport(w io.Writer, report *regenmerge.MergeReport, applied 
 					fmt.Fprintf(w, "    value_drift in %s\n", declName)
 				}
 			}
+			if fc.BothSides != nil {
+				for _, name := range fc.BothSides.Merged {
+					fmt.Fprintf(w, "    both_sides merged: %s\n", name)
+				}
+				for _, c := range fc.BothSides.Conflicts {
+					fmt.Fprintf(w, "    both_sides conflict: %s\n", c.Name)
+					fmt.Fprintf(w, "      base: %s\n", c.Base)
+					fmt.Fprintf(w, "      fresh: %s\n", c.Fresh)
+					fmt.Fprintf(w, "      published: %s\n", c.Published)
+				}
+			}
 		}
 		fmt.Fprintln(w)
 	}
@@ -172,6 +227,14 @@ func printHumanRegenReport(w io.Writer, report *regenmerge.MergeReport, applied 
 			if len(lr.SkippedForMissingReferent) > 0 {
 				fmt.Fprintf(w, "    skipped (referent missing in fresh+novels): %v\n", lr.SkippedForMissingReferent)
 			}
+		}
+		fmt.Fprintln(w)
+	}
+
+	if len(report.ReemittedRemovedFiles) > 0 {
+		fmt.Fprintln(w, "warning: generator re-emitted files a patch record lists in removed_files:")
+		for _, rel := range report.ReemittedRemovedFiles {
+			fmt.Fprintf(w, "  %s\n", rel)
 		}
 		fmt.Fprintln(w)
 	}
