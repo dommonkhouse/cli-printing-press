@@ -105,13 +105,23 @@ jobs:
 
           actionable="$(jq -r '.actionable' "$payload")"
           title="$(jq -r '.title' "$payload")"
-          issue_raw="$(gh issue list --state open --limit 50 \
-            --search 'in:title "Go floor: bump to"' \
-            --json number,title \
-            --jq '[.[] | select(.title | startswith("Go floor: bump to "))] | sort_by(.number) | .[].number')"
+          # Forks often have issues disabled, and every gh issue call then
+          # fails. Read the setting once and skip issue handling when it is off.
+          has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues')"
+          if [[ "$has_issues" != "true" && "$has_issues" != "false" ]]; then
+            echo "could not read has_issues for ${GITHUB_REPOSITORY} (got '${has_issues}')" >&2
+            exit 1
+          fi
+
           issues=()
-          if [[ -n "$issue_raw" ]]; then
-            mapfile -t issues <<<"$issue_raw"
+          if [[ "$has_issues" == "true" ]]; then
+            issue_raw="$(gh issue list --state open --limit 50 \
+              --search 'in:title "Go floor: bump to"' \
+              --json number,title \
+              --jq '[.[] | select(.title | startswith("Go floor: bump to "))] | sort_by(.number) | .[].number')"
+            if [[ -n "$issue_raw" ]]; then
+              mapfile -t issues <<<"$issue_raw"
+            fi
           fi
 
           {
@@ -122,6 +132,9 @@ jobs:
               echo "- reachable stdlib findings: ${title}"
             else
               echo "- no reachable stdlib findings"
+            fi
+            if [[ "$has_issues" != "true" ]]; then
+              echo "- issue tracking: skipped (issues are disabled on this repository)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -140,6 +153,17 @@ jobs:
 
           if [[ -z "$title" || "$title" == "null" || ! -s "$body" ]]; then
             echo "actionable govulncheck report is missing a title or body" >&2
+            exit 1
+          fi
+
+          if [[ "$has_issues" != "true" ]]; then
+            # No issue to file, so put the full report in the run summary
+            # and still fail the job so the findings are never hidden.
+            {
+              echo
+              cat "$body"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::reachable stdlib vulnerability: ${title} (issues are disabled; report is in the run summary)"
             exit 1
           fi
 
